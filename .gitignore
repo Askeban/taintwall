@@ -1,0 +1,14 @@
+# Binaries
+taintwall
+taintwall-bench
+src/taintwall
+src/taintwall-bench
+
+# SQLite & runtime state
+*.db
+*.db-wal
+*.db-shm
+
+# OS & editors
+.DS_Store
+*.swp

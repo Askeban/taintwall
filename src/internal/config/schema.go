@@ -1,0 +1,273 @@
+// Package config defines the frozen v1 taintwall.yaml configuration schema and validation.
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Mode controls whether the firewall only records telemetry or enforces policy.
+type Mode string
+
+const (
+	ModeObserve Mode = "observe"
+	ModeEnforce Mode = "enforce"
+)
+
+// Preset defines the user-selectable IFC strictness level.
+type Preset string
+
+const (
+	PresetEasy   Preset = "easy"
+	PresetMedium Preset = "medium"
+	PresetHard   Preset = "hard"
+)
+
+// TrustZone classifies an MCP server's provenance and minimum sink floor (F03).
+type TrustZone string
+
+const (
+	TrustZoneInternal   TrustZone = "internal"
+	TrustZoneThirdParty TrustZone = "third-party"
+)
+
+// AuditOverflowPolicy controls behavior when the async audit ring buffer is full (F12).
+type AuditOverflowPolicy string
+
+const (
+	AuditOverflowDropWarn AuditOverflowPolicy = "drop_warn"
+	AuditOverflowBlock    AuditOverflowPolicy = "block"
+)
+
+const (
+	DefaultListen               = ":8080"
+	DefaultAPIListen            = "127.0.0.1:8081"
+	DefaultDBPath               = "taintwall.db"
+	DefaultMode                 = ModeObserve
+	DefaultPreset               = PresetMedium
+	DefaultMaxBodyBytes         = int64(10 * 1024 * 1024) // 10 MB
+	DefaultSessionTTL           = 30 * time.Minute
+	DefaultSourceBarrierTimeout = 5 * time.Second
+	DefaultAuditOverflow        = AuditOverflowDropWarn
+)
+
+var validUpstreamName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// Config is the top-level taintwall.yaml schema.
+type Config struct {
+	Listen               string              `yaml:"listen"`
+	APIListen            string              `yaml:"api_listen"`
+	DBPath               string              `yaml:"db_path"`
+	Mode                 Mode                `yaml:"mode"`
+	Preset               Preset              `yaml:"preset"`
+	AllowIPFallback      bool                `yaml:"allow_ip_fallback"`
+	MaxBodyBytes         int64               `yaml:"max_body_bytes"`
+	SessionTTL           time.Duration       `yaml:"session_ttl"`
+	SourceBarrierTimeout time.Duration       `yaml:"source_barrier_timeout"`
+	AuditOverflow        AuditOverflowPolicy `yaml:"audit_overflow"`
+	AllowedOutputDomains []string            `yaml:"allowed_output_domains"`
+	Upstreams            UpstreamsConfig     `yaml:"upstreams"`
+	Rules                []CustomRule        `yaml:"rules,omitempty"`
+}
+
+// UpstreamsConfig configures downstream LLM providers and remote MCP servers.
+type UpstreamsConfig struct {
+	LLM map[string]LLMUpstream `yaml:"llm"`
+	MCP map[string]MCPUpstream `yaml:"mcp"`
+}
+
+// LLMUpstream represents an upstream LLM API base URL.
+// It accepts either a plain URL string or an object `{url: ...}` in YAML.
+type LLMUpstream struct {
+	URL string `yaml:"url"`
+}
+
+// UnmarshalYAML allows LLMUpstream to be parsed from a string or mapping node.
+func (u *LLMUpstream) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		var s string
+		if err := value.Decode(&s); err != nil {
+			return err
+		}
+		u.URL = s
+		return nil
+	}
+	type rawLLMUpstream LLMUpstream
+	var raw rawLLMUpstream
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*u = LLMUpstream(raw)
+	return nil
+}
+
+// MCPUpstream represents a remote MCP server and its security metadata.
+type MCPUpstream struct {
+	URL       string            `yaml:"url"`
+	TrustZone TrustZone         `yaml:"trust_zone"`
+	Pins      map[string]string `yaml:"pins,omitempty"`    // tool_name -> schema_sha256
+	Aliases   map[string]string `yaml:"aliases,omitempty"` // llm_tool_name -> mcp_tool_name
+}
+
+// CustomRule defines an optional Layer-2 cel-go policy rule (compiled in Slice 3).
+type CustomRule struct {
+	ID     string `yaml:"id"`
+	When   string `yaml:"when"`
+	Action string `yaml:"action"` // allow | require_approval | deny
+}
+
+// Default returns a Config populated with safe v1 defaults.
+func Default() Config {
+	return Config{
+		Listen:               DefaultListen,
+		APIListen:            DefaultAPIListen,
+		DBPath:               DefaultDBPath,
+		Mode:                 DefaultMode,
+		Preset:               DefaultPreset,
+		AllowIPFallback:      false,
+		MaxBodyBytes:         DefaultMaxBodyBytes,
+		SessionTTL:           DefaultSessionTTL,
+		SourceBarrierTimeout: DefaultSourceBarrierTimeout,
+		AuditOverflow:        DefaultAuditOverflow,
+		Upstreams: UpstreamsConfig{
+			LLM: make(map[string]LLMUpstream),
+			MCP: make(map[string]MCPUpstream),
+		},
+	}
+}
+
+// ApplyDefaults fills unset fields with secure defaults (e.g., third-party trust_zone).
+func (c *Config) ApplyDefaults() {
+	if strings.TrimSpace(c.Listen) == "" {
+		c.Listen = DefaultListen
+	}
+	if strings.TrimSpace(c.APIListen) == "" {
+		c.APIListen = DefaultAPIListen
+	}
+	if strings.TrimSpace(c.DBPath) == "" {
+		c.DBPath = DefaultDBPath
+	}
+	if c.Mode == "" {
+		c.Mode = DefaultMode
+	}
+	if c.Preset == "" {
+		c.Preset = DefaultPreset
+	}
+	if c.MaxBodyBytes == 0 {
+		c.MaxBodyBytes = DefaultMaxBodyBytes
+	}
+	if c.SessionTTL == 0 {
+		c.SessionTTL = DefaultSessionTTL
+	}
+	if c.SourceBarrierTimeout == 0 {
+		c.SourceBarrierTimeout = DefaultSourceBarrierTimeout
+	}
+	if c.AuditOverflow == "" {
+		c.AuditOverflow = DefaultAuditOverflow
+	}
+	if c.Upstreams.LLM == nil {
+		c.Upstreams.LLM = make(map[string]LLMUpstream)
+	}
+	if c.Upstreams.MCP == nil {
+		c.Upstreams.MCP = make(map[string]MCPUpstream)
+	}
+	for name, srv := range c.Upstreams.MCP {
+		if srv.TrustZone == "" {
+			// F03: Fail-closed default when trust_zone is omitted.
+			srv.TrustZone = TrustZoneThirdParty
+		}
+		c.Upstreams.MCP[name] = srv
+	}
+}
+
+// Validate checks all fields, URLs, and security invariants.
+func (c *Config) Validate() error {
+	switch c.Mode {
+	case ModeObserve, ModeEnforce:
+	default:
+		return fmt.Errorf("invalid mode %q: must be observe or enforce", c.Mode)
+	}
+
+	switch c.Preset {
+	case PresetEasy, PresetMedium, PresetHard:
+	default:
+		return fmt.Errorf("invalid preset %q: must be easy, medium, or hard", c.Preset)
+	}
+
+	switch c.AuditOverflow {
+	case AuditOverflowDropWarn, AuditOverflowBlock:
+	default:
+		return fmt.Errorf("invalid audit_overflow %q: must be drop_warn or block", c.AuditOverflow)
+	}
+
+	if c.MaxBodyBytes <= 0 {
+		return fmt.Errorf("max_body_bytes must be > 0, got %d", c.MaxBodyBytes)
+	}
+	if c.SessionTTL <= 0 {
+		return fmt.Errorf("session_ttl must be > 0, got %s", c.SessionTTL)
+	}
+	if c.SourceBarrierTimeout <= 0 {
+		return fmt.Errorf("source_barrier_timeout must be > 0, got %s", c.SourceBarrierTimeout)
+	}
+
+	for name, llm := range c.Upstreams.LLM {
+		if !validUpstreamName.MatchString(name) {
+			return fmt.Errorf("upstreams.llm[%q]: upstream name must match ^[a-zA-Z0-9_-]{1,64}$", name)
+		}
+		if err := validateHTTPURL(llm.URL); err != nil {
+			return fmt.Errorf("upstreams.llm[%q].url: %w", name, err)
+		}
+	}
+
+	for name, mcp := range c.Upstreams.MCP {
+		if !validUpstreamName.MatchString(name) {
+			return fmt.Errorf("upstreams.mcp[%q]: upstream name must match ^[a-zA-Z0-9_-]{1,64}$", name)
+		}
+		if err := validateHTTPURL(mcp.URL); err != nil {
+			return fmt.Errorf("upstreams.mcp[%q].url: %w", name, err)
+		}
+		switch mcp.TrustZone {
+		case TrustZoneInternal, TrustZoneThirdParty:
+		default:
+			return fmt.Errorf("upstreams.mcp[%q].trust_zone %q invalid: must be internal or third-party", name, mcp.TrustZone)
+		}
+	}
+
+	for i, rule := range c.Rules {
+		if strings.TrimSpace(rule.ID) == "" {
+			return fmt.Errorf("rules[%d].id is required", i)
+		}
+		if strings.TrimSpace(rule.When) == "" {
+			return fmt.Errorf("rules[%d].when is required", i)
+		}
+		switch rule.Action {
+		case "allow", "require_approval", "deny":
+		default:
+			return fmt.Errorf("rules[%d].action %q invalid: must be allow, require_approval, or deny", i, rule.Action)
+		}
+	}
+
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("URL %q must use http or https scheme", u.Redacted())
+	}
+	if u.Host == "" {
+		return fmt.Errorf("URL %q must include a host", u.Redacted())
+	}
+	return nil
+}

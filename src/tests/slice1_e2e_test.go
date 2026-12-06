@@ -423,14 +423,35 @@ func TestSlice1_MCP_StreamableHTTP(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      single["id"],
-			"result":  map[string]any{"tools": []map[string]string{{"name": "echo"}}},
+			"result": map[string]any{
+				"tools": []map[string]string{
+					{"name": "echo"},
+					{"name": "long_op"},
+				},
+			},
 		})
 	}))
 	defer upstream.Close()
 
+	_, echoPin, err := jsonutil.CanonicalizeToolSchema("echo", "", nil)
+	if err != nil {
+		t.Fatalf("canonicalize echo pin: %v", err)
+	}
+	_, longOpPin, err := jsonutil.CanonicalizeToolSchema("long_op", "", nil)
+	if err != nil {
+		t.Fatalf("canonicalize long_op pin: %v", err)
+	}
+
 	cfg := config.Default()
 	cfg.Mode = config.ModeEnforce
-	cfg.Upstreams.MCP["srv"] = config.MCPUpstream{URL: upstream.URL, TrustZone: config.TrustZoneInternal}
+	cfg.Upstreams.MCP["srv"] = config.MCPUpstream{
+		URL:       upstream.URL,
+		TrustZone: config.TrustZoneInternal,
+		Pins: map[string]string{
+			"echo":    echoPin,
+			"long_op": longOpPin,
+		},
+	}
 	_, proxySrv, _ := newTestProxyAndAPI(t, cfg, nil)
 
 	t.Run("single_json_response", func(t *testing.T) {

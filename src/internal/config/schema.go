@@ -236,6 +236,14 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("upstreams.mcp[%q].trust_zone %q invalid: must be internal or third-party", name, mcp.TrustZone)
 		}
+		for toolName, pin := range mcp.Pins {
+			if strings.TrimSpace(toolName) == "" {
+				return fmt.Errorf("upstreams.mcp[%q].pins: empty tool name", name)
+			}
+			if !isValidPinHash(pin) {
+				return fmt.Errorf("upstreams.mcp[%q].pins[%q]: invalid sha256 pin hash %q", name, toolName, pin)
+			}
+		}
 	}
 
 	for i, rule := range c.Rules {
@@ -270,4 +278,18 @@ func validateHTTPURL(raw string) error {
 		return fmt.Errorf("URL %q must include a host", u.Redacted())
 	}
 	return nil
+}
+
+func isValidPinHash(raw string) bool {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "sha256:")
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

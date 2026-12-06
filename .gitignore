@@ -1,8 +1,8 @@
 # Binaries
-taintwall
-taintwall-bench
-src/taintwall
-src/taintwall-bench
+/taintwall
+/taintwall-bench
+/src/taintwall
+/src/taintwall-bench
 
 # SQLite & runtime state
 *.db

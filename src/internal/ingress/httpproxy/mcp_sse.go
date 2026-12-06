@@ -11,13 +11,20 @@ import (
 	"strings"
 )
 
-const maxSSELineBytes = 64 * 1024
+const (
+	maxSSELineBytes    = 64 * 1024
+	maxSSEPayloadBytes = 10 * 1024 * 1024
+)
 
 var (
 	ErrSSRFBlocked       = errors.New("MCP_ENDPOINT_SSRF_BLOCKED")
-	ErrSSELineTooLong    = errors.New("SSE line exceeds max 64KB bound")
+	ErrSSELineTooLong    = errors.New("SSE line exceeds max bound")
 	ErrUnsupportedEncode = errors.New("unsupported upstream Content-Encoding")
 )
+
+// SSEPayloadInspector inspects or rewrites one complete SSE event's `data:` payload.
+// Returning an error closes the SSE stream fail-closed.
+type SSEPayloadInspector func(data []byte) ([]byte, error)
 
 // RewriteEndpointURI validates a Legacy MCP SSE `event: endpoint` payload against
 // the configured upstream origin and rewrites it to `/s/<lineage>/mcp/<server>/...`.
@@ -123,31 +130,60 @@ func hasTraversalSegment(p string) bool {
 	return false
 }
 
-// sseEndpointRewriter streams SSE lines in real time (supporting CR, LF, and CRLF
-// per WHATWG SSE, capped at 64 KB/line) while buffering and validating `event: endpoint`
-// events atomically before emitting them downstream.
+// sseEndpointRewriter streams SSE events in real time (supporting CR, LF, and CRLF
+// per WHATWG SSE). Every SSE event is buffered uniformly until blank-line/EOF
+// dispatch so out-of-order fields (`data:` before `event: endpoint`) cannot bypass
+// F09 SSRF validation, while total buffered bytes per event are strictly bounded.
 type sseEndpointRewriter struct {
-	src           io.ReadCloser
-	reader        *bufio.Reader
-	buf           bytes.Buffer
-	upstreamURL   *url.URL
-	lineageRaw    string
-	serverName    string
-	onSSRF        func(error)
-	inEndpoint    bool
-	endpointLines []string // non-data lines in current endpoint event
-	endpointData  []string // buffered data: lines in current endpoint event
-	eof           bool
+	src         io.ReadCloser
+	reader      *bufio.Reader
+	buf         bytes.Buffer
+	upstreamURL *url.URL
+	lineageRaw  string
+	serverName  string
+	onSSRF      func(error)
+	onPayload   SSEPayloadInspector
+	maxPayload  int64
+
+	eventType  string   // last `event:` field in current event ("" = default "message")
+	metaLines  []string // non-data lines in current event
+	dataLines  []string // data: payloads in current event
+	eventBytes int64    // total bytes buffered in current event (metaLines + dataLines)
+	eof        bool
 }
 
-func newSSEEndpointRewriter(src io.ReadCloser, upstreamURL *url.URL, lineageRaw, serverName string, onSSRF func(error)) *sseEndpointRewriter {
-	return &sseEndpointRewriter{
+func newSSEEndpointRewriter(src io.ReadCloser, upstreamURL *url.URL, lineageRaw, serverName string, onSSRF func(error), opts ...func(*sseEndpointRewriter)) *sseEndpointRewriter {
+	rw := &sseEndpointRewriter{
 		src:         src,
 		reader:      bufio.NewReaderSize(src, 4096),
 		upstreamURL: upstreamURL,
 		lineageRaw:  lineageRaw,
 		serverName:  serverName,
 		onSSRF:      onSSRF,
+		maxPayload:  maxSSEPayloadBytes,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(rw)
+		}
+	}
+	return rw
+}
+
+func withSSEPayloadInspector(fn SSEPayloadInspector, maxBytes int64) func(*sseEndpointRewriter) {
+	return func(rw *sseEndpointRewriter) {
+		rw.onPayload = fn
+		if maxBytes > 0 {
+			rw.maxPayload = maxBytes
+		}
+	}
+}
+
+func withSSEPreamble(preamble []byte) func(*sseEndpointRewriter) {
+	return func(rw *sseEndpointRewriter) {
+		if len(preamble) > 0 {
+			rw.buf.Write(preamble)
+		}
 	}
 }
 
@@ -159,7 +195,7 @@ func (s *sseEndpointRewriter) Read(p []byte) (int, error) {
 		line, err := s.readSSELine()
 		if len(line) > 0 {
 			if rwErr := s.processLine(line); rwErr != nil {
-				if s.onSSRF != nil {
+				if errors.Is(rwErr, ErrSSRFBlocked) && s.onSSRF != nil {
 					s.onSSRF(rwErr)
 				}
 				_ = s.src.Close()
@@ -168,9 +204,9 @@ func (s *sseEndpointRewriter) Read(p []byte) (int, error) {
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if s.inEndpoint {
-					if flushErr := s.flushEndpointEvent(""); flushErr != nil {
-						if s.onSSRF != nil {
+				if s.hasBufferedEvent() {
+					if flushErr := s.flushEvent(""); flushErr != nil {
+						if errors.Is(flushErr, ErrSSRFBlocked) && s.onSSRF != nil {
 							s.onSSRF(flushErr)
 						}
 						_ = s.src.Close()
@@ -194,8 +230,17 @@ func (s *sseEndpointRewriter) Close() error {
 	return s.src.Close()
 }
 
-// readSSELine reads one line terminated by \r\n, \r, or \n up to maxSSELineBytes.
+func (s *sseEndpointRewriter) hasBufferedEvent() bool {
+	return s.eventType != "" || len(s.metaLines) > 0 || len(s.dataLines) > 0
+}
+
+// readSSELine reads one line terminated by \r\n, \r, or \n bounded by maxPayload
+// (or strictly maxSSELineBytes when already inside an endpoint event).
 func (s *sseEndpointRewriter) readSSELine() (string, error) {
+	limit := int64(maxSSELineBytes)
+	if s.eventType != "endpoint" && s.onPayload != nil && s.maxPayload > limit {
+		limit = s.maxPayload
+	}
 	var line []byte
 	for {
 		b, err := s.reader.ReadByte()
@@ -203,7 +248,7 @@ func (s *sseEndpointRewriter) readSSELine() (string, error) {
 			return string(line), err
 		}
 		line = append(line, b)
-		if len(line) > maxSSELineBytes {
+		if int64(len(line)) > limit {
 			return "", ErrSSELineTooLong
 		}
 		if b == '\n' {
@@ -236,83 +281,103 @@ func splitSSELine(line string) (core, eol string) {
 func (s *sseEndpointRewriter) processLine(line string) error {
 	core, _ := splitSSELine(line)
 
+	// Blank line terminates the current SSE event and dispatches it atomically.
 	if core == "" {
-		if s.inEndpoint {
-			return s.flushEndpointEvent(line)
+		if s.hasBufferedEvent() {
+			return s.flushEvent(line)
 		}
 		s.buf.WriteString(line)
 		return nil
+	}
+
+	// Standalone keepalive comments outside an active event stream through immediately.
+	if !s.hasBufferedEvent() && strings.HasPrefix(core, ":") {
+		s.buf.WriteString(line)
+		return nil
+	}
+
+	s.eventBytes += int64(len(line))
+	if s.eventBytes > s.maxPayload {
+		return ErrSSELineTooLong
 	}
 
 	if strings.HasPrefix(core, "event:") {
-		ev := strings.TrimSpace(strings.TrimPrefix(core, "event:"))
-		if ev == "endpoint" {
-			// If a prior endpoint event never saw a blank line, flush/validate it first.
-			if s.inEndpoint {
-				if err := s.flushEndpointEvent(""); err != nil {
-					return err
-				}
-			}
-			s.inEndpoint = true
-			s.endpointLines = append(s.endpointLines, line)
-			return nil
+		s.eventType = strings.TrimSpace(strings.TrimPrefix(core, "event:"))
+		if s.eventType == "endpoint" && s.eventBytes > maxSSELineBytes {
+			return ErrSSELineTooLong
 		}
-		if s.inEndpoint {
-			// Another event: field overrides event type; validate buffered data before switching.
-			if len(s.endpointData) > 0 {
-				if err := s.flushEndpointEvent(""); err != nil {
-					return err
-				}
-			} else {
-				for _, l := range s.endpointLines {
-					s.buf.WriteString(l)
-				}
-				s.resetEndpoint()
-			}
-		}
-		s.buf.WriteString(line)
+		s.metaLines = append(s.metaLines, line)
 		return nil
 	}
 
-	if s.inEndpoint {
-		if strings.HasPrefix(core, "data:") {
-			rawVal := strings.TrimPrefix(core, "data:")
-			rawVal = strings.TrimPrefix(rawVal, " ")
-			s.endpointData = append(s.endpointData, rawVal)
-			return nil
-		}
-		s.endpointLines = append(s.endpointLines, line)
+	if s.eventType == "endpoint" && s.eventBytes > maxSSELineBytes {
+		return ErrSSELineTooLong
+	}
+
+	if strings.HasPrefix(core, "data:") {
+		rawVal := strings.TrimPrefix(core, "data:")
+		rawVal = strings.TrimPrefix(rawVal, " ")
+		s.dataLines = append(s.dataLines, rawVal)
 		return nil
 	}
 
-	s.buf.WriteString(line)
+	s.metaLines = append(s.metaLines, line)
 	return nil
 }
 
-func (s *sseEndpointRewriter) flushEndpointEvent(terminator string) error {
-	defer s.resetEndpoint()
-	if len(s.endpointData) == 0 {
-		return fmt.Errorf("%w: endpoint event missing data", ErrSSRFBlocked)
+func (s *sseEndpointRewriter) flushEvent(terminator string) error {
+	defer s.resetEvent()
+
+	if s.eventType == "endpoint" {
+		if s.eventBytes > maxSSELineBytes {
+			return ErrSSELineTooLong
+		}
+		if len(s.dataLines) == 0 {
+			return fmt.Errorf("%w: endpoint event missing data", ErrSSRFBlocked)
+		}
+		if len(s.dataLines) > 1 {
+			return fmt.Errorf("%w: multiline data in endpoint event rejected", ErrSSRFBlocked)
+		}
+		rewritten, err := RewriteEndpointURI(s.dataLines[0], s.upstreamURL, s.lineageRaw, s.serverName)
+		if err != nil {
+			return err
+		}
+		for _, l := range s.metaLines {
+			s.buf.WriteString(l)
+		}
+		s.buf.WriteString("data: " + rewritten + "\n")
+		if terminator != "" {
+			s.buf.WriteString(terminator)
+		}
+		return nil
 	}
-	if len(s.endpointData) > 1 {
-		return fmt.Errorf("%w: multiline data in endpoint event rejected", ErrSSRFBlocked)
-	}
-	rewritten, err := RewriteEndpointURI(s.endpointData[0], s.upstreamURL, s.lineageRaw, s.serverName)
-	if err != nil {
-		return err
-	}
-	for _, l := range s.endpointLines {
+
+	for _, l := range s.metaLines {
 		s.buf.WriteString(l)
 	}
-	s.buf.WriteString("data: " + rewritten + "\n")
+	if len(s.dataLines) > 0 {
+		joined := strings.Join(s.dataLines, "\n")
+		outBytes := []byte(joined)
+		if s.onPayload != nil {
+			var err error
+			outBytes, err = s.onPayload(outBytes)
+			if err != nil {
+				return err
+			}
+		}
+		for _, dl := range strings.Split(string(outBytes), "\n") {
+			s.buf.WriteString("data: " + dl + "\n")
+		}
+	}
 	if terminator != "" {
 		s.buf.WriteString(terminator)
 	}
 	return nil
 }
 
-func (s *sseEndpointRewriter) resetEndpoint() {
-	s.inEndpoint = false
-	s.endpointLines = nil
-	s.endpointData = nil
+func (s *sseEndpointRewriter) resetEvent() {
+	s.eventType = ""
+	s.metaLines = nil
+	s.dataLines = nil
+	s.eventBytes = 0
 }

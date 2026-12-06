@@ -107,6 +107,11 @@ func TestParseValidationErrors(t *testing.T) {
 			yaml: "unknown_key: true\n",
 			want: "field unknown_key not found",
 		},
+		{
+			name: "invalid mcp pin hash rejected",
+			yaml: "upstreams:\n  mcp:\n    srv:\n      url: https://mcp.local\n      trust_zone: internal\n      pins:\n        add: not-a-sha256\n",
+			want: "invalid sha256 pin hash",
+		},
 	}
 
 	for _, tc := range cases {

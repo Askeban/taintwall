@@ -34,6 +34,9 @@ func NewHandler(cfg config.Config, version string, metrics MetricsSource) http.H
 			"session_churn_alerts":        m.SessionChurnAlerts,
 			"unmonitored_responses_count": m.UnmonitoredResponsesCount,
 			"ssrf_blocked_count":          m.SSRFBlockedCount,
+			"rug_pull_blocked_count":      m.RugPullBlockedCount,
+			"day0_poison_blocked_count":   m.Day0PoisonBlockedCount,
+			"list_changed_invalidations":  m.ListChangedInvalidations,
 		})
 	})
 	return mux

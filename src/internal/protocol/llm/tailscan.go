@@ -1,0 +1,432 @@
+// Package llm implements the OpenAI/Anthropic LLM protocol adapter:
+//   - F04 incremental messages[] tail byte-scan (UNMONITORED_TOOL_RESULT)
+//   - Dual Enforcement raw-byte tools[] splicing + F08 400 guards
+//   - F05 bounded streaming Output Exfil FSM (MAX_BUF = 2048 B, fail-closed)
+package llm
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
+	"github.com/sec-company/taintwall/internal/taint"
+)
+
+var (
+	ErrUnmonitoredToolResult  = errors.New("UNMONITORED_TOOL_RESULT")
+	ErrPolicyDeniedToolChoice = errors.New("POLICY_DENIED_TOOL_CHOICE")
+)
+
+var (
+	urlTokenRE = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
+	// Lightweight Stage-1 plaintext secret patterns for F04 user/tool_result scans.
+	stage1SecretRE = regexp.MustCompile(`(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{16,}|xoxb-[0-9A-Za-z-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)`)
+)
+
+// TailScanResult summarizes findings from an F04 incremental messages[] scan.
+type TailScanResult struct {
+	ScannedMessages      int
+	UnmonitoredCallIDs   []string
+	PlaintextSecretFound bool
+	InputTaintHeader     taint.State
+	CleanedBody          []byte // non-nil when stealth Unicode Tags/BiDi were stripped on ingress
+}
+
+// ScanMessagesTail performs an F04 incremental byte-span scan over ONLY newly
+// appended elements of the top-level "messages" array (never unmarshaling prior history).
+func ScanMessagesTail(
+	ctx context.Context,
+	dag *taint.DAG,
+	sess *taint.Session,
+	body []byte,
+	inputTaintHeader string,
+	preset config.Preset,
+	mode config.Mode,
+) (TailScanResult, error) {
+	var res TailScanResult
+
+	// Honor optional X-Taintwall-Input-Taint: untrusted|sensitive header for app-side RAG.
+	if hdr := strings.ToLower(strings.TrimSpace(inputTaintHeader)); hdr != "" {
+		for _, part := range strings.Split(hdr, ",") {
+			switch strings.TrimSpace(part) {
+			case "untrusted", "tainted":
+				res.InputTaintHeader |= taint.StateTainted
+			case "sensitive":
+				res.InputTaintHeader |= taint.StateSensitive
+			}
+		}
+		if res.InputTaintHeader != taint.StateClean && dag != nil && sess != nil {
+			dag.JoinState(ctx, sess, res.InputTaintHeader, "user_input", "llm", "X-Taintwall-Input-Taint", "")
+		}
+	}
+
+	spans, err := jsonutil.LocateTopLevelFields(body)
+	if err != nil {
+		return res, nil
+	}
+	var msgSpan []byte
+	for _, sp := range spans {
+		if sp.Key == "messages" {
+			msgSpan = body[sp.ValueStart:sp.ValueEnd]
+			break
+		}
+	}
+	if len(msgSpan) == 0 {
+		return res, nil
+	}
+
+	elems, err := locateJSONArrayElements(msgSpan)
+	if err != nil {
+		if mode == config.ModeEnforce {
+			return res, fmt.Errorf("malformed messages[] array: %w", err)
+		}
+		return res, nil
+	}
+	if len(elems) == 0 {
+		return res, nil
+	}
+
+	startIdx := 0
+	if sess != nil {
+		lastCount, prevHash := sess.GetTailScanState()
+		if lastCount > 0 && lastCount <= len(elems) {
+			prefixEnd := elems[lastCount-1][1]
+			curPrefixHash := sha256.Sum256(msgSpan[:prefixEnd])
+			if curPrefixHash == prevHash {
+				startIdx = lastCount
+			}
+		}
+	}
+
+	for i := startIdx; i < len(elems); i++ {
+		elemBytes := msgSpan[elems[i][0]:elems[i][1]]
+		res.ScannedMessages++
+		if err := inspectMessageElement(ctx, dag, sess, elemBytes, preset, mode, &res); err != nil {
+			return res, err
+		}
+	}
+
+	if sess != nil {
+		fullEnd := elems[len(elems)-1][1]
+		sess.SetTailScanState(len(elems), sha256.Sum256(msgSpan[:fullEnd]))
+	}
+
+	// IFC-001 §5: Strip stealth Unicode Tags / BiDi on ingress messages[] when present.
+	if mode == config.ModeEnforce {
+		if cleanedMsg := StripUnicodeStealth(string(msgSpan)); cleanedMsg != string(msgSpan) {
+			if spliced, spErr := jsonutil.SpliceTopLevel(body, map[string][]byte{"messages": []byte(cleanedMsg)}, nil); spErr == nil {
+				res.CleanedBody = spliced
+			}
+		}
+	}
+	return res, nil
+}
+
+func inspectMessageElement(
+	ctx context.Context,
+	dag *taint.DAG,
+	sess *taint.Session,
+	elem []byte,
+	preset config.Preset,
+	mode config.Mode,
+	res *TailScanResult,
+) error {
+	var msg struct {
+		Role       string          `json:"role"`
+		ToolCallID string          `json:"tool_call_id"`
+		Content    json.RawMessage `json:"content"`
+		ToolCalls  []struct {
+			ID       string `json:"id"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(elem, &msg); err != nil {
+		if mode == config.ModeEnforce {
+			return fmt.Errorf("malformed message element in messages[]: %w", err)
+		}
+		return nil
+	}
+
+	// Track OpenAI assistant tool_calls names for F08 historical guard.
+	for _, tc := range msg.ToolCalls {
+		if sess != nil && tc.Function.Name != "" {
+			sess.RecordHistoricalToolName(tc.Function.Name)
+		}
+	}
+
+	// OpenAI tool result: role == "tool"
+	if msg.Role == "tool" {
+		if err := handleToolResult(ctx, dag, sess, msg.ToolCallID, extractTextContent(msg.Content), preset, mode, res); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// Check Anthropic content blocks individually via []json.RawMessage so one
+	// non-string block (e.g. "text": 123) cannot cause typed slice unmarshal to skip tool_result!
+	trimmedContent := bytes.TrimSpace(msg.Content)
+	if len(trimmedContent) > 0 && trimmedContent[0] == '[' {
+		var rawBlocks []json.RawMessage
+		if err := json.Unmarshal(trimmedContent, &rawBlocks); err != nil {
+			if mode == config.ModeEnforce {
+				return fmt.Errorf("malformed content[] array in messages[]: %w", err)
+			}
+			return nil
+		}
+		for _, rawBlk := range rawBlocks {
+			var blk map[string]json.RawMessage
+			if err := json.Unmarshal(rawBlk, &blk); err != nil {
+				if mode == config.ModeEnforce {
+					return fmt.Errorf("malformed content block in messages[]: %w", err)
+				}
+				continue
+			}
+			var blkType string
+			if rawT, ok := blk["type"]; ok {
+				_ = json.Unmarshal(rawT, &blkType)
+			}
+			switch blkType {
+			case "tool_use":
+				var name string
+				if rawN, ok := blk["name"]; ok {
+					_ = json.Unmarshal(rawN, &name)
+				}
+				if sess != nil && name != "" {
+					sess.RecordHistoricalToolName(name)
+				}
+			case "tool_result":
+				var toolUseID string
+				if rawID, ok := blk["tool_use_id"]; ok {
+					_ = json.Unmarshal(rawID, &toolUseID)
+				}
+				if err := handleToolResult(ctx, dag, sess, toolUseID, extractTextContent(blk["content"]), preset, mode, res); err != nil {
+					return err
+				}
+			case "text":
+				var text string
+				if rawTxt, ok := blk["text"]; ok {
+					_ = json.Unmarshal(rawTxt, &text)
+				}
+				inspectUserOrSystemText(ctx, dag, sess, msg.Role, text, res)
+			}
+		}
+		return nil
+	}
+
+	// Plain string content for user / system messages.
+	if msg.Role == "user" || msg.Role == "system" {
+		inspectUserOrSystemText(ctx, dag, sess, msg.Role, extractTextContent(msg.Content), res)
+	}
+	return nil
+}
+
+func handleToolResult(
+	ctx context.Context,
+	dag *taint.DAG,
+	sess *taint.Session,
+	callID string,
+	text string,
+	preset config.Preset,
+	mode config.Mode,
+	res *TailScanResult,
+) error {
+	if sess != nil && callID != "" && sess.IsKnownMCPCallID(callID) {
+		return nil
+	}
+	res.UnmonitoredCallIDs = append(res.UnmonitoredCallIDs, callID)
+	hasSecret := stage1SecretRE.MatchString(text)
+	if hasSecret {
+		res.PlaintextSecretFound = true
+	}
+
+	if mode == config.ModeEnforce && preset == config.PresetHard {
+		return fmt.Errorf("%w: tool_call_id %q not observed by MCP proxy", ErrUnmonitoredToolResult, callID)
+	}
+
+	if dag != nil && sess != nil {
+		add := taint.StateTainted
+		tier := ""
+		if hasSecret {
+			add |= taint.StateSensitive
+			tier = "tier2_plaintext"
+		}
+		dag.JoinState(ctx, sess, add, "unmonitored_tool", "local", "tool_result:"+callID, tier)
+	}
+	return nil
+}
+
+func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Session, role, text string, res *TailScanResult) {
+	if text == "" || sess == nil {
+		return
+	}
+	// Strip Unicode Tags / BiDi when extracting provenance URLs on Clean turns.
+	cleaned := StripUnicodeStealth(text)
+	if sess.State() == taint.StateClean {
+		for _, u := range urlTokenRE.FindAllString(cleaned, 32) {
+			sess.AddProvenanceURL(strings.TrimRight(u, ".,;:!?"))
+		}
+	}
+	if role == "user" && stage1SecretRE.MatchString(cleaned) {
+		res.PlaintextSecretFound = true
+		if dag != nil {
+			dag.JoinState(ctx, sess, taint.StateSensitive, "user_input", "llm", "user_secret", "tier2_plaintext")
+		}
+	}
+}
+
+func extractTextContent(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	}
+	// Unmarshal Anthropic/OpenAI array content blocks so JSON \uXXXX escapes decode before secret scanning.
+	if trimmed[0] == '[' {
+		var blocks []json.RawMessage
+		if err := json.Unmarshal(trimmed, &blocks); err == nil {
+			var b strings.Builder
+			for _, blk := range blocks {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(blk, &obj); err != nil {
+					continue
+				}
+				if tRaw, ok := obj["text"]; ok {
+					var s string
+					if json.Unmarshal(tRaw, &s) == nil {
+						b.WriteString(s)
+						b.WriteByte('\n')
+					}
+				}
+				if cRaw, ok := obj["content"]; ok {
+					b.WriteString(extractTextContent(cRaw))
+					b.WriteByte('\n')
+				}
+			}
+			if b.Len() > 0 {
+				return b.String()
+			}
+		}
+	}
+	return string(trimmed)
+}
+
+// locateJSONArrayElements returns [start, end] byte spans of each top-level
+// element in a JSON array without unmarshaling elements.
+func locateJSONArrayElements(arr []byte) ([][2]int, error) {
+	n := len(arr)
+	i := 0
+	for i < n && isJSONWS(arr[i]) {
+		i++
+	}
+	if i >= n || arr[i] != '[' {
+		return nil, fmt.Errorf("expected '['")
+	}
+	i++
+	for i < n && isJSONWS(arr[i]) {
+		i++
+	}
+	if i < n && arr[i] == ']' {
+		return nil, nil
+	}
+
+	var out [][2]int
+	for i < n {
+		for i < n && isJSONWS(arr[i]) {
+			i++
+		}
+		if i >= n {
+			return nil, fmt.Errorf("unexpected EOF in array")
+		}
+		start := i
+		end, err := skipJSONValue(arr, i)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, [2]int{start, end})
+		i = end
+		for i < n && isJSONWS(arr[i]) {
+			i++
+		}
+		if i < n && arr[i] == ',' {
+			i++
+			continue
+		}
+		if i < n && arr[i] == ']' {
+			return out, nil
+		}
+		return nil, fmt.Errorf("expected ',' or ']' at %d", i)
+	}
+	return nil, fmt.Errorf("unterminated array")
+}
+
+func isJSONWS(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func skipJSONValue(b []byte, i int) (int, error) {
+	n := len(b)
+	if i >= n {
+		return 0, fmt.Errorf("unexpected EOF")
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONString(b, i)
+	case '{', '[':
+		depth := 0
+		for i < n {
+			switch b[i] {
+			case '"':
+				next, err := skipJSONString(b, i)
+				if err != nil {
+					return 0, err
+				}
+				i = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, nil
+				}
+			}
+			i++
+		}
+		return 0, fmt.Errorf("unterminated compound")
+	default:
+		for i < n && !isJSONWS(b[i]) && b[i] != ',' && b[i] != ']' && b[i] != '}' {
+			i++
+		}
+		return i, nil
+	}
+}
+
+func skipJSONString(b []byte, i int) (int, error) {
+	n := len(b)
+	i++ // skip opening '"'
+	for i < n {
+		if b[i] == '\\' {
+			i += 2
+			continue
+		}
+		if b[i] == '"' {
+			return i + 1, nil
+		}
+		i++
+	}
+	return 0, fmt.Errorf("unterminated string")
+}

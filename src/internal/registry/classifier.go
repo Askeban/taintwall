@@ -69,6 +69,27 @@ var (
 	}
 )
 
+// ResolveEffectiveSink computes the canonical effective sink class and multi-class
+// list for an MCP tool, shared identically by both MCP and LLM Dual Enforcement planes.
+func ResolveEffectiveSink(toolName string, tz config.TrustZone, configuredSinks []string) (effSink SinkClass, sinkClasses []SinkClass) {
+	if len(configuredSinks) > 0 {
+		var maxDecl SinkClass
+		for idx, raw := range configuredSinks {
+			if parsed, err := ParseSinkClass(raw); err == nil {
+				sinkClasses = append(sinkClasses, parsed)
+				if idx == 0 || parsed > maxDecl {
+					maxDecl = parsed
+				}
+			}
+		}
+		if len(sinkClasses) > 0 {
+			return EffectiveSink(maxDecl, tz), sinkClasses
+		}
+	}
+	_, heuristic := ClassifyTool(toolName, tz)
+	return heuristic, nil
+}
+
 // ClassifyTool infers a tool's source labels and effective sink class from its
 // name, description, and mandatory F03 trust_zone floor.
 //

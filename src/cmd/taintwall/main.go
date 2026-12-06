@@ -1,25 +1,30 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/sec-company/taintwall/internal/api"
+	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/propose"
 )
 
-const version = "0.2.0-slice2"
+const version = "0.3.0-slice3"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -40,8 +45,12 @@ func main() {
 		if err := runPropose(os.Args[2:]); err != nil {
 			log.Fatalf("taintwall propose: %v", err)
 		}
-	case "audit", "demo":
-		fmt.Fprintf(os.Stderr, "taintwall %s: planned in Slices 3-4 (RFC-001 v0.3)\n", os.Args[1])
+	case "audit":
+		if err := runAudit(os.Args[2:]); err != nil {
+			log.Fatalf("taintwall audit: %v", err)
+		}
+	case "demo":
+		fmt.Fprintf(os.Stderr, "taintwall demo: planned in Slice 4 (RFC-001 v0.3)\n")
 		os.Exit(2)
 	case "version", "--version", "-v":
 		fmt.Printf("taintwall %s\n", version)
@@ -108,6 +117,7 @@ func runServe(args []string, forcedMode config.Mode) error {
 	if err != nil {
 		return err
 	}
+	defer proxy.Close()
 
 	proxySrv := &http.Server{
 		Addr:              cfg.Listen,
@@ -198,6 +208,172 @@ func runPropose(args []string) error {
 	return err
 }
 
+func runAudit(args []string) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	dbPath := fs.String("db", config.DefaultDBPath, "path to SQLite database")
+	lastFlag := fs.Bool("last", false, "render only the most recent decision")
+	sessionFlag := fs.String("session", "", "filter decisions by session_id")
+	jsonFlag := fs.Bool("json", false, "emit machine-readable JSON")
+	limitFlag := fs.Int("limit", 20, "max decisions to display")
+	approveID := fs.String("approve", "", "out-of-band approve a pending approval_id")
+	denyID := fs.String("deny", "", "out-of-band deny a pending approval_id")
+	apiURL := fs.String("api", "", "optional loopback API base URL (e.g. http://127.0.0.1:8081)")
+	tokenFlag := fs.String("token", "", "bearer token for loopback approval API (or TAINTWALL_API_TOKEN)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	// Out-of-band approval / denial mode.
+	if *approveID != "" || *denyID != "" {
+		targetID := *approveID
+		approve := true
+		if *denyID != "" {
+			targetID = *denyID
+			approve = false
+		}
+		if *apiURL != "" {
+			tok := strings.TrimSpace(*tokenFlag)
+			if tok == "" {
+				tok = strings.TrimSpace(os.Getenv("TAINTWALL_API_TOKEN"))
+			}
+			return callApprovalAPI(*apiURL, targetID, approve, tok)
+		}
+		store, err := audit.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = store.Close() }()
+		mgr := approval.NewManager(config.DefaultApprovalSyncHold, config.DefaultApprovalTTL, store)
+		tkt, err := mgr.Decide(context.Background(), targetID, approve)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("approval %s -> %s (session=%s tool=%s#%s)\n",
+			tkt.ApprovalID, tkt.Status, tkt.SessionID, tkt.ServerName, tkt.ToolName)
+		return nil
+	}
+
+	limit := *limitFlag
+	if *lastFlag {
+		limit = 1
+	}
+
+	store, err := audit.Open(*dbPath)
+	if err != nil {
+		return fmt.Errorf("open db %q: %w", *dbPath, err)
+	}
+	defer func() { _ = store.Close() }()
+
+	recs, err := store.ListDecisions(context.Background(), *sessionFlag, limit)
+	if err != nil {
+		return err
+	}
+
+	if *jsonFlag {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if *lastFlag {
+			if len(recs) == 0 {
+				fmt.Println("{}")
+				return nil
+			}
+			return enc.Encode(recs[0])
+		}
+		if recs == nil {
+			recs = []audit.DecisionRecord{}
+		}
+		return enc.Encode(recs)
+	}
+
+	if len(recs) == 0 {
+		fmt.Println("No audit decisions recorded.")
+		return nil
+	}
+	for i, rec := range recs {
+		if i > 0 {
+			fmt.Println(strings.Repeat("-", 72))
+		}
+		fmt.Print(renderDecisionASCII(rec))
+	}
+	return nil
+}
+
+func callApprovalAPI(baseURL, approvalID string, approve bool, token string) error {
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/approvals/" + approvalID + "/decide"
+	payload, _ := json.Marshal(map[string]bool{"approve": approve})
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("approval API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Println(strings.TrimSpace(string(body)))
+	return nil
+}
+
+func renderDecisionASCII(rec audit.DecisionRecord) string {
+	var b strings.Builder
+	var legs []string
+	if rec.TrifectaLegs.Priv {
+		legs = append(legs, "PRIV")
+	}
+	if rec.TrifectaLegs.Untrusted {
+		legs = append(legs, "UNTRUSTED")
+	}
+	if rec.TrifectaLegs.Egress {
+		legs = append(legs, "EGRESS")
+	}
+	legsStr := "none"
+	if len(legs) > 0 {
+		legsStr = strings.Join(legs, "+")
+	}
+
+	fmt.Fprintf(&b, "SESSION %s | decision=%s | state=%s | trifecta_legs=%d/3 (%s)\n",
+		rec.SessionID, rec.DecisionID, rec.EffectiveState, rec.TrifectaLegs.Count, legsStr)
+	fmt.Fprintf(&b, "PRR: %.1f%% (%d/%d tools stripped)\n",
+		rec.PrivilegeReductionRatio*100.0, rec.StrippedTools.Stripped, rec.StrippedTools.Total)
+	if rec.InjectionPoint != nil {
+		fmt.Fprintf(&b, "INJECTION POINT: %s (%s#%s @ turn %d)\n",
+			rec.InjectionPoint.Node, rec.InjectionPoint.Server, rec.InjectionPoint.Tool, rec.InjectionPoint.Turn)
+	} else {
+		fmt.Fprintf(&b, "INJECTION POINT: none\n")
+	}
+	fmt.Fprintf(&b, "TARGET ARG PROVENANCE: %s\n", rec.TargetArgProvenance.Status)
+	fmt.Fprintf(&b, "OPAQUE SHIELD: %d virtualized, %d deref blocked, %d echoes\n",
+		rec.OpaqueShieldSummary.Virtualized, rec.OpaqueShieldSummary.DerefBlocked, rec.OpaqueShieldSummary.EchoRedacted)
+	fmt.Fprintf(&b, "CAUSAL TREE:\n")
+	for _, anc := range rec.TaintedAncestors {
+		marker := ""
+		if rec.InjectionPoint != nil && rec.InjectionPoint.Node == anc.Node {
+			marker = "  <-- INJECTION POINT"
+		}
+		fmt.Fprintf(&b, "  |-> %s: %s#%s [%s]%s\n", anc.Node, anc.Server, anc.Tool, anc.Label, marker)
+	}
+	toolLabel := "llm#tools[]"
+	if rec.Tool != nil && rec.Tool.Name != "" {
+		toolLabel = rec.Tool.Server + "#" + rec.Tool.Name
+	}
+	fmt.Fprintf(&b, "  +-> %s -> %s (%s / %s)\n", toolLabel, rec.Action, rec.RuleLayer, rec.RuleID)
+	return b.String()
+}
+
 func printUsage() {
 	fmt.Println(`taintwall — Deterministic Runtime Taint Firewall for LLM + MCP Agents
 
@@ -205,7 +381,7 @@ Usage:
   taintwall serve [--config taintwall.yaml] [--mode observe|enforce] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall observe [--config taintwall.yaml] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall propose [--db taintwall.db] [--config taintwall.yaml] [--out taintwall.pinned.yaml]
-  taintwall audit     (planned in Slice 3)
+  taintwall audit [--db taintwall.db] [--last] [--session <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
   taintwall demo      (planned in Slice 4)
   taintwall version`)
 }

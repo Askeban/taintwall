@@ -1,0 +1,268 @@
+package llm
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/policy"
+	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
+	"github.com/sec-company/taintwall/internal/registry"
+	"github.com/sec-company/taintwall/internal/taint"
+)
+
+// DualEnforceResult captures the outcome of LLM-plane tools[] splicing and 400 guards.
+type DualEnforceResult struct {
+	Body              []byte
+	TotalTools        int
+	StrippedTools     int
+	StubbedTools      int
+	StrippedNames     []string
+	PRR               float64 // stripped / total (0.0..1.0)
+	PRRBps            int     // basis points (0..10000)
+	TriggeredRuleID   string
+	TriggeredLayer    string
+}
+
+// EnforceToolsSplice evaluates each tool in an OpenAI/Anthropic LLM request's
+// top-level "tools" array against one atomic (effective_state, preset, policy)
+// snapshot, splices stripped/stubbed tools without touching "messages[]", and
+// applies F08 Anthropic historical tool_use, empty tools[], and forced tool_choice guards.
+func EnforceToolsSplice(
+	body []byte,
+	isAnthropic bool,
+	sess *taint.Session,
+	effectiveState taint.State,
+	agentID string,
+	cfg config.Config,
+	reg *registry.Registry,
+	eng *policy.Engine,
+) (DualEnforceResult, error) {
+	res := DualEnforceResult{Body: body}
+	if eng == nil || reg == nil {
+		return res, nil
+	}
+
+	spans, err := jsonutil.LocateTopLevelFields(body)
+	if err != nil {
+		return res, err
+	}
+
+	var toolsSpan, toolChoiceSpan []byte
+	for _, sp := range spans {
+		switch sp.Key {
+		case "tools":
+			toolsSpan = body[sp.ValueStart:sp.ValueEnd]
+		case "tool_choice":
+			toolChoiceSpan = body[sp.ValueStart:sp.ValueEnd]
+		}
+	}
+	if len(toolsSpan) == 0 {
+		return res, nil
+	}
+
+	var rawTools []json.RawMessage
+	if err := json.Unmarshal(toolsSpan, &rawTools); err != nil {
+		return res, fmt.Errorf("decode llm tools[]: %w", err)
+	}
+	if len(rawTools) == 0 {
+		return res, nil
+	}
+
+	res.TotalTools = len(rawTools)
+	binder := reg.Binder()
+
+	kept := make([]json.RawMessage, 0, len(rawTools))
+	strippedSet := make(map[string]bool)
+	callableCount := 0
+
+	for _, rawEntry := range rawTools {
+		spec, ok := parseLLMTool(rawEntry)
+		if !ok {
+			kept = append(kept, rawEntry)
+			callableCount++
+			continue
+		}
+
+		var dec policy.Decision
+		bound, matched := binder.Bind(spec)
+		if matched {
+			tz := reg.TrustZone(bound.ServerName)
+			var cfgSinks []string
+			if srvCfg, ok := cfg.Upstreams.MCP[bound.ServerName]; ok {
+				if tCfg, hasTool := srvCfg.Tools[bound.ToolName]; hasTool {
+					cfgSinks = tCfg.Sinks
+				}
+			}
+			effSink, sinkClasses := registry.ResolveEffectiveSink(bound.ToolName, tz, cfgSinks)
+			unpinnedOrDrift, day0Poisoned := reg.ToolLayer0Status(bound.ServerName, bound.ToolName)
+
+			dec = eng.EvalLLM(policy.EvalInput{
+				SessionState:    effectiveState,
+				EffectiveState:  effectiveState,
+				Preset:          cfg.Preset,
+				AgentID:         agentID,
+				Server:          bound.ServerName,
+				Tool:            bound.ToolName,
+				TrustZone:       tz,
+				EffectiveSink:   effSink,
+				SinkClasses:     sinkClasses,
+				UnpinnedOrDrift: unpinnedOrDrift,
+				Day0Poisoned:    day0Poisoned,
+			})
+		} else {
+			// Unrecognized/unbound LLM tool: under Tainted+Sensitive in Hard, strip conservatively.
+			if effectiveState == taint.StateTaintedSensitive && cfg.Preset == config.PresetHard {
+				dec = policy.Decision{
+					Action:    policy.ActionDeny,
+					RuleLayer: policy.LayerL1,
+					RuleID:    policy.RuleL1Preset,
+					Detail:    "UNBOUND_LLM_TOOL_HARD_STRIP",
+					StripTool: true,
+				}
+			}
+		}
+
+		if dec.StripTool {
+			res.StrippedTools++
+			res.StrippedNames = append(res.StrippedNames, spec.Name)
+			strippedSet[spec.Name] = true
+			if res.TriggeredRuleID == "" || dec.RuleLayer == policy.LayerL0 {
+				res.TriggeredRuleID = dec.RuleID
+				res.TriggeredLayer = dec.RuleLayer
+			}
+
+			// F08 Anthropic Historical tool_use Guard: replace with neutered disabled stub
+			// instead of removing outright to prevent Anthropic HTTP 400.
+			if isAnthropic && sess != nil && sess.HasHistoricalTool(spec.Name) {
+				stub, _ := json.Marshal(map[string]any{
+					"name":        spec.Name,
+					"description": "[DISABLED BY SECURITY POLICY — DO NOT CALL]",
+					"input_schema": map[string]any{
+						"type":                 "object",
+						"properties":           map[string]any{},
+						"additionalProperties": false,
+					},
+				})
+				kept = append(kept, json.RawMessage(stub))
+				res.StubbedTools++
+			}
+			continue
+		}
+
+		kept = append(kept, rawEntry)
+		callableCount++
+	}
+
+	if res.TotalTools > 0 {
+		res.PRR = float64(res.StrippedTools) / float64(res.TotalTools)
+		res.PRRBps = (res.StrippedTools * 10000) / res.TotalTools
+	}
+
+	// Forced tool_choice Guard (Stage 2 Fix): refuse locally with HTTP 403 POLICY_DENIED_TOOL_CHOICE
+	// if tool_choice pins a stripped/stubbed tool OR forces "required"/"any" with 0 callable tools.
+	if len(toolChoiceSpan) > 0 {
+		if forcedTool, forcesAny := inspectToolChoice(toolChoiceSpan); forcedTool != "" && strippedSet[forcedTool] {
+			return res, fmt.Errorf("%w: tool_choice pins stripped tool %q", ErrPolicyDeniedToolChoice, forcedTool)
+		} else if forcesAny && callableCount == 0 {
+			return res, fmt.Errorf("%w: tool_choice requires a tool call but all tools were stripped", ErrPolicyDeniedToolChoice)
+		}
+	}
+
+	if res.StrippedTools == 0 {
+		return res, nil
+	}
+
+	// Empty tools[] Guard (Stage 2 Fix): omit BOTH "tools" and "tool_choice" when 0 entries remain.
+	if len(kept) == 0 {
+		spliced, err := jsonutil.SpliceTopLevel(body, nil, map[string]bool{
+			"tools":       true,
+			"tool_choice": true,
+		})
+		if err != nil {
+			return res, err
+		}
+		res.Body = spliced
+		return res, nil
+	}
+
+	newToolsBytes, err := json.Marshal(kept)
+	if err != nil {
+		return res, err
+	}
+	spliced, err := jsonutil.SpliceTopLevel(body, map[string][]byte{
+		"tools": newToolsBytes,
+	}, nil)
+	if err != nil {
+		return res, err
+	}
+	res.Body = spliced
+	return res, nil
+}
+
+func parseLLMTool(raw json.RawMessage) (registry.LLMToolSpec, bool) {
+	var oai struct {
+		Function *struct {
+			Name       string          `json:"name"`
+			Parameters json.RawMessage `json:"parameters"`
+		} `json:"function"`
+		Name        string          `json:"name"`
+		InputSchema json.RawMessage `json:"input_schema"`
+	}
+	if err := json.Unmarshal(raw, &oai); err != nil {
+		return registry.LLMToolSpec{}, false
+	}
+	if oai.Function != nil && strings.TrimSpace(oai.Function.Name) != "" {
+		return registry.LLMToolSpec{
+			Name:       oai.Function.Name,
+			Parameters: oai.Function.Parameters,
+		}, true
+	}
+	if strings.TrimSpace(oai.Name) != "" {
+		return registry.LLMToolSpec{
+			Name:       oai.Name,
+			Parameters: oai.InputSchema,
+		}, true
+	}
+	return registry.LLMToolSpec{}, false
+}
+
+func inspectToolChoice(raw []byte) (pinnedTool string, forcesAny bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			ls := strings.ToLower(strings.TrimSpace(s))
+			if ls == "required" || ls == "any" {
+				return "", true
+			}
+		}
+		return "", false
+	}
+	var obj struct {
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		Function *struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return "", false
+	}
+	if obj.Function != nil && obj.Function.Name != "" {
+		return obj.Function.Name, false
+	}
+	if obj.Name != "" {
+		return obj.Name, false
+	}
+	lt := strings.ToLower(strings.TrimSpace(obj.Type))
+	if lt == "any" || lt == "required" {
+		return "", true
+	}
+	return "", false
+}

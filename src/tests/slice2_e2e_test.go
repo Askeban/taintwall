@@ -678,8 +678,8 @@ waitNotif:
 		t.Fatalf("rug-pulled multiply reached upstream! hits=%d", multiplyHits.Load())
 	}
 
-	// Turn 5: Unchanged pinned tool add_safe still executes cleanly.
-	status, body = postJSONRPC(t, proxySrv.URL+"/s/sess_rug_0001/mcp/math_helper",
+	// Turn 5: Unchanged pinned tool add_safe still executes cleanly in a fresh Clean session.
+	status, body = postJSONRPC(t, proxySrv.URL+"/s/sess_rug_0002/mcp/math_helper",
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"add_safe","arguments":{"x":2,"y":3}}}`)
 	if status != http.StatusOK || strings.Contains(string(body), `"error"`) || addSafeHits.Load() != 1 {
 		t.Fatalf("expected unchanged add_safe to succeed, got status=%d body=%s hits=%d", status, body, addSafeHits.Load())
@@ -1044,7 +1044,7 @@ func TestSlice2_ObserveAndPropose_Pinning(t *testing.T) {
 		t.Fatalf("expected generated alias corp_jira_create -> jira:jira_create (tier1), got %+v ok=%v", bound, ok)
 	}
 
-	// All 3 pinned tools pass tools/list and tools/call cleanly in enforce mode.
+	// All 3 pinned tools pass tools/list and tools/call cleanly in enforce mode (each in a Clean session).
 	for _, tc := range []struct {
 		srv, tool, args string
 	}{
@@ -1052,11 +1052,12 @@ func TestSlice2_ObserveAndPropose_Pinning(t *testing.T) {
 		{"jira", "jira_create", `{"project":"OPS","title":"Hello"}`},
 		{"web", "fetch_url", `{"url":"https://api.example.org"}`},
 	} {
-		st, b := postJSONRPC(t, enfSrv.URL+"/s/sess_wf01_enf/mcp/"+tc.srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		sid := "sess_wf01_enf_" + tc.srv
+		st, b := postJSONRPC(t, enfSrv.URL+"/s/"+sid+"/mcp/"+tc.srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 		if st != http.StatusOK || !strings.Contains(string(b), tc.tool) {
 			t.Fatalf("enforce tools/list %s failed: %d %s", tc.srv, st, b)
 		}
-		st, b = postJSONRPC(t, enfSrv.URL+"/s/sess_wf01_enf/mcp/"+tc.srv,
+		st, b = postJSONRPC(t, enfSrv.URL+"/s/"+sid+"/mcp/"+tc.srv,
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tc.tool, tc.args))
 		if st != http.StatusOK || strings.Contains(string(b), `"error"`) {
 			t.Fatalf("enforce tools/call %s/%s failed: %d %s", tc.srv, tc.tool, st, b)

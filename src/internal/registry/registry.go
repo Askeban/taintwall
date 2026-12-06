@@ -449,6 +449,38 @@ func (r *Registry) IsServerDirty(server string) bool {
 	return srv.dirty
 }
 
+// ToolLayer0Status returns the read-only Layer-0 supply-chain status of (server, tool)
+// for Dual Enforcement on the LLM tools[] plane without mutating counters.
+func (r *Registry) ToolLayer0Status(server, toolName string) (unpinnedOrDrift, day0Poisoned bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	srv, ok := r.servers[server]
+	if !ok {
+		return true, false
+	}
+	if strings.TrimSpace(toolName) == "" || toolName != strings.TrimSpace(toolName) {
+		return true, false
+	}
+	if blk, isBlocked := srv.blocked[toolName]; isBlocked {
+		if blk.ruleID == RuleL0Day0Poison {
+			return false, true
+		}
+		return true, false
+	}
+	if srv.dirty {
+		return true, false
+	}
+	if _, isPinned := srv.pins[toolName]; !isPinned {
+		return true, false
+	}
+	if srv.listSeen {
+		if _, isVerified := srv.verified[toolName]; !isVerified {
+			return true, false
+		}
+	}
+	return false, false
+}
+
 // Counters returns atomic Layer-0 supply-chain block and invalidation counters.
 func (r *Registry) Counters() (rugPullBlocked, day0Blocked, listChangedInvalidations int64) {
 	return r.rugPullBlocked.Load(), r.day0Blocked.Load(), r.listChangedCount.Load()

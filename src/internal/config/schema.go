@@ -53,6 +53,9 @@ const (
 	DefaultMaxBodyBytes         = int64(10 * 1024 * 1024) // 10 MB
 	DefaultSessionTTL           = 30 * time.Minute
 	DefaultSourceBarrierTimeout = 5 * time.Second
+	DefaultApprovalSyncHold     = 25 * time.Second
+	DefaultApprovalTTL          = 15 * time.Minute
+	DefaultAuditRingSize        = 4096
 	DefaultAuditOverflow        = AuditOverflowDropWarn
 )
 
@@ -62,6 +65,7 @@ var validUpstreamName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 type Config struct {
 	Listen               string              `yaml:"listen"`
 	APIListen            string              `yaml:"api_listen"`
+	APIToken             string              `yaml:"api_token,omitempty"`
 	DBPath               string              `yaml:"db_path"`
 	Mode                 Mode                `yaml:"mode"`
 	Preset               Preset              `yaml:"preset"`
@@ -69,6 +73,9 @@ type Config struct {
 	MaxBodyBytes         int64               `yaml:"max_body_bytes"`
 	SessionTTL           time.Duration       `yaml:"session_ttl"`
 	SourceBarrierTimeout time.Duration       `yaml:"source_barrier_timeout"`
+	ApprovalSyncHold     time.Duration       `yaml:"approval_sync_hold,omitempty"`
+	ApprovalTTL          time.Duration       `yaml:"approval_ttl,omitempty"`
+	AuditRingSize        int                 `yaml:"audit_ring_size,omitempty"`
 	AuditOverflow        AuditOverflowPolicy `yaml:"audit_overflow"`
 	AllowedOutputDomains []string            `yaml:"allowed_output_domains"`
 	Upstreams            UpstreamsConfig     `yaml:"upstreams"`
@@ -106,19 +113,38 @@ func (u *LLMUpstream) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+// MCPToolConfig holds optional per-tool source/sink/memory metadata overrides.
+type MCPToolConfig struct {
+	Sources         []string `yaml:"sources,omitempty"`          // trusted | untrusted | sensitive
+	Sinks           []string `yaml:"sinks,omitempty"`            // read-only | internal-write | external-egress | destructive
+	MemoryOp        string   `yaml:"memory_op,omitempty"`        // memory-read | memory-write
+	MemoryNamespace string   `yaml:"memory_namespace,omitempty"` // default: "default"
+}
+
 // MCPUpstream represents a remote MCP server and its security metadata.
 type MCPUpstream struct {
-	URL       string            `yaml:"url"`
-	TrustZone TrustZone         `yaml:"trust_zone"`
-	Pins      map[string]string `yaml:"pins,omitempty"`    // tool_name -> schema_sha256
-	Aliases   map[string]string `yaml:"aliases,omitempty"` // llm_tool_name -> mcp_tool_name
+	URL       string                   `yaml:"url"`
+	TrustZone TrustZone                `yaml:"trust_zone"`
+	Pins      map[string]string        `yaml:"pins,omitempty"`    // tool_name -> schema_sha256
+	Aliases   map[string]string        `yaml:"aliases,omitempty"` // llm_tool_name -> mcp_tool_name
+	Tools     map[string]MCPToolConfig `yaml:"tools,omitempty"`   // optional per-tool source/sink/memory metadata
 }
 
 // CustomRule defines an optional Layer-2 cel-go policy rule (compiled in Slice 3).
 type CustomRule struct {
 	ID     string `yaml:"id"`
 	When   string `yaml:"when"`
-	Action string `yaml:"action"` // allow | require_approval | deny
+	Action string `yaml:"action,omitempty"` // allow | require_approval | deny
+	Effect string `yaml:"effect,omitempty"` // alias for action (IFC-001 §7.4)
+}
+
+// EffectiveAction returns the normalized lowercase action ("allow", "require_approval", "deny").
+func (r CustomRule) EffectiveAction() string {
+	a := strings.TrimSpace(r.Action)
+	if a == "" {
+		a = strings.TrimSpace(r.Effect)
+	}
+	return strings.ToLower(a)
 }
 
 // Default returns a Config populated with safe v1 defaults.
@@ -166,6 +192,15 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.SourceBarrierTimeout == 0 {
 		c.SourceBarrierTimeout = DefaultSourceBarrierTimeout
+	}
+	if c.ApprovalSyncHold == 0 {
+		c.ApprovalSyncHold = DefaultApprovalSyncHold
+	}
+	if c.ApprovalTTL == 0 {
+		c.ApprovalTTL = DefaultApprovalTTL
+	}
+	if c.AuditRingSize == 0 {
+		c.AuditRingSize = DefaultAuditRingSize
 	}
 	if c.AuditOverflow == "" {
 		c.AuditOverflow = DefaultAuditOverflow
@@ -253,10 +288,10 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(rule.When) == "" {
 			return fmt.Errorf("rules[%d].when is required", i)
 		}
-		switch rule.Action {
+		switch rule.EffectiveAction() {
 		case "allow", "require_approval", "deny":
 		default:
-			return fmt.Errorf("rules[%d].action %q invalid: must be allow, require_approval, or deny", i, rule.Action)
+			return fmt.Errorf("rules[%d].action %q invalid: must be allow, require_approval, or deny", i, rule.EffectiveAction())
 		}
 	}
 

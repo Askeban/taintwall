@@ -19,14 +19,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
+	"github.com/sec-company/taintwall/internal/protocol/llm"
 	"github.com/sec-company/taintwall/internal/protocol/mcp"
 	"github.com/sec-company/taintwall/internal/registry"
+	"github.com/sec-company/taintwall/internal/taint"
 )
 
-// LLMRequestModifier allows downstream slices (Dual Enforcement / F04) to inspect
+// LLMRequestModifier allows downstream slices or tests to inspect
 // or splice LLM JSON bodies before forwarding upstream.
 type LLMRequestModifier func(ctx context.Context, route RouteInfo, body []byte) ([]byte, error)
 
@@ -38,7 +42,7 @@ type proxyOptions struct {
 	reg   *registry.Registry
 }
 
-// WithAuditStore attaches a metadata-only SQLite WAL store for observe-mode recording.
+// WithAuditStore attaches a metadata-only SQLite WAL store for observe-mode & Slice 3 persistence.
 func WithAuditStore(store *audit.Store) Option {
 	return func(o *proxyOptions) {
 		o.store = store
@@ -60,6 +64,7 @@ type HealthMetrics struct {
 	RugPullBlockedCount       int64        `json:"rug_pull_blocked_count"`
 	Day0PoisonBlockedCount    int64        `json:"day0_poison_blocked_count"`
 	ListChangedInvalidations  int64        `json:"list_changed_invalidations"`
+	AuditDroppedEvents        uint64       `json:"audit_dropped_events"`
 }
 
 var ErrMCPInspectFailed = errors.New("MCP_RESPONSE_INSPECT_FAILED")
@@ -72,6 +77,11 @@ type Proxy struct {
 	llmModifier    LLMRequestModifier
 	reg            *registry.Registry
 	store          *audit.Store
+	dag            *taint.DAG
+	policyEngine   *policy.Engine
+	approvalMgr    *approval.Manager
+	auditMetrics   *audit.Metrics
+	auditRing      *audit.RingBuffer
 	mcpInterceptor *mcp.Interceptor
 	transport      *http.Transport
 	noRedirClient  *http.Client
@@ -81,8 +91,8 @@ type Proxy struct {
 	ssrfBlocked    atomic.Int64
 }
 
-// NewProxy constructs a validated reverse proxy with hardened transport defaults
-// and fail-closed Slice 2 MCP pinning & Day-0 poisoning enforcement.
+// NewProxy constructs a validated reverse proxy with hardened transport defaults,
+// Slice 2 MCP pinning & Day-0 protection, and Slice 3 IFC taint/policy/approval engine.
 func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModifier, opts ...Option) (*Proxy, error) {
 	if logger == nil {
 		logger = log.Default()
@@ -108,10 +118,27 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		}
 	}
 
+	eng, err := policy.NewEngine(cfg.Preset, cfg.Rules)
+	if err != nil {
+		return nil, fmt.Errorf("init policy engine: %w", err)
+	}
+
+	var taintPers taint.Persister
+	var apprPers approval.StorePersister
+	if opt.store != nil {
+		taintPers = opt.store
+		apprPers = opt.store
+	}
+	dag := taint.NewDAG(cfg.SessionTTL, cfg.SourceBarrierTimeout, taintPers)
+	apprMgr := approval.NewManager(cfg.ApprovalSyncHold, cfg.ApprovalTTL, apprPers)
+	metrics := audit.NewMetrics()
+	ring := audit.NewRingBuffer(cfg.AuditRingSize, cfg.AuditOverflow, opt.store, metrics)
+
 	llmURLs := make(map[string]*url.URL, len(cfg.Upstreams.LLM))
 	for k, v := range cfg.Upstreams.LLM {
 		u, err := url.Parse(v.URL)
 		if err != nil {
+			ring.Close()
 			return nil, fmt.Errorf("parse llm upstream %q: %w", k, err)
 		}
 		llmURLs[k] = u
@@ -121,6 +148,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 	for k, v := range cfg.Upstreams.MCP {
 		u, err := url.Parse(v.URL)
 		if err != nil {
+			ring.Close()
 			return nil, fmt.Errorf("parse mcp upstream %q: %w", k, err)
 		}
 		mcpURLs[k] = u
@@ -147,13 +175,21 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		},
 	}
 
+	ic := mcp.NewInterceptor(reg, opt.store, cfg.Mode, logger)
+	ic.ConfigureSlice3(cfg, dag, eng, apprMgr, ring, metrics)
+
 	p := &Proxy{
 		cfg:            cfg,
 		logger:         logger,
 		llmModifier:    llmModifier,
 		reg:            reg,
 		store:          opt.store,
-		mcpInterceptor: mcp.NewInterceptor(reg, opt.store, cfg.Mode, logger),
+		dag:            dag,
+		policyEngine:   eng,
+		approvalMgr:    apprMgr,
+		auditMetrics:   metrics,
+		auditRing:      ring,
+		mcpInterceptor: ic,
 		transport:      tr,
 		noRedirClient:  client,
 		llmUpstreams:   llmURLs,
@@ -171,15 +207,33 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 	return p, nil
 }
 
-// Registry returns the proxy's Tool Registry.
-func (p *Proxy) Registry() *registry.Registry {
-	return p.reg
+// Close flushes the async audit ring buffer cleanly on shutdown.
+func (p *Proxy) Close() {
+	if p.auditRing != nil {
+		p.auditRing.Close()
+	}
 }
 
+// Registry returns the proxy's Tool Registry.
+func (p *Proxy) Registry() *registry.Registry { return p.reg }
+
 // Binder returns the proxy's F08 3-tier normalized LLM<->MCP tool binder.
-func (p *Proxy) Binder() *registry.Binder {
-	return p.reg.Binder()
-}
+func (p *Proxy) Binder() *registry.Binder { return p.reg.Binder() }
+
+// DAG returns the proxy's 2-bit session taint DAG.
+func (p *Proxy) DAG() *taint.DAG { return p.dag }
+
+// PolicyEngine returns the Hybrid 3-Layer Policy Engine.
+func (p *Proxy) PolicyEngine() *policy.Engine { return p.policyEngine }
+
+// ApprovalManager returns the F10 Two-Phase Approval Manager.
+func (p *Proxy) ApprovalManager() *approval.Manager { return p.approvalMgr }
+
+// AuditMetrics returns the lock-free Metrics collector for /api/v1/metrics.
+func (p *Proxy) AuditMetrics() *audit.Metrics { return p.auditMetrics }
+
+// AuditRing returns the F12 async audit ring buffer.
+func (p *Proxy) AuditRing() *audit.RingBuffer { return p.auditRing }
 
 // Metrics returns a point-in-time snapshot for /api/v1/health.
 func (p *Proxy) Metrics() HealthMetrics {
@@ -191,10 +245,11 @@ func (p *Proxy) Metrics() HealthMetrics {
 		RugPullBlockedCount:       rugPull,
 		Day0PoisonBlockedCount:    day0,
 		ListChangedInvalidations:  listChanged,
+		AuditDroppedEvents:        p.auditMetrics.AuditDroppedEvents(),
 	}
 }
 
-// ServeHTTP routes, validates, and reverse-proxies LLM and MCP requests.
+// ServeHTTP routes, validates, enforces IFC policy, and reverse-proxies LLM and MCP requests.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var bodyBytes []byte
 	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -256,10 +311,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			route.SessionID, route.AgentID, route.UpstreamName)
 	}
 
-	var mcpPlan *mcp.RequestPlan
+	// Resolve/create session in Taint DAG with sub-agent lineage inheritance.
+	sess, sessWarn, sessErr := p.dag.GetOrCreateSession(r.Context(), route.SessionID, route.ParentSessionID, route.AgentID, p.cfg.Preset)
+	if sessErr != nil {
+		if errors.Is(sessErr, taint.ErrUnknownParentSession) {
+			writeJSONError(w, http.StatusBadRequest, "UNKNOWN_PARENT_SESSION", sessErr.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "SESSION_ERROR", sessErr.Error())
+		return
+	}
+	if sessWarn != "" {
+		p.logger.Printf("WARN %s session_id=%s", sessWarn, route.SessionID)
+	}
 
-	// Body validation & modification on any request carrying a non-empty body.
-	// Fail closed in enforce mode against Content-Type smuggling.
+	var mcpPlan *mcp.RequestPlan
+	var llmEffectiveState taint.State
+
+	// Body validation & enforcement on any request carrying a non-empty body.
 	if len(bodyBytes) > 0 {
 		if !isJSONContentType(r.Header.Get("Content-Type")) {
 			if p.cfg.Mode == config.ModeEnforce {
@@ -279,9 +348,147 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				p.logger.Printf("WARN malformed llm json in observe mode session_id=%s: %v", route.SessionID, err)
 			} else {
+				sess.NextTurn()
 				if p.cfg.Mode == config.ModeObserve {
 					p.mcpInterceptor.ObserveLLMTools(r.Context(), route.SessionID, route.ParentSessionID, bodyBytes)
 				}
+
+				// F04: Incremental messages[] tail scan (UNMONITORED_TOOL_RESULT + provenance URLs + ingress Unicode strip).
+				tailRes, tailErr := llm.ScanMessagesTail(
+					r.Context(), p.dag, sess, bodyBytes,
+					r.Header.Get("X-Taintwall-Input-Taint"),
+					p.cfg.Preset, p.cfg.Mode,
+				)
+				if tailErr != nil {
+					if errors.Is(tailErr, llm.ErrUnmonitoredToolResult) {
+						decID := audit.NewDecisionID()
+						p.auditMetrics.RecordDeny(policy.RuleF04Unmonitored)
+						snap := sess.Snapshot()
+						_ = p.auditRing.Enqueue(audit.DecisionRecord{
+							DecisionID:          decID,
+							PolicyVersion:       p.policyEngine.PolicyVersion(),
+							SessionID:           route.SessionID,
+							Turn:                snap.Turn,
+							SessionState:        snap.StateName,
+							EffectiveState:      snap.StateName,
+							Action:              "DENY_AND_STRIP",
+							RuleLayer:           policy.LayerL1,
+							RuleID:              policy.RuleF04Unmonitored,
+							Detail:              tailErr.Error(),
+							TrifectaLegs:        audit.ComputeTrifectaLegs(snap.State, false),
+							InjectionPoint:      snap.InjectionPoint,
+							TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+							TaintedAncestors:    snap.Ancestors,
+						})
+						writeJSONError(w, http.StatusForbidden, "UNMONITORED_TOOL_RESULT", tailErr.Error())
+						return
+					}
+					if p.cfg.Mode == config.ModeEnforce {
+						writeJSONError(w, http.StatusBadRequest, "MALFORMED_MESSAGES_JSON", tailErr.Error())
+						return
+					}
+				}
+				if len(tailRes.CleanedBody) > 0 {
+					bodyBytes = tailRes.CleanedBody
+				}
+				if len(tailRes.UnmonitoredCallIDs) > 0 {
+					p.auditMetrics.IncBlockRule(policy.RuleF04Unmonitored)
+					snap := sess.Snapshot()
+					_ = p.auditRing.Enqueue(audit.DecisionRecord{
+						DecisionID:          audit.NewDecisionID(),
+						PolicyVersion:       p.policyEngine.PolicyVersion(),
+						SessionID:           route.SessionID,
+						Turn:                snap.Turn,
+						SessionState:        snap.StateName,
+						EffectiveState:      snap.StateName,
+						Action:              "UNMONITORED_TOOL_RESULT",
+						RuleLayer:           policy.LayerL1,
+						RuleID:              policy.RuleF04Unmonitored,
+						Detail:              "auto_tainted:" + strings.Join(tailRes.UnmonitoredCallIDs, ","),
+						TrifectaLegs:        audit.ComputeTrifectaLegs(snap.State, false),
+						InjectionPoint:      snap.InjectionPoint,
+						TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+						TaintedAncestors:    snap.Ancestors,
+					})
+				}
+
+				// Dual Enforcement LLM tools[] splice from one atomic snapshot.
+				llmEffectiveState = sess.EffectiveState()
+				if p.cfg.Mode == config.ModeEnforce {
+					isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
+						strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
+					dualRes, dualErr := llm.EnforceToolsSplice(
+						bodyBytes, isAnthropic, sess, llmEffectiveState,
+						route.AgentID, p.cfg, p.reg, p.policyEngine,
+					)
+					if dualErr != nil {
+						if errors.Is(dualErr, llm.ErrPolicyDeniedToolChoice) {
+							decID := audit.NewDecisionID()
+							ruleID := dualRes.TriggeredRuleID
+							if ruleID == "" {
+								ruleID = policy.RuleL1Preset
+							}
+							p.auditMetrics.RecordDeny(ruleID)
+							snap := sess.Snapshot()
+							_ = p.auditRing.Enqueue(audit.DecisionRecord{
+								DecisionID:              decID,
+								PolicyVersion:           p.policyEngine.PolicyVersion(),
+								SessionID:               route.SessionID,
+								Turn:                    snap.Turn,
+								SessionState:            snap.StateName,
+								EffectiveState:          llmEffectiveState.String(),
+								Action:                  "DENY_AND_STRIP",
+								RuleLayer:               dualRes.TriggeredLayer,
+								RuleID:                  ruleID,
+								Detail:                  dualErr.Error(),
+								TrifectaLegs:            audit.ComputeTrifectaLegs(llmEffectiveState, true),
+								PrivilegeReductionRatio: dualRes.PRR,
+								StrippedTools:           audit.StrippedToolsSummary{Stripped: dualRes.StrippedTools, Total: dualRes.TotalTools},
+								InjectionPoint:          snap.InjectionPoint,
+								TargetArgProvenance:     audit.TargetArgProvenance{Status: "N/A"},
+								TaintedAncestors:        snap.Ancestors,
+							})
+							writeJSONErrorWithDecision(w, http.StatusForbidden, "POLICY_DENIED_TOOL_CHOICE", dualErr.Error(), decID)
+							return
+						}
+						writeJSONError(w, http.StatusBadRequest, "MALFORMED_TOOLS_JSON", dualErr.Error())
+						return
+					}
+					bodyBytes = dualRes.Body
+					if dualRes.StrippedTools > 0 {
+						snap := sess.Snapshot()
+						ruleID := dualRes.TriggeredRuleID
+						if ruleID == "" {
+							ruleID = policy.RuleL1Preset
+						}
+						layer := dualRes.TriggeredLayer
+						if layer == "" {
+							layer = policy.LayerL1
+						}
+						if err := p.auditRing.Enqueue(audit.DecisionRecord{
+							DecisionID:              audit.NewDecisionID(),
+							PolicyVersion:           p.policyEngine.PolicyVersion(),
+							SessionID:               route.SessionID,
+							Turn:                    snap.Turn,
+							SessionState:            snap.StateName,
+							EffectiveState:          llmEffectiveState.String(),
+							Action:                  "DENY_AND_STRIP",
+							RuleLayer:               layer,
+							RuleID:                  ruleID,
+							Detail:                  "LLM_TOOLS_STRIPPED:" + strings.Join(dualRes.StrippedNames, ","),
+							TrifectaLegs:            audit.ComputeTrifectaLegs(llmEffectiveState, true),
+							PrivilegeReductionRatio: dualRes.PRR,
+							StrippedTools:           audit.StrippedToolsSummary{Stripped: dualRes.StrippedTools, Total: dualRes.TotalTools},
+							InjectionPoint:          snap.InjectionPoint,
+							TargetArgProvenance:     audit.TargetArgProvenance{Status: "N/A"},
+							TaintedAncestors:        snap.Ancestors,
+						}); errors.Is(err, audit.ErrAuditBackpressure) {
+							writeJSONError(w, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
+							return
+						}
+					}
+				}
+
 				if p.llmModifier != nil {
 					mod, err := p.llmModifier(r.Context(), route, bodyBytes)
 					if err != nil {
@@ -295,6 +502,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+
 		case RouteMCP:
 			dup, err := jsonutil.HasDuplicateKeys(bodyBytes)
 			if err != nil || dup {
@@ -306,10 +514,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				p.logger.Printf("WARN invalid/duplicate mcp json in observe mode session_id=%s dup=%v err=%v",
 					route.SessionID, dup, err)
 			} else {
-				plan, inspErr := p.mcpInterceptor.InspectRequest(
+				sess.NextTurn()
+				plan, inspErr := p.mcpInterceptor.InspectRequestWithContext(
 					r.Context(), route.SessionID, route.ParentSessionID, route.UpstreamName, bodyBytes,
+					mcp.CallContext{
+						Session:        sess,
+						AgentID:        route.AgentID,
+						ApprovalHeader: r.Header.Get("X-Taintwall-Approval-ID"),
+						ToolCallID:     r.Header.Get("X-Tool-Call-ID"),
+					},
 				)
 				if inspErr != nil {
+					if errors.Is(inspErr, audit.ErrAuditBackpressure) {
+						writeJSONError(w, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
+						return
+					}
 					if p.cfg.Mode == config.ModeEnforce {
 						writeJSONRPCErr(w, http.StatusOK, mcp.ErrCodePolicyDenied, registry.RuleL0RugPull,
 							"MCP request inspection failed closed")
@@ -318,6 +537,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					p.logger.Printf("WARN mcp inspect error in observe mode session_id=%s: %v", route.SessionID, inspErr)
 				} else if plan != nil {
 					mcpPlan = plan
+					defer p.mcpInterceptor.ReleaseInFlight(sess, mcpPlan)
 					if len(plan.ShortCircuitBody) > 0 {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(http.StatusOK)
@@ -356,6 +576,49 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.Out.Header.Set("Accept-Encoding", "identity")
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
+			if route.Kind == RouteLLM && p.cfg.Mode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				ct := strings.ToLower(resp.Header.Get("Content-Type"))
+				isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
+					strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
+				fsm := llm.NewOutputFSM(llmEffectiveState, p.cfg.Preset, p.cfg.AllowedOutputDomains, sess)
+				if strings.Contains(ct, "text/event-stream") {
+					if err := unwrapUnsupportedEncoding(resp); err != nil {
+						return err
+					}
+					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, p.cfg.MaxBodyBytes, func(count int) {
+						if count > 0 {
+							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+						}
+					})
+					resp.ContentLength = -1
+					resp.Header.Del("Content-Length")
+					return nil
+				}
+				if isJSONContentType(ct) {
+					if err := unwrapUnsupportedEncoding(resp); err != nil {
+						return err
+					}
+					rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxBodyBytes+1))
+					_ = resp.Body.Close()
+					if readErr != nil {
+						return readErr
+					}
+					if int64(len(rawResp)) > p.cfg.MaxBodyBytes {
+						return fmt.Errorf("upstream LLM JSON response exceeds max_body_bytes (%d)", p.cfg.MaxBodyBytes)
+					}
+					outBody, changed := llm.SanitizeLLMJSONResponse(rawResp, fsm)
+					if changed && fsm.RedactedCount() > 0 {
+						p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+					}
+					resp.Body = io.NopCloser(bytes.NewReader(outBody))
+					resp.ContentLength = int64(len(outBody))
+					resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
+					return nil
+				}
+				return nil
+			}
+
 			if route.Kind != RouteMCP {
 				return nil
 			}
@@ -364,7 +627,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if err := unwrapUnsupportedEncoding(resp); err != nil {
 					return err
 				}
-				resp.Body = newSSEEndpointRewriter(
+				// Apply F02 joins + release F06 barriers once SSE stream finishes (or on close).
+				wrappedBody := newSSEEndpointRewriter(
 					resp.Body,
 					target,
 					route.LineageRaw,
@@ -381,8 +645,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						)
 					}, p.cfg.MaxBodyBytes),
 				)
-				// Rewriting SSE endpoints/tools/list or prepending denied batch frames
-				// changes byte length; clear upstream Content-Length so net/http streams chunked.
+				if mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
+					resp.Body = &onCloseReadCloser{
+						ReadCloser: wrappedBody,
+						onClose: func() {
+							p.mcpInterceptor.FinalizeCalls(r.Context(), sess, mcpPlan)
+						},
+					}
+				} else {
+					resp.Body = wrappedBody
+				}
 				resp.ContentLength = -1
 				resp.Header.Del("Content-Length")
 				return nil
@@ -415,6 +687,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					outBody = rawResp
 				}
 
+				// Apply F02 taint joins + memory_taint + release F06 source barriers.
+				p.mcpInterceptor.FinalizeCalls(r.Context(), sess, mcpPlan)
+
 				resp.Body = io.NopCloser(bytes.NewReader(outBody))
 				resp.ContentLength = int64(len(outBody))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
@@ -446,6 +721,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rp.ServeHTTP(w, r)
+}
+
+type onCloseReadCloser struct {
+	io.ReadCloser
+	onClose func()
+	closed  atomic.Bool
+}
+
+func (o *onCloseReadCloser) Close() error {
+	err := o.ReadCloser.Close()
+	if o.closed.CompareAndSwap(false, true) && o.onClose != nil {
+		o.onClose()
+	}
+	return err
 }
 
 // UpstreamClient returns the hardened http.Client (with CheckRedirect disabled) for Mode B / tests.
@@ -548,6 +837,18 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 		"error": map[string]any{
 			"code":    code,
 			"message": msg,
+		},
+	})
+}
+
+func writeJSONErrorWithDecision(w http.ResponseWriter, status int, code, msg, decisionID string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"code":        code,
+			"message":     msg,
+			"decision_id": decisionID,
 		},
 	})
 }

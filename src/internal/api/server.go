@@ -1,26 +1,46 @@
-// Package api provides Taintwall's loopback JSON status and audit API.
+// Package api provides Taintwall's loopback JSON status, metrics, audit, and
+// token-gated out-of-band approval API (RFC-001 v0.3 §8).
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 
+	"github.com/sec-company/taintwall/internal/approval"
+	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
+	"github.com/sec-company/taintwall/internal/taint"
 )
 
-// MetricsSource exposes runtime proxy health metrics.
+// MetricsSource exposes runtime proxy health metrics (Slice 1 backward-compatible).
 type MetricsSource interface {
 	Metrics() httpproxy.HealthMetrics
 }
 
-// NewHandler constructs the read-only v1 JSON API mux.
-func NewHandler(cfg config.Config, version string, metrics MetricsSource) http.Handler {
+// Slice3Source optionally exposes Slice 3 runtime subsystems for /api/v1/{metrics,sessions,audit,approvals}.
+type Slice3Source interface {
+	MetricsSource
+	DAG() *taint.DAG
+	ApprovalManager() *approval.Manager
+	AuditMetrics() *audit.Metrics
+	AuditRing() *audit.RingBuffer
+}
+
+// NewHandler constructs the read-only v1 JSON API mux plus token-gated approval endpoint.
+func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handler {
 	mux := http.NewServeMux()
+	s3, _ := src.(Slice3Source)
+
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		var m httpproxy.HealthMetrics
-		if metrics != nil {
-			m = metrics.Metrics()
+		if src != nil {
+			m = src.Metrics()
 		}
 		if m.SessionChurnAlerts == nil {
 			m.SessionChurnAlerts = []httpproxy.ChurnAlert{}
@@ -37,7 +57,135 @@ func NewHandler(cfg config.Config, version string, metrics MetricsSource) http.H
 			"rug_pull_blocked_count":      m.RugPullBlockedCount,
 			"day0_poison_blocked_count":   m.Day0PoisonBlockedCount,
 			"list_changed_invalidations":  m.ListChangedInvalidations,
+			"audit_dropped_events":        m.AuditDroppedEvents,
 		})
 	})
+
+	mux.HandleFunc("GET /api/v1/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		var snap audit.MetricsSnapshot
+		if s3 != nil && s3.AuditMetrics() != nil {
+			snap = s3.AuditMetrics().Snapshot()
+		} else {
+			snap = audit.NewMetrics().Snapshot()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+
+	mux.HandleFunc("GET /api/v1/sessions", func(w http.ResponseWriter, _ *http.Request) {
+		sessions := []taint.SessionSnapshot{}
+		if s3 != nil && s3.DAG() != nil {
+			sessions = s3.DAG().ListSessions()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sessions": sessions,
+		})
+	})
+
+	mux.HandleFunc("GET /api/v1/audit", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.URL.Query().Get("session"))
+		limit := 50
+		if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+			if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 500 {
+				limit = n
+			}
+		}
+		recs := []audit.DecisionRecord{}
+		if s3 != nil && s3.AuditRing() != nil {
+			if got := s3.AuditRing().Recent(r.Context(), sessionID, limit); got != nil {
+				recs = got
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"decisions": recs,
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/approvals/{id}/decide", func(w http.ResponseWriter, r *http.Request) {
+		expectedToken := strings.TrimSpace(cfg.APIToken)
+		if expectedToken == "" {
+			expectedToken = strings.TrimSpace(os.Getenv("TAINTWALL_API_TOKEN"))
+		}
+		// Fail closed if no API token is configured or bearer header does not match in constant time.
+		if expectedToken == "" {
+			writeAPIError(w, http.StatusForbidden, "APPROVAL_API_TOKEN_NOT_CONFIGURED",
+				"configure api_token or TAINTWALL_API_TOKEN to use approval decisions")
+			return
+		}
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if !strings.HasPrefix(authHdr, "Bearer ") {
+			writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing Bearer token")
+			return
+		}
+		provided := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) != 1 {
+			writeAPIError(w, http.StatusForbidden, "FORBIDDEN", "invalid approval API token")
+			return
+		}
+
+		if s3 == nil || s3.ApprovalManager() == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "APPROVAL_MANAGER_UNAVAILABLE", "approval manager not initialized")
+			return
+		}
+
+		approvalID := strings.TrimSpace(r.PathValue("id"))
+		if approvalID == "" {
+			writeAPIError(w, http.StatusBadRequest, "MISSING_APPROVAL_ID", "approval id is required")
+			return
+		}
+
+		var body struct {
+			Approve  *bool  `json:"approve"`
+			Decision string `json:"decision"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "INVALID_JSON", "expected JSON body with approve: true|false")
+			return
+		}
+		var approve bool
+		switch {
+		case body.Approve != nil:
+			approve = *body.Approve
+		case strings.EqualFold(strings.TrimSpace(body.Decision), "approve"):
+			approve = true
+		case strings.EqualFold(strings.TrimSpace(body.Decision), "deny"):
+			approve = false
+		default:
+			writeAPIError(w, http.StatusBadRequest, "MISSING_DECISION", "specify approve: true|false or decision: approve|deny")
+			return
+		}
+
+		tkt, err := s3.ApprovalManager().Decide(r.Context(), approvalID, approve)
+		if err != nil {
+			switch {
+			case errors.Is(err, approval.ErrNotFound):
+				writeAPIError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			case errors.Is(err, approval.ErrExpired):
+				writeAPIError(w, http.StatusGone, "EXPIRED", err.Error())
+			case errors.Is(err, approval.ErrAlreadyFinal):
+				writeAPIError(w, http.StatusConflict, "ALREADY_FINAL", err.Error())
+			default:
+				writeAPIError(w, http.StatusInternalServerError, "APPROVAL_ERROR", err.Error())
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(tkt)
+	})
+
 	return mux
+}
+
+func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": msg,
+		},
+	})
 }

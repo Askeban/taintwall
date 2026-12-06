@@ -1,0 +1,467 @@
+// Package policy implements Taintwall's Hybrid 3-Layer Policy Engine (IFC-001 v0.2 §7):
+//   - Layer 0: Compiled Go Hard Invariants (<30ns, 0 alloc, NON-OVERRIDABLE)
+//   - Layer 1: Compiled Go 48-Cell Preset Matrix (<20ns, 0 alloc)
+//   - Layer 2: Optional pre-compiled cel-go custom rules (CostLimit(1000), fail-closed,
+//     compile-time AST args inspection for Dual Enforcement soundness).
+package policy
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/types"
+
+	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/registry"
+	"github.com/sec-company/taintwall/internal/taint"
+)
+
+// Action is the enforcement decision returned by the Policy Engine.
+type Action uint8
+
+const (
+	ActionAllow           Action = 0
+	ActionRequireApproval Action = 1
+	ActionDeny            Action = 2 // DENY (+STRIP on LLM plane, -32001 on MCP plane)
+)
+
+func (a Action) String() string {
+	switch a {
+	case ActionAllow:
+		return "ALLOW"
+	case ActionRequireApproval:
+		return "REQUIRE_APPROVAL"
+	case ActionDeny:
+		return "DENY_AND_STRIP"
+	default:
+		return "DENY_AND_STRIP"
+	}
+}
+
+// Canonical rule layers and bucket IDs (RFC-001 v0.3 §6).
+const (
+	LayerL0 = "L0_INVARIANT"
+	LayerL1 = "L1_PRESET"
+	LayerL2 = "L2_CEL"
+
+	RuleL0RugPull        = "L0_RUG_PULL"
+	RuleL0Day0Poison     = "L0_DAY0_POISON"
+	RuleL0HandleCap      = "L0_HANDLE_CAP"
+	RuleL0LethalTrifecta = "L0_LETHAL_TRIFECTA"
+	RuleL1Preset         = "L1_PRESET"
+	RuleL2CEL            = "L2_CEL"
+	RuleF04Unmonitored   = "F04_UNMONITORED"
+	RuleF05OutputExfil   = "F05_OUTPUT_EXFIL"
+)
+
+const celCostLimit = uint64(1000)
+
+// presetMatrix encodes all 48 cells of IFC-001 v0.2 §4:
+// [preset: 0=Easy, 1=Medium, 2=Hard][state: 0=Clean, 1=Sensitive, 2=Tainted, 3=Tainted+Sensitive][sink: 0=RO, 1=IW, 2=EE, 3=Destr]
+var presetMatrix = [3][4][4]Action{
+	// Preset 0: Easy
+	{
+		{ActionAllow, ActionAllow, ActionAllow, ActionRequireApproval},             // Clean
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},   // Sensitive
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionDeny},              // Tainted
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},               // Tainted+Sensitive
+	},
+	// Preset 1: Medium (Default)
+	{
+		{ActionAllow, ActionAllow, ActionAllow, ActionRequireApproval},             // Clean
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},   // Sensitive
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},               // Tainted
+		{ActionAllow, ActionDeny, ActionDeny, ActionDeny},                          // Tainted+Sensitive
+	},
+	// Preset 2: Hard
+	{
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},   // Clean
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},               // Sensitive
+		{ActionAllow, ActionDeny, ActionDeny, ActionDeny},                          // Tainted
+		{ActionRequireApproval, ActionDeny, ActionDeny, ActionDeny},                // Tainted+Sensitive
+	},
+}
+
+func presetIndex(p config.Preset) int {
+	switch p {
+	case config.PresetEasy:
+		return 0
+	case config.PresetMedium:
+		return 1
+	case config.PresetHard:
+		return 2
+	default:
+		// Fail closed to Hard if unknown preset.
+		return 2
+	}
+}
+
+// EvalInput is the atomic snapshot evaluated identically on LLM and MCP planes.
+type EvalInput struct {
+	SessionState    taint.State
+	EffectiveState  taint.State
+	Preset          config.Preset
+	AgentID         string
+	Server          string
+	Tool            string
+	TrustZone       config.TrustZone
+	EffectiveSink   registry.SinkClass
+	SinkClasses     []registry.SinkClass // optional multi-class list; max(action) enforced
+	UnpinnedOrDrift bool
+	Day0Poisoned    bool
+	HandleCapDenied bool
+	Args            map[string]any // nil on LLM plane; populated on MCP plane
+}
+
+// Decision is the deterministic output of the 3-Layer Policy Engine.
+type Decision struct {
+	Action    Action
+	RuleLayer string
+	RuleID    string
+	Detail    string
+	StripTool bool
+}
+
+type compiledRule struct {
+	id         string
+	action     Action
+	usesArgs   bool
+	prg        cel.Program
+	partialPrg cel.Program // used on LLM plane with `args` marked unknown (IFC-001 §7.3)
+}
+
+// Engine executes Layer 0 + Layer 1 in <50ns (0 alloc) and optional Layer 2 cel-go rules.
+type Engine struct {
+	preset        config.Preset
+	policyVersion string
+	rules         []compiledRule
+	hasArgAllow   bool // true if any compiled rule relaxes DENY via args-conditioned exception
+}
+
+// NewEngine compiles and type-checks all optional Layer-2 cel-go rules at startup.
+func NewEngine(preset config.Preset, customRules []config.CustomRule) (*Engine, error) {
+	if preset == "" {
+		preset = config.PresetMedium
+	}
+	e := &Engine{
+		preset: preset,
+	}
+
+	h := sha256.New()
+	if len(customRules) > 0 {
+		env, err := cel.NewEnv(
+			cel.Variable("session", cel.MapType(cel.StringType, cel.DynType)),
+			cel.Variable("tool", cel.MapType(cel.StringType, cel.DynType)),
+			cel.Variable("args", cel.MapType(cel.StringType, cel.DynType)),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("init cel-go env: %w", err)
+		}
+
+		for _, r := range customRules {
+			act, err := parseRuleAction(r.EffectiveAction())
+			if err != nil {
+				return nil, fmt.Errorf("rule %q: %w", r.ID, err)
+			}
+			compiledAST, iss := env.Compile(r.When)
+			if iss != nil && iss.Err() != nil {
+				return nil, fmt.Errorf("compile cel rule %q: %w", r.ID, iss.Err())
+			}
+			if compiledAST.OutputType() != cel.BoolType {
+				return nil, fmt.Errorf("cel rule %q must return bool, got %s", r.ID, compiledAST.OutputType())
+			}
+			prg, err := env.Program(compiledAST, cel.CostLimit(celCostLimit))
+			if err != nil {
+				return nil, fmt.Errorf("build cel program %q: %w", r.ID, err)
+			}
+			usesArgs := astReferencesIdent(compiledAST.NativeRep(), "args")
+			var partialPrg cel.Program
+			if usesArgs {
+				partialPrg, err = env.Program(compiledAST,
+					cel.CostLimit(celCostLimit),
+					cel.EvalOptions(cel.OptTrackState, cel.OptPartialEval),
+				)
+				if err != nil {
+					return nil, fmt.Errorf("build cel partial program %q: %w", r.ID, err)
+				}
+				if act != ActionDeny {
+					e.hasArgAllow = true
+				}
+			}
+			e.rules = append(e.rules, compiledRule{
+				id:         r.ID,
+				action:     act,
+				usesArgs:   usesArgs,
+				prg:        prg,
+				partialPrg: partialPrg,
+			})
+			h.Write([]byte(r.ID + "|" + r.EffectiveAction() + "|" + r.When + "\n"))
+		}
+	}
+
+	sumHex := hex.EncodeToString(h.Sum(nil))[:12]
+	e.policyVersion = fmt.Sprintf("preset:%s+rules:sha256:%s", preset, sumHex)
+	return e, nil
+}
+
+// PolicyVersion returns the immutable startup policy version string.
+func (e *Engine) PolicyVersion() string { return e.policyVersion }
+
+// Preset returns the engine's configured strictness preset.
+func (e *Engine) Preset() config.Preset { return e.preset }
+
+// EvalMCP evaluates an MCP tools/call against Layer 0 -> Layer 1 -> Layer 2 (with real args).
+func (e *Engine) EvalMCP(in EvalInput) Decision {
+	return e.eval(in, true)
+}
+
+// EvalLLM evaluates a tool in an LLM tools[] request against Layer 0 -> Layer 1 -> Layer 2
+// (without args; honors IFC-001 §7.3 AST split for Dual Enforcement soundness).
+func (e *Engine) EvalLLM(in EvalInput) Decision {
+	return e.eval(in, false)
+}
+
+// EvalFast evaluates Layer 0 + Layer 1 only with 0 heap allocations (<50ns).
+func (e *Engine) EvalFast(in EvalInput) Decision {
+	// Layer 0: Non-overridable Hard Invariants.
+	if in.Day0Poisoned {
+		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0Day0Poison, Detail: "DAY0_POISON", StripTool: true}
+	}
+	if in.UnpinnedOrDrift {
+		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0RugPull, Detail: "UNPINNED_OR_RUG_PULL", StripTool: true}
+	}
+	if in.HandleCapDenied {
+		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0HandleCap, Detail: "HANDLE_DEREF_DENIED", StripTool: false}
+	}
+
+	effSink := registry.EffectiveSink(in.EffectiveSink, in.TrustZone)
+	for _, sc := range in.SinkClasses {
+		effSink = registry.MaxSinkClass(effSink, registry.EffectiveSink(sc, in.TrustZone))
+	}
+
+	// Lethal Trifecta Invariant (NON-OVERRIDABLE across all presets).
+	if in.EffectiveState == taint.StateTaintedSensitive &&
+		(effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive) {
+		return Decision{
+			Action:    ActionDeny,
+			RuleLayer: LayerL0,
+			RuleID:    RuleL0LethalTrifecta,
+			Detail:    "LETHAL_TRIFECTA_EGRESS_DENY",
+			StripTool: true,
+		}
+	}
+
+	// Layer 1: Compiled Go 48-Cell Preset Matrix (<20ns, 0 alloc).
+	p := in.Preset
+	if p == "" {
+		p = e.preset
+	}
+	pIdx := presetIndex(p)
+	sIdx := int(in.EffectiveState & taint.StateTaintedSensitive)
+	sinkIdx := int(effSink)
+	if sinkIdx < 0 || sinkIdx > 3 {
+		sinkIdx = int(registry.SinkExternalEgress)
+	}
+	act := presetMatrix[pIdx][sIdx][sinkIdx]
+	return Decision{
+		Action:    act,
+		RuleLayer: LayerL1,
+		RuleID:    RuleL1Preset,
+		Detail:    string(p),
+		StripTool: act == ActionDeny,
+	}
+}
+
+func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
+	base := e.EvalFast(in)
+
+	// Layer 0 is strictly NON-OVERRIDABLE on both LLM and MCP planes.
+	if base.RuleLayer == LayerL0 {
+		return base
+	}
+
+	// Fast path: 0 custom rules -> 0 allocations, pure Go L0/L1.
+	if len(e.rules) == 0 {
+		return base
+	}
+
+	effSink := registry.EffectiveSink(in.EffectiveSink, in.TrustZone)
+	classes := make([]string, 0, len(in.SinkClasses)+1)
+	if len(in.SinkClasses) == 0 {
+		classes = append(classes, effSink.String())
+	} else {
+		for _, sc := range in.SinkClasses {
+			folded := registry.EffectiveSink(sc, in.TrustZone)
+			effSink = registry.MaxSinkClass(effSink, folded)
+			classes = append(classes, folded.String())
+		}
+	}
+
+	p := in.Preset
+	if p == "" {
+		p = e.preset
+	}
+	tz := in.TrustZone
+	if tz == "" {
+		tz = config.TrustZoneThirdParty
+	}
+
+	argsMap := in.Args
+	if argsMap == nil {
+		argsMap = map[string]any{}
+	}
+
+	activation := map[string]any{
+		"session": map[string]any{
+			"state":     in.EffectiveState.String(),
+			"tainted":   in.EffectiveState.IsTainted(),
+			"sensitive": in.EffectiveState.IsSensitive(),
+			"preset":    string(p),
+			"agent_id":  in.AgentID,
+		},
+		"tool": map[string]any{
+			"server":     in.Server,
+			"name":       in.Tool,
+			"trust_zone": string(tz),
+			"sink_class": effSink.String(),
+			"classes":    classes,
+		},
+		"args": argsMap,
+	}
+
+	dec := base
+	hasAllowOverride := false
+	hasApprovalOverride := false
+	approvalRuleID := ""
+	allowRuleID := ""
+
+	for _, rule := range e.rules {
+		if !isMCP && rule.usesArgs {
+			// IFC-001 §7.3: on LLM plane, args do not exist yet.
+			// Use CEL partial evaluation with `session`/`tool` bound and `args` unknown.
+			// Retain the tool ONLY if base == DENY, rule relaxes DENY, and partial eval
+			// does NOT resolve to false for this specific (session, tool).
+			if dec.Action == ActionDeny && rule.action != ActionDeny && rule.partialPrg != nil {
+				pvars, pvErr := cel.PartialVars(map[string]any{
+					"session": activation["session"],
+					"tool":    activation["tool"],
+				}, cel.AttributePattern("args"))
+				if pvErr == nil {
+					pOut, _, pErr := rule.partialPrg.Eval(pvars)
+					if pErr == nil && pOut != nil {
+						if b, ok := pOut.Value().(bool); ok && !b {
+							// Definitely false for this tool/session: keep stripped!
+							continue
+						}
+						if types.IsUnknown(pOut) {
+							dec.StripTool = false
+						} else if b, ok := pOut.Value().(bool); ok && b {
+							dec.StripTool = false
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		out, _, err := rule.prg.Eval(activation)
+		if err != nil {
+			// FAIL-CLOSED on CEL runtime error or cel.CostLimit(1000) overflow.
+			// Never include raw CEL error text (may echo raw args) in persisted Detail.
+			return Decision{
+				Action:    ActionDeny,
+				RuleLayer: LayerL2,
+				RuleID:    RuleL2CEL,
+				Detail:    fmt.Sprintf("cel_error:%s", rule.id),
+				StripTool: true,
+			}
+		}
+		matched, ok := out.Value().(bool)
+		if !ok {
+			return Decision{
+				Action:    ActionDeny,
+				RuleLayer: LayerL2,
+				RuleID:    RuleL2CEL,
+				Detail:    fmt.Sprintf("cel_non_bool:%s", rule.id),
+				StripTool: true,
+			}
+		}
+		if !matched {
+			continue
+		}
+
+		switch rule.action {
+		case ActionDeny:
+			// Tightening DENY always wins over Layer 1 and over any ALLOW exception.
+			return Decision{
+				Action:    ActionDeny,
+				RuleLayer: LayerL2,
+				RuleID:    RuleL2CEL,
+				Detail:    rule.id,
+				StripTool: true,
+			}
+		case ActionRequireApproval:
+			hasApprovalOverride = true
+			if approvalRuleID == "" {
+				approvalRuleID = rule.id
+			}
+		case ActionAllow:
+			hasAllowOverride = true
+			if allowRuleID == "" {
+				allowRuleID = rule.id
+			}
+		}
+	}
+
+	// Apply matched non-DENY rules (tightening REQUIRE_APPROVAL beats ALLOW if both match).
+	if hasApprovalOverride {
+		return Decision{
+			Action:    ActionRequireApproval,
+			RuleLayer: LayerL2,
+			RuleID:    RuleL2CEL,
+			Detail:    approvalRuleID,
+			StripTool: false,
+		}
+	}
+	if hasAllowOverride {
+		return Decision{
+			Action:    ActionAllow,
+			RuleLayer: LayerL2,
+			RuleID:    RuleL2CEL,
+			Detail:    allowRuleID,
+			StripTool: false,
+		}
+	}
+
+	return dec
+}
+
+func parseRuleAction(raw string) (Action, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "allow":
+		return ActionAllow, nil
+	case "require_approval":
+		return ActionRequireApproval, nil
+	case "deny":
+		return ActionDeny, nil
+	default:
+		return ActionDeny, fmt.Errorf("invalid rule action %q", raw)
+	}
+}
+
+func astReferencesIdent(checked *ast.AST, ident string) bool {
+	if checked == nil {
+		return false
+	}
+	found := false
+	ast.PostOrderVisit(checked.Expr(), ast.NewExprVisitor(func(e ast.Expr) {
+		if e.Kind() == ast.IdentKind && e.AsIdent() == ident {
+			found = true
+		}
+	}))
+	return found
+}

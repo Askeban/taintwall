@@ -14,6 +14,7 @@ import (
 	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/handles"
 	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 	"github.com/sec-company/taintwall/internal/registry"
@@ -78,19 +79,20 @@ func DeniedBatchSSEFrames(plan *RequestPlan) []byte {
 	return buf.Bytes()
 }
 
-// Interceptor enforces Slice 2 pinning/Day-0 and Slice 3 IFC policy, F06 barrier,
-// F10 JCS canonical forwarding & approvals, and F12 audit logging.
+// Interceptor enforces Slice 2 pinning/Day-0, Slice 3 IFC policy/F06/F10/F12,
+// and Slice 4 F01 Opaque Handle Capability Binding & F07 Secret Virtualization.
 type Interceptor struct {
-	reg      *registry.Registry
-	store    *audit.Store
-	mode     config.Mode
-	logger   *log.Logger
-	cfg      config.Config
-	dag      *taint.DAG
-	engine   *policy.Engine
-	approval *approval.Manager
-	ring     *audit.RingBuffer
-	metrics  *audit.Metrics
+	reg         *registry.Registry
+	store       *audit.Store
+	mode        config.Mode
+	logger      *log.Logger
+	cfg         config.Config
+	dag         *taint.DAG
+	engine      *policy.Engine
+	approval    *approval.Manager
+	ring        *audit.RingBuffer
+	metrics     *audit.Metrics
+	handleStore *handles.Store
 }
 
 // NewInterceptor builds an MCP protocol interceptor (Slice 2 compatible).
@@ -114,6 +116,11 @@ func (ic *Interceptor) ConfigureSlice3(cfg config.Config, dag *taint.DAG, eng *p
 	ic.approval = appr
 	ic.ring = ring
 	ic.metrics = metrics
+}
+
+// ConfigureHandles attaches the Slice 4 F01 opaque handle vault.
+func (ic *Interceptor) ConfigureHandles(hs *handles.Store) {
+	ic.handleStore = hs
 }
 
 // InspectRequest evaluates an inbound MCP JSON-RPC request (single or batch)
@@ -361,6 +368,32 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					}
 				}
 
+				// F01: Layer-0 Handle Capability Binding & Host Pinning + JSON-safe wire dereference.
+				if ic.handleStore != nil && len(canonArgsBytes) > 0 {
+					derefBytes, hadHandles, dErr := ic.handleStore.DereferenceJSONArgs(
+						sessionID, server, toolName, canonArgsBytes, effState.IsTainted(),
+					)
+					if dErr != nil {
+						if ic.metrics != nil {
+							ic.metrics.RecordDeny(policy.RuleL0HandleCap)
+						}
+						_ = ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
+							sessState, effState, barrierMs, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0HandleCap, "HANDLE_DEREF_DENIED")
+						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "HANDLE_DEREF_DENIED", map[string]any{
+							"decision_id": decID,
+							"rule_id":     policy.RuleL0HandleCap,
+							"rule_layer":  policy.LayerL0,
+							"reason":      "HANDLE_DEREF_DENIED",
+							"server":      server,
+							"tool":        toolName,
+						})
+						continue
+					}
+					if hadHandles {
+						canonArgsBytes = derefBytes
+					}
+				}
+
 				// F10: Forward EXACT canonical JCS argument bytes upstream (approved == executed).
 				if len(canonArgsBytes) > 0 {
 					rewritten, rwErr := replaceToolCallArguments(req.Raw, canonArgsBytes)
@@ -458,6 +491,54 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 // FinalizeCalls applies F02 Two-Tier Confidentiality joins and memory_taint updates
 // on MCP tool returns, then releases all F06 in-flight source barriers.
 func (ic *Interceptor) FinalizeCalls(ctx context.Context, sess *taint.Session, plan *RequestPlan) {
+	ic.FinalizeCallsWithVirtualization(ctx, sess, plan, 0, false)
+}
+
+// VirtualizeSSECallData runs F01 EscapeUntrustedHandles + Reverse Secret Trie +
+// F07 secret virtualization on an SSE-framed MCP tools/call data event.
+func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestPlan, data []byte) ([]byte, int, bool) {
+	if ic.handleStore == nil || ic.mode != config.ModeEnforce || sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
+		return data, 0, true
+	}
+	var isUntrusted bool
+	for _, ac := range plan.ActiveCalls {
+		for _, src := range ac.Sources {
+			if src == registry.SourceUntrusted {
+				isUntrusted = true
+			}
+		}
+	}
+	return ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, data, isUntrusted)
+}
+
+// ProcessCallResponse runs the Slice 4 F01 Reverse Secret Trie (both results & errors),
+// untrusted `«sec:` escaping, and F07 secret virtualization before applying F02 Two-Tier joins.
+func (ic *Interceptor) ProcessCallResponse(ctx context.Context, sess *taint.Session, plan *RequestPlan, respBody []byte) []byte {
+	if plan == nil || len(plan.ActiveCalls) == 0 {
+		return respBody
+	}
+	var isUntrusted bool
+	for _, ac := range plan.ActiveCalls {
+		for _, src := range ac.Sources {
+			if src == registry.SourceUntrusted {
+				isUntrusted = true
+			}
+		}
+	}
+
+	out := respBody
+	virtCount := 0
+	allVirt := false
+	if ic.handleStore != nil && ic.mode == config.ModeEnforce && sess != nil && len(respBody) > 0 {
+		out, virtCount, allVirt = ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, respBody, isUntrusted)
+	}
+	ic.FinalizeCallsWithVirtualization(ctx, sess, plan, virtCount, allVirt)
+	return out
+}
+
+// FinalizeCallsWithVirtualization applies F02 Two-Tier Confidentiality (Tier 1 opaque-only
+// exemption when !sourceSensitive && 100% virtualized; Tier 2 mandatory Sensitive join otherwise).
+func (ic *Interceptor) FinalizeCallsWithVirtualization(ctx context.Context, sess *taint.Session, plan *RequestPlan, virtCount int, allSecretsVirtualized bool) {
 	if plan == nil || len(plan.ActiveCalls) == 0 {
 		return
 	}
@@ -475,8 +556,9 @@ func (ic *Interceptor) FinalizeCalls(ctx context.Context, sess *taint.Session, p
 				hasSensitive = true
 			}
 		}
-		if hasUntrusted || hasSensitive {
-			ic.dag.RecordMCPToolReturn(ctx, sess, ac.Server, ac.ToolName, hasUntrusted, hasSensitive, false, false)
+		plaintextSecret := virtCount > 0 && !allSecretsVirtualized
+		if hasUntrusted || hasSensitive || plaintextSecret || (virtCount > 0 && allSecretsVirtualized) {
+			ic.dag.RecordMCPToolReturn(ctx, sess, ac.Server, ac.ToolName, hasUntrusted, hasSensitive, virtCount > 0 && allSecretsVirtualized, plaintextSecret)
 		}
 		switch ac.MemoryOp {
 		case "memory-write":
@@ -563,6 +645,15 @@ func (ic *Interceptor) emitDecision(
 	if effSink != registry.SinkReadOnly {
 		provStatus = "UNKNOWN"
 	}
+	var opaqueSummary audit.OpaqueShieldSummary
+	if ic.handleStore != nil && snap.SessionID != "" {
+		st := ic.handleStore.Stats(snap.SessionID)
+		opaqueSummary = audit.OpaqueShieldSummary{
+			Virtualized:  st.Virtualized,
+			DerefBlocked: st.DerefBlocked,
+			EchoRedacted: st.EchoRedacted,
+		}
+	}
 	return ic.ring.Enqueue(audit.DecisionRecord{
 		DecisionID:        decID,
 		SpecVersion:       "ifc-001@v0.2",
@@ -586,6 +677,7 @@ func (ic *Interceptor) emitDecision(
 		TrifectaLegs:        audit.ComputeTrifectaLegs(effState, isEgress),
 		InjectionPoint:      snap.InjectionPoint,
 		TargetArgProvenance: audit.TargetArgProvenance{Status: provStatus},
+		OpaqueShieldSummary: opaqueSummary,
 		TaintedAncestors:    snap.Ancestors,
 	})
 }

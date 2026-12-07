@@ -78,8 +78,32 @@ type Config struct {
 	AuditRingSize        int                 `yaml:"audit_ring_size,omitempty"`
 	AuditOverflow        AuditOverflowPolicy `yaml:"audit_overflow"`
 	AllowedOutputDomains []string            `yaml:"allowed_output_domains"`
+	Auth                 AuthConfig          `yaml:"auth,omitempty"`
+	Handles              HandlesConfig       `yaml:"handles,omitempty"`
 	Upstreams            UpstreamsConfig     `yaml:"upstreams"`
 	Rules                []CustomRule        `yaml:"rules,omitempty"`
+}
+
+// AuthConfig configures Mode B gw_tok JWT verification (EdDSA / ES256 only, F11).
+type AuthConfig struct {
+	ModeBEnabled        bool              `yaml:"mode_b_enabled,omitempty"`
+	Issuer              string            `yaml:"issuer,omitempty"`
+	Audience            string            `yaml:"audience,omitempty"`
+	Ed25519PublicKeys   map[string]string `yaml:"ed25519_public_keys,omitempty"`   // kid -> base64 raw 32B or PEM
+	ECDSAP256PublicKeys map[string]string `yaml:"ecdsa_p256_public_keys,omitempty"` // kid -> PEM
+}
+
+// HandleSinkSpec declares an explicitly authorized credential parameter for F01 handle deref.
+type HandleSinkSpec struct {
+	Server  string `yaml:"server"`
+	Tool    string `yaml:"tool"`
+	ArgPath string `yaml:"arg_path"`
+}
+
+// HandlesConfig configures F01 opaque handle capability binding and pinned hosts.
+type HandlesConfig struct {
+	AllowedSinks []HandleSinkSpec `yaml:"allowed_sinks,omitempty"`
+	PinnedHosts  []string         `yaml:"pinned_hosts,omitempty"`
 }
 
 // UpstreamsConfig configures downstream LLM providers and remote MCP servers.

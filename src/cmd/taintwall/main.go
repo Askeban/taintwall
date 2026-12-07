@@ -24,7 +24,7 @@ import (
 	"github.com/sec-company/taintwall/internal/propose"
 )
 
-const version = "0.3.0-slice3"
+const version = "0.4.0-slice4"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -50,8 +50,9 @@ func main() {
 			log.Fatalf("taintwall audit: %v", err)
 		}
 	case "demo":
-		fmt.Fprintf(os.Stderr, "taintwall demo: planned in Slice 4 (RFC-001 v0.3)\n")
-		os.Exit(2)
+		if err := runDemo(); err != nil {
+			log.Fatalf("taintwall demo: %v", err)
+		}
 	case "version", "--version", "-v":
 		fmt.Printf("taintwall %s\n", version)
 	case "help", "--help", "-h":
@@ -382,6 +383,6 @@ Usage:
   taintwall observe [--config taintwall.yaml] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall propose [--db taintwall.db] [--config taintwall.yaml] [--out taintwall.pinned.yaml]
   taintwall audit [--db taintwall.db] [--last] [--session <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
-  taintwall demo      (planned in Slice 4)
+  taintwall demo      (offline <10s Lethal Trifecta + opaque handle demo)
   taintwall version`)
 }

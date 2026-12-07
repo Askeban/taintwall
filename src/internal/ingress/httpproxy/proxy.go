@@ -22,6 +22,8 @@ import (
 	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/handles"
+	"github.com/sec-company/taintwall/internal/ingress/auth"
 	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 	"github.com/sec-company/taintwall/internal/protocol/llm"
@@ -38,8 +40,11 @@ type LLMRequestModifier func(ctx context.Context, route RouteInfo, body []byte) 
 type Option func(*proxyOptions)
 
 type proxyOptions struct {
-	store *audit.Store
-	reg   *registry.Registry
+	store         *audit.Store
+	reg           *registry.Registry
+	handleStore   *handles.Store
+	tokenVerifier *auth.Verifier
+	credBroker    auth.CredentialBroker
 }
 
 // WithAuditStore attaches a metadata-only SQLite WAL store for observe-mode & Slice 3 persistence.
@@ -53,6 +58,27 @@ func WithAuditStore(store *audit.Store) Option {
 func WithRegistry(reg *registry.Registry) Option {
 	return func(o *proxyOptions) {
 		o.reg = reg
+	}
+}
+
+// WithHandleStore supplies a pre-configured F01 opaque handle vault.
+func WithHandleStore(hs *handles.Store) Option {
+	return func(o *proxyOptions) {
+		o.handleStore = hs
+	}
+}
+
+// WithTokenVerifier supplies a Mode B gw_tok JWT verifier (EdDSA/ES256).
+func WithTokenVerifier(v *auth.Verifier) Option {
+	return func(o *proxyOptions) {
+		o.tokenVerifier = v
+	}
+}
+
+// WithCredentialBroker supplies a Mode B CredentialBroker (Resolve invoked strictly post-ALLOW).
+func WithCredentialBroker(b auth.CredentialBroker) Option {
+	return func(o *proxyOptions) {
+		o.credBroker = b
 	}
 }
 
@@ -82,6 +108,9 @@ type Proxy struct {
 	approvalMgr    *approval.Manager
 	auditMetrics   *audit.Metrics
 	auditRing      *audit.RingBuffer
+	handleStore    *handles.Store
+	tokenVerifier  *auth.Verifier
+	credBroker     auth.CredentialBroker
 	mcpInterceptor *mcp.Interceptor
 	transport      *http.Transport
 	noRedirClient  *http.Client
@@ -175,8 +204,41 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		},
 	}
 
+	handleStore := opt.handleStore
+	if handleStore == nil {
+		var sinks []handles.SinkParamSpec
+		for _, s := range cfg.Handles.AllowedSinks {
+			sinks = append(sinks, handles.SinkParamSpec{Server: s.Server, Tool: s.Tool, ArgPath: s.ArgPath})
+		}
+		handleStore = handles.NewStore(sinks, cfg.Handles.PinnedHosts)
+	}
+
+	tokenVerifier := opt.tokenVerifier
+	if tokenVerifier == nil && (cfg.Auth.ModeBEnabled || len(cfg.Auth.Ed25519PublicKeys) > 0 || len(cfg.Auth.ECDSAP256PublicKeys) > 0) {
+		v := auth.NewVerifier(cfg.Auth.Issuer, cfg.Auth.Audience)
+		for kid, raw := range cfg.Auth.Ed25519PublicKeys {
+			if err := v.AddKeyFromString(kid, raw); err != nil {
+				ring.Close()
+				return nil, fmt.Errorf("auth.ed25519_public_keys[%q]: %w", kid, err)
+			}
+		}
+		for kid, raw := range cfg.Auth.ECDSAP256PublicKeys {
+			if err := v.AddKeyFromString(kid, raw); err != nil {
+				ring.Close()
+				return nil, fmt.Errorf("auth.ecdsa_p256_public_keys[%q]: %w", kid, err)
+			}
+		}
+		tokenVerifier = v
+	}
+
+	credBroker := opt.credBroker
+	if credBroker == nil && cfg.Auth.ModeBEnabled {
+		credBroker = auth.NewEnvBroker()
+	}
+
 	ic := mcp.NewInterceptor(reg, opt.store, cfg.Mode, logger)
 	ic.ConfigureSlice3(cfg, dag, eng, apprMgr, ring, metrics)
+	ic.ConfigureHandles(handleStore)
 
 	p := &Proxy{
 		cfg:            cfg,
@@ -189,6 +251,9 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		approvalMgr:    apprMgr,
 		auditMetrics:   metrics,
 		auditRing:      ring,
+		handleStore:    handleStore,
+		tokenVerifier:  tokenVerifier,
+		credBroker:     credBroker,
 		mcpInterceptor: ic,
 		transport:      tr,
 		noRedirClient:  client,
@@ -207,12 +272,18 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 	return p, nil
 }
 
-// Close flushes the async audit ring buffer cleanly on shutdown.
+// Close flushes the async audit ring buffer and zeroes all F01 handle secrets.
 func (p *Proxy) Close() {
+	if p.handleStore != nil {
+		p.handleStore.Close()
+	}
 	if p.auditRing != nil {
 		p.auditRing.Close()
 	}
 }
+
+// HandleStore returns the proxy's F01 opaque handle vault.
+func (p *Proxy) HandleStore() *handles.Store { return p.handleStore }
 
 // Registry returns the proxy's Tool Registry.
 func (p *Proxy) Registry() *registry.Registry { return p.reg }
@@ -269,6 +340,40 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = r.Body.Close()
 	}
 
+	// Mode B (Priority 1, F11): Verify `Authorization: Bearer gw_tok.<jwt>` and ALWAYS strip it before upstream.
+	var principal auth.Principal
+	hasPrincipal := false
+	rawJWT, isGwTok := auth.ExtractBearerGwTok(r.Header.Get("Authorization"))
+	if isGwTok {
+		r.Header.Del("Authorization")
+	}
+	if isGwTok || p.cfg.Auth.ModeBEnabled {
+		if !isGwTok || p.tokenVerifier == nil {
+			writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "valid Mode B gw_tok Bearer token required")
+			return
+		}
+		verP, vErr := p.tokenVerifier.Verify(rawJWT)
+		if vErr != nil {
+			writeJSONError(w, http.StatusUnauthorized, "INVALID_GW_TOKEN", vErr.Error())
+			return
+		}
+		// F09: Validate JWT session_id, parent_session_id, and agent_id against segment rules.
+		if !validSessionSegment.MatchString(verP.SessionID) ||
+			(verP.ParentSessionID != "" && !validSessionSegment.MatchString(verP.ParentSessionID)) ||
+			!validAgentID.MatchString(verP.AgentID) {
+			writeJSONError(w, http.StatusUnauthorized, "INVALID_GW_TOKEN_CLAIMS", "JWT sid/psid/sub failed segment validation")
+			return
+		}
+		principal = verP
+		hasPrincipal = true
+		// Bind verified JWT identity into headers before ParseRoute if path had no session.
+		r.Header.Set("X-Agent-ID", principal.AgentID)
+		r.Header.Set("X-Session-ID", principal.SessionID)
+		if principal.ParentSessionID != "" {
+			r.Header.Set("X-Parent-Session-ID", principal.ParentSessionID)
+		}
+	}
+
 	route, err := ParseRoute(r, p.cfg.Preset, p.cfg.AllowIPFallback, bodyBytes)
 	if err != nil {
 		var rErr *RouteError
@@ -278,6 +383,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusBadRequest, "INVALID_ROUTE", err.Error())
 		return
+	}
+	if hasPrincipal {
+		// Priority 1: verified JWT claims override URL/header session identity.
+		route.AgentID = principal.AgentID
+		route.SessionID = principal.SessionID
+		route.ParentSessionID = principal.ParentSessionID
 	}
 
 	if route.Warning != "" {
@@ -562,6 +673,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("Content-Length")
 	}
 
+	// Mode B (F11): Resolve upstream credential STRICTLY POST-ALLOW and zero []byte immediately post-write.
+	var injectedCred auth.InjectedCredential
+	hasInjectedCred := false
+	if hasPrincipal && p.credBroker != nil {
+		cred, cErr := p.credBroker.Resolve(r.Context(), principal, auth.UpstreamTarget{
+			Kind:     string(route.Kind),
+			Name:     route.UpstreamName,
+			Endpoint: target.String(),
+		}, sess.State())
+		if cErr != nil {
+			p.logger.Printf("ERROR credential broker resolve failed upstream=%s err=%v", route.UpstreamName, cErr)
+			writeJSONError(w, http.StatusBadGateway, "CREDENTIAL_BROKER_ERROR", "failed to resolve upstream credential")
+			return
+		}
+		injectedCred = cred
+		hasInjectedCred = true
+		defer injectedCred.Zero()
+	}
+
 	rp := &httputil.ReverseProxy{
 		Transport:     p.transport,
 		FlushInterval: -1, // Immediate SSE chunk flushing
@@ -574,6 +704,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			// Force identity encoding on inspected routes so gzip never hides payloads.
 			pr.Out.Header.Set("Accept-Encoding", "identity")
+			if isGwTok {
+				pr.Out.Header.Del("Authorization")
+			}
+			if hasInjectedCred && injectedCred.HeaderName != "" {
+				pr.Out.Header.Set(injectedCred.HeaderName, string(injectedCred.HeaderValue))
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
@@ -627,7 +763,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if err := unwrapUnsupportedEncoding(resp); err != nil {
 					return err
 				}
-				// Apply F02 joins + release F06 barriers once SSE stream finishes (or on close).
+				var sseVirtCount atomic.Int64
+				var sseHadUnvirt atomic.Bool
 				wrappedBody := newSSEEndpointRewriter(
 					resp.Body,
 					target,
@@ -640,16 +777,32 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					},
 					withSSEPreamble(mcp.DeniedBatchSSEFrames(mcpPlan)),
 					withSSEPayloadInspector(func(data []byte) ([]byte, error) {
-						return p.mcpInterceptor.InspectSSEPayload(
+						out, err := p.mcpInterceptor.InspectSSEPayload(
 							r.Context(), route.SessionID, route.ParentSessionID, route.UpstreamName, mcpPlan, data,
 						)
+						if err != nil {
+							return nil, err
+						}
+						if mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
+							vOut, vc, allV := p.mcpInterceptor.VirtualizeSSECallData(sess, mcpPlan, out)
+							if vc > 0 {
+								sseVirtCount.Add(int64(vc))
+							}
+							if !allV {
+								sseHadUnvirt.Store(true)
+							}
+							out = vOut
+						}
+						return out, nil
 					}, p.cfg.MaxBodyBytes),
 				)
 				if mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
 					resp.Body = &onCloseReadCloser{
 						ReadCloser: wrappedBody,
 						onClose: func() {
-							p.mcpInterceptor.FinalizeCalls(r.Context(), sess, mcpPlan)
+							p.mcpInterceptor.FinalizeCallsWithVirtualization(
+								r.Context(), sess, mcpPlan, int(sseVirtCount.Load()), !sseHadUnvirt.Load(),
+							)
 						},
 					}
 				} else {
@@ -687,12 +840,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					outBody = rawResp
 				}
 
-				// Apply F02 taint joins + memory_taint + release F06 source barriers.
-				p.mcpInterceptor.FinalizeCalls(r.Context(), sess, mcpPlan)
+				// Run Slice 4 F01 Reverse Secret Trie + F07 virtualization + F02 Two-Tier joins + release F06 barriers.
+				outBody = p.mcpInterceptor.ProcessCallResponse(r.Context(), sess, mcpPlan, outBody)
 
 				resp.Body = io.NopCloser(bytes.NewReader(outBody))
 				resp.ContentLength = int64(len(outBody))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
+			} else if resp.StatusCode >= 400 &&
+				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 && p.cfg.Mode == config.ModeEnforce && p.handleStore != nil {
+				if err := unwrapUnsupportedEncoding(resp); err == nil {
+					if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxBodyBytes)); rErr == nil {
+						_ = resp.Body.Close()
+						cleanErr, _ := p.handleStore.RevirtualizeEchoes(route.SessionID, rawErr)
+						resp.Body = io.NopCloser(bytes.NewReader(cleanErr))
+						resp.ContentLength = int64(len(cleanErr))
+						resp.Header.Set("Content-Length", strconv.Itoa(len(cleanErr)))
+					}
+				}
 			}
 			return nil
 		},

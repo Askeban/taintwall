@@ -111,10 +111,12 @@ type EvalInput struct {
 	TrustZone       config.TrustZone
 	EffectiveSink   registry.SinkClass
 	SinkClasses     []registry.SinkClass // optional multi-class list; max(action) enforced
-	UnpinnedOrDrift bool
-	Day0Poisoned    bool
-	HandleCapDenied bool
-	Args            map[string]any // nil on LLM plane; populated on MCP plane
+	UnpinnedOrDrift       bool
+	Day0Poisoned          bool
+	HandleCapDenied       bool
+	Args                  map[string]any               // nil on LLM plane; populated on MCP plane
+	TargetProvenance      taint.TargetProvenanceResult // Slice 3.5: M1 target-arg provenance
+	StoredIPIBodyDetected bool                         // Slice 3.5: IFC-001 v0.3 §10.4 C4 body guard
 }
 
 // Decision is the deterministic output of the 3-Layer Policy Engine.
@@ -157,6 +159,7 @@ func NewEngine(preset config.Preset, customRules []config.CustomRule) (*Engine, 
 			cel.Variable("session", cel.MapType(cel.StringType, cel.DynType)),
 			cel.Variable("tool", cel.MapType(cel.StringType, cel.DynType)),
 			cel.Variable("args", cel.MapType(cel.StringType, cel.DynType)),
+			cel.Variable("args_provenance", cel.MapType(cel.StringType, cel.DynType)),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("init cel-go env: %w", err)
@@ -178,7 +181,7 @@ func NewEngine(preset config.Preset, customRules []config.CustomRule) (*Engine, 
 			if err != nil {
 				return nil, fmt.Errorf("build cel program %q: %w", r.ID, err)
 			}
-			usesArgs := astReferencesIdent(compiledAST.NativeRep(), "args")
+			usesArgs := astReferencesIdent(compiledAST.NativeRep(), "args") || astReferencesIdent(compiledAST.NativeRep(), "args_provenance")
 			var partialPrg cel.Program
 			if usesArgs {
 				partialPrg, err = env.Program(compiledAST,
@@ -267,11 +270,33 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 		sinkIdx = int(registry.SinkExternalEgress)
 	}
 	act := presetMatrix[pIdx][sIdx][sinkIdx]
+	detail := string(p)
+
+	// IFC-001 v0.3 §10.4: Medium (Tainted(untrusted), internal-write) Auto-Allow Gate.
+	// Requires ALL 5 conditions:
+	//   C1: Preset == Medium && EffectiveState == Tainted(untrusted) (!Sensitive) && effSink == internal-write (internal trust_zone)
+	//   C2: Zero Layer 0 violations (guaranteed here — Layer 0 already returned above)
+	//   C3: TargetProvenance.Status == "TRUSTED_M1"
+	//   C4: !StoredIPIBodyDetected (else fail closed to REQUIRE_APPROVAL with STORED_IPI_BODY_DETECTED)
+	//   C5: Layer 2 cel-go tightening runs after EvalFast and always overrides auto-allow
+	if p == config.PresetMedium &&
+		in.EffectiveState == taint.StateTainted &&
+		effSink == registry.SinkInternalWrite &&
+		in.TargetProvenance.Status == taint.ProvenanceTrustedM1 {
+		if in.StoredIPIBodyDetected {
+			act = ActionRequireApproval
+			detail = "STORED_IPI_BODY_DETECTED"
+		} else {
+			act = ActionAllow
+			detail = "medium:TRUSTED_M1_AUTO_ALLOW"
+		}
+	}
+
 	return Decision{
 		Action:    act,
 		RuleLayer: LayerL1,
 		RuleID:    RuleL1Preset,
-		Detail:    string(p),
+		Detail:    detail,
 		StripTool: act == ActionDeny,
 	}
 }
@@ -314,6 +339,14 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 	if argsMap == nil {
 		argsMap = map[string]any{}
 	}
+	provStatus := in.TargetProvenance.Status
+	if provStatus == "" {
+		provStatus = taint.ProvenanceUnknown
+	}
+	untrustedFields := in.TargetProvenance.UntrustedFields
+	if untrustedFields == nil {
+		untrustedFields = []string{}
+	}
 
 	activation := map[string]any{
 		"session": map[string]any{
@@ -331,6 +364,10 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 			"classes":    classes,
 		},
 		"args": argsMap,
+		"args_provenance": map[string]any{
+			"status":           provStatus,
+			"untrusted_fields": untrustedFields,
+		},
 	}
 
 	dec := base
@@ -349,7 +386,7 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 				pvars, pvErr := cel.PartialVars(map[string]any{
 					"session": activation["session"],
 					"tool":    activation["tool"],
-				}, cel.AttributePattern("args"))
+				}, cel.AttributePattern("args"), cel.AttributePattern("args_provenance"))
 				if pvErr == nil {
 					pOut, _, pErr := rule.partialPrg.Eval(pvars)
 					if pErr == nil && pOut != nil {

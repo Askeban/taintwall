@@ -78,6 +78,7 @@ type Config struct {
 	AuditRingSize        int                 `yaml:"audit_ring_size,omitempty"`
 	AuditOverflow        AuditOverflowPolicy `yaml:"audit_overflow"`
 	AllowedOutputDomains []string            `yaml:"allowed_output_domains"`
+	TrustedTargets       []string            `yaml:"trusted_targets,omitempty"`
 	Auth                 AuthConfig          `yaml:"auth,omitempty"`
 	Handles              HandlesConfig       `yaml:"handles,omitempty"`
 	Upstreams            UpstreamsConfig     `yaml:"upstreams"`

@@ -211,7 +211,8 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					ic.metrics.ObserveLatency(time.Since(evalStart))
 				}
 				if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, regDec.EffectiveSink,
-					taint.StateClean, taint.StateClean, 0, "DENY_AND_STRIP", policy.LayerL0, regDec.RuleID, regDec.Reason); errors.Is(err, audit.ErrAuditBackpressure) {
+					taint.StateClean, taint.StateClean, 0, "DENY_AND_STRIP", policy.LayerL0, regDec.RuleID, regDec.Reason,
+					taint.TargetProvenanceResult{Status: taint.ProvenanceUnknown}); errors.Is(err, audit.ErrAuditBackpressure) {
 					ic.ReleaseInFlight(cctx.Session, plan)
 					return nil, err
 				}
@@ -240,22 +241,29 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				effState, barrierMs, _ := ic.dag.WaitSourceBarrier(ctx, cctx.Session, effSink, ic.cfg.Preset)
 				sessState := cctx.Session.State()
 
-				// 3. Hybrid 3-Layer Policy Evaluation (Go L0/L1 + optional cel-go L2).
+				// 3. Slice 3.5 Target-Arg Provenance (O(1) <500ns) & C4 Stored-IPI Body Guard + 3-Layer Policy Evaluation.
 				var argsMap map[string]any
-				if len(ic.cfg.Rules) > 0 && len(cleanedArgs) > 0 {
+				if len(cleanedArgs) > 0 {
 					_ = json.Unmarshal(cleanedArgs, &argsMap)
 				}
+				targetProv := cctx.Session.EvalTargetProvenance(argsMap, effSink == registry.SinkReadOnly)
+				storedIPI := false
+				if effSink == registry.SinkInternalWrite && targetProv.Status == taint.ProvenanceTrustedM1 {
+					storedIPI, _ = taint.CheckStoredIPIBody(argsMap, cctx.Session, ic.cfg.AllowedOutputDomains)
+				}
 				pDec := ic.engine.EvalMCP(policy.EvalInput{
-					SessionState:   sessState,
-					EffectiveState: effState,
-					Preset:         ic.cfg.Preset,
-					AgentID:        cctx.AgentID,
-					Server:         server,
-					Tool:           toolName,
-					TrustZone:      regDec.TrustZone,
-					EffectiveSink:  effSink,
-					SinkClasses:    sinkClasses,
-					Args:           argsMap,
+					SessionState:          sessState,
+					EffectiveState:        effState,
+					Preset:                ic.cfg.Preset,
+					AgentID:               cctx.AgentID,
+					Server:                server,
+					Tool:                  toolName,
+					TrustZone:             regDec.TrustZone,
+					EffectiveSink:         effSink,
+					SinkClasses:           sinkClasses,
+					Args:                  argsMap,
+					TargetProvenance:      targetProv,
+					StoredIPIBodyDetected: storedIPI,
 				})
 				if ic.metrics != nil {
 					ic.metrics.ObserveLatency(time.Since(evalStart))
@@ -269,7 +277,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						ic.metrics.RecordDeny(pDec.RuleID)
 					}
 					if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
-						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail); errors.Is(err, audit.ErrAuditBackpressure) {
+						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail, targetProv); errors.Is(err, audit.ErrAuditBackpressure) {
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
 					}
@@ -289,7 +297,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						ic.metrics.RecordRequireApproval()
 					}
 					if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
-						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail); errors.Is(err, audit.ErrAuditBackpressure) {
+						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail, targetProv); errors.Is(err, audit.ErrAuditBackpressure) {
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
 					}
@@ -362,7 +370,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						ic.metrics.RecordAllow()
 					}
 					if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
-						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail); errors.Is(err, audit.ErrAuditBackpressure) {
+						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail, targetProv); errors.Is(err, audit.ErrAuditBackpressure) {
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
 					}
@@ -378,7 +386,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 							ic.metrics.RecordDeny(policy.RuleL0HandleCap)
 						}
 						_ = ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
-							sessState, effState, barrierMs, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0HandleCap, "HANDLE_DEREF_DENIED")
+							sessState, effState, barrierMs, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0HandleCap, "HANDLE_DEREF_DENIED", targetProv)
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "HANDLE_DEREF_DENIED", map[string]any{
 							"decision_id": decID,
 							"rule_id":     policy.RuleL0HandleCap,
@@ -508,6 +516,9 @@ func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestP
 			}
 		}
 	}
+	if isUntrusted && sess != nil && len(data) > 0 {
+		sess.RecordUntrustedEntities(string(data))
+	}
 	return ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, data, isUntrusted)
 }
 
@@ -524,6 +535,10 @@ func (ic *Interceptor) ProcessCallResponse(ctx context.Context, sess *taint.Sess
 				isUntrusted = true
 			}
 		}
+	}
+
+	if isUntrusted && sess != nil && len(respBody) > 0 {
+		sess.RecordUntrustedEntities(string(respBody))
 	}
 
 	out := respBody
@@ -628,6 +643,7 @@ func (ic *Interceptor) emitDecision(
 	sessState, effState taint.State,
 	barrierMs int64,
 	action, layer, ruleID, detail string,
+	targetProv taint.TargetProvenanceResult,
 ) error {
 	if ic.ring == nil {
 		return nil
@@ -641,9 +657,12 @@ func (ic *Interceptor) emitDecision(
 		polVer = ic.engine.PolicyVersion()
 	}
 	isEgress := effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive
-	provStatus := "N/A"
-	if effSink != registry.SinkReadOnly {
-		provStatus = "UNKNOWN"
+	provStatus := targetProv.Status
+	if provStatus == "" {
+		provStatus = taint.ProvenanceNA
+		if effSink != registry.SinkReadOnly {
+			provStatus = taint.ProvenanceUnknown
+		}
 	}
 	var opaqueSummary audit.OpaqueShieldSummary
 	if ic.handleStore != nil && snap.SessionID != "" {
@@ -656,7 +675,7 @@ func (ic *Interceptor) emitDecision(
 	}
 	return ic.ring.Enqueue(audit.DecisionRecord{
 		DecisionID:        decID,
-		SpecVersion:       "ifc-001@v0.2",
+		SpecVersion:       "ifc-001@v0.3",
 		PolicyVersion:     polVer,
 		SessionID:         snap.SessionID,
 		Turn:              snap.Turn,
@@ -676,7 +695,7 @@ func (ic *Interceptor) emitDecision(
 		Detail:              detail,
 		TrifectaLegs:        audit.ComputeTrifectaLegs(effState, isEgress),
 		InjectionPoint:      snap.InjectionPoint,
-		TargetArgProvenance: audit.TargetArgProvenance{Status: provStatus},
+		TargetArgProvenance: audit.TargetArgProvenance{Status: provStatus, UntrustedFields: targetProv.UntrustedFields},
 		OpaqueShieldSummary: opaqueSummary,
 		TaintedAncestors:    snap.Ancestors,
 	})

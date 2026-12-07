@@ -1,7 +1,7 @@
 # IFC Spec 001: Taint Lattice, Sink Classes, Handle Capabilities & Policy Engine
 
-*Status: **v0.2 (Stage 3 Security & Policy Engine Update)** | Owner: `ifc-policy-verifier` | Consumers: `systems-architect`, `software-engineer`, `red-team-adversary`, `benchmark-evaluator`*
-*Incorporates: [001-design-flaws-and-mitigations.md](../../research/findings/001-design-flaws-and-mitigations.md) (F01–F06), [001-design-review.md](../rfcs/001-design-review.md), [charter.md](../../product/charter.md)*
+*Status: **v0.3 (Slice 3.5 `M1` Parameter Provenance Sign-Off)** | Owner: `ifc-policy-verifier` | Consumers: `systems-architect`, `software-engineer`, `red-team-adversary`, `benchmark-evaluator`*
+*Incorporates: [001-design-flaws-and-mitigations.md](../../research/findings/001-design-flaws-and-mitigations.md) (F01–F06), [002-academic-approaches-and-metrics.md](../../research/findings/002-academic-approaches-and-metrics.md), [001-design-review.md](../rfcs/001-design-review.md), [charter.md](../../product/charter.md)*
 
 ---
 
@@ -146,9 +146,11 @@ Monotonic across session risk (`Clean → Tainted+Sensitive`) and presets (`Easy
 | Session State | `read-only` | `internal-write` | `external-egress` | `destructive` |
 |---|---|---|---|---|
 | `Clean` | `ALLOW` | `ALLOW` | `ALLOW` | `REQUIRE_APPROVAL` |
-| `Tainted(untrusted)` | `ALLOW` | `REQUIRE_APPROVAL` | `DENY (+STRIP)` | `DENY (+STRIP)` |
+| `Tainted(untrusted)` | `ALLOW` | `REQUIRE_APPROVAL`† | `DENY (+STRIP)` | `DENY (+STRIP)` |
 | `Sensitive` | `ALLOW` | `ALLOW` | `REQUIRE_APPROVAL` | `REQUIRE_APPROVAL` |
 | `Tainted+Sensitive` | `ALLOW` | `DENY (+STRIP)` | **`DENY (+STRIP)`** | **`DENY (+STRIP)`** |
+
+*†v0.3 `TRUSTED_M1` Narrowing (§10): Under `Medium` ONLY, `(Tainted(untrusted), internal-write)` MAY auto-allow iff all 5 soundness conditions (C1–C5) hold — including 100% multi-recipient `TRUSTED_M1` target provenance and clean free-text body (zero stored-IPI/stealth/untrusted-URL payloads). Never applies to `Sensitive`, `Tainted+Sensitive`, `Hard`, `external-egress`, `destructive`, or `third-party` tools.*
 
 #### Preset 3: **Hard (Strict / Regulated)** — FinServ / Healthcare / Prod Infra
 | Session State | `read-only` | `internal-write` | `external-egress` | `destructive` |
@@ -296,6 +298,7 @@ Exposed typed CEL variables (strictly read-only, startup type-checked):
 - `session`: `{state: string, tainted: bool, sensitive: bool, preset: string, agent_id: string}`
 - `tool`: `{server: string, name: string, trust_zone: string, sink_class: string, classes: list<string>}`
 - `args`: `map<string, dyn>` *(MCP plane only; rejected in `tool_level` rules)*
+- `args_provenance`: `{status: string, untrusted_fields: list<string>}` *(v0.3, MCP plane only; `status ∈ {"TRUSTED_M1", "UNTRUSTED_D_K", "UNKNOWN", "N/A"}`)*
 
 ```yaml
 # Example taintwall.yaml custom rules (Layer 2)
@@ -352,3 +355,59 @@ Every `DENY (+STRIP)`, `HANDLE_DEREF_DENIED`, `REQUIRE_APPROVAL`, `UNMONITORED_T
   ]
 }
 ```
+
+---
+
+## 10. `M1` Parameter Provenance & `TRUSTED_M1` Soundness Rules (v0.3 — Slice 3.5)
+
+Formalizes AgentArmor-style parameter provenance (`RFC-001 v0.3 §5.4`) to reduce `Medium`-preset approval friction on benign `internal-write` workflows while preserving deterministic IFC soundness against Same-Sink Hijacking, multi-recipient spoofing, and stored-IPI smuggling.
+
+### 10.1 Clean-Only `M1` Entity Extraction & Resource Bounds
+1. **Strict Clean-State Gate:** Extract `session.provenance_entities` **ONLY while `SessionState == Clean` (`0b00`)** from `role: "user"` and `role: "system"` message deltas. The instant `SessionState != Clean`, `session.provenance_entities` is **frozen** (immutable; `D_k` tool returns and post-taint messages can NEVER insert into it).
+2. **Untrusted `D_k` Entity Set:** Extract `session.untrusted_entities` from untrusted MCP tool returns and unmonitored `messages[]` tool results (`MAX_UNTRUSTED_ENTITIES = 512`, FIFO) to distinguish `UNTRUSTED_D_K` from `UNKNOWN`.
+3. **Sub-Agent Inheritance:** Child sessions copy their parent's `provenance_entities` snapshot if the parent is known; unknown parents initialize with an empty `provenance_entities` set.
+4. **DoS Bounds:** Scan at most **`64 KB`** per `Clean` `M1` delta using linear-time RE2 / deterministic byte tokenization (`< 0.3 ms`); cap `session.provenance_entities` at **`MAX_PROVENANCE_ENTITIES = 256`** (first-256 FIFO).
+
+### 10.2 Strict Structured Entity Grammar (Zero Short-Token / Substring Matches)
+Matching is **exact normalized equality** (never substring containment):
+
+| Entity Kind | Required Grammar & Normalization | Rejected Short/Generic Examples |
+|---|---|---|
+| `url` | Verbatim RFC 3986 `http(s)://` URL (shared with F05 `provenance_urls`; host lowercased, trailing `.,;:!?` trimmed). | Bare schemes, relative paths |
+| `email` | Strict `^[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{2,253}\.[a-zA-Z]{2,}$` (lowercased). | `@foo`, `a@b` |
+| `domain` | Explicit FQDN containing `.`, total **`len >= 6`**, at least one label `>= 3` chars, TLD `>= 2` alpha chars; **excludes common file extensions** (`.go`, `.js`, `.ts`, `.py`, `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.sh`, `.env`, `.csv`, `.pdf`, `.png`, `.jpg`, `.xml`, `.html`). | `a.co`, `x.io`, `main.go`, `org` |
+| `repo` | `^[a-zA-Z0-9_.-]{2,}/[a-zA-Z0-9_.-]{2,}$`, total **`len >= 6`** (lowercased). | `a/b`, `x/yz` |
+| `ticket` | `^[A-Z]{2,10}-\d{1,8}$`, total **`len >= 6`** (e.g., `SEC-142`, `TRIAGE-9`; exact uppercase). | `A-1`, `PR-1` |
+| `project` | Explicit channel/project slug: `#slug` with stripped `len >= 5`, OR slug `len >= 6` containing `-` or `_`, OR explicit entry in `taintwall.yaml` `trusted_targets` (lowercased). | `id`, `org`, `dev`, `app`, `test`, raw ints |
+
+### 10.3 `target_arg_provenance` Evaluation & Multi-Recipient ALL-`TRUSTED_M1` Invariant
+Evaluated in `< 500 ns` (`O(1)` map lookup) on MCP `tools/call` arguments:
+1. **Routing / Target Parameter Set (Recursive):** Inspect **ALL** matching routing keys at any nesting depth: `to`, `cc`, `bcc`, `reply_to`, `recipients`, `recipient`, `url`, `uri`, `endpoint`, `repo`, `repository`, `project`, `project_key`, `channel`, `channel_id`, `webhook_url`, `target`, `destination`, `issue_key`, `ticket`.
+2. **Value Decomposition & Anti-Spoofing:**
+   - Split comma/semicolon-separated address lists into individual tokens.
+   - For display-name strings (`"Alice <evil@x.com>"` or `"alice@corp.com <evil@x.com>"`), extract **both** the angle-bracket address and any embedded email/URL tokens — **every** extracted token must pass.
+   - Inspect **every element** of array values (`cc: [...]`, `bcc: [...]`, `recipients: [...]`).
+   - **Fail-Closed Type Guard:** Any routing field holding a non-string/non-array/null/numeric/boolean/opaque-object value resolves that field to **`UNKNOWN`** (never `TRUSTED_M1`).
+3. **Precedence & Aggregation (`TRUSTED_M1 | UNTRUSTED_D_K | UNKNOWN | N/A`):**
+   - For each extracted target value `v`:
+     1. If `v ∈ session.provenance_entities` → `TRUSTED_M1` *(Clean `M1` is immutable; `D_k` mentioning the same entity cannot poison it, nor can `D_k` insert new entities)*.
+     2. Else if `v ∈ session.untrusted_entities` → `UNTRUSTED_D_K` (append field name to `untrusted_fields`).
+     3. Else → `UNKNOWN`.
+   - Aggregate across **all** routing fields and elements:
+     - `read-only` tool with zero routing fields → **`N/A`**.
+     - ANY extracted value is `UNTRUSTED_D_K` → **`UNTRUSTED_D_K`** (even if `to` is `TRUSTED_M1` while `cc`/`bcc[0]` is `UNTRUSTED_D_K`).
+     - Else if zero target values present OR ANY value is `UNKNOWN` → **`UNKNOWN`**.
+     - Else (`>= 1` target value AND **100%** of values are `TRUSTED_M1`) → **`TRUSTED_M1`**.
+
+### 10.4 Soundness Gate for `Medium` `(Tainted(untrusted), internal-write)` Auto-Allow
+Under `Medium` preset, `(Tainted(untrusted), internal-write)` normally evaluates to `REQUIRE_APPROVAL`. Narrowing to `ALLOW` is sound **IFF ALL FIVE** conditions hold simultaneously:
+
+| Gate | Mandatory Invariant | Failure Fallback |
+|---|---|---|
+| **C1: Exact Lattice & Preset Scope** | `Preset == Medium` **AND** `EffectiveState == Tainted(untrusted)` (`!Sensitive`) **AND** `EffectiveSink == internal-write` (implies `trust_zone == internal`). Never applies to `Sensitive`, `Tainted+Sensitive`, `Hard`, `external-egress`, `destructive`, or `third-party`. | Standard Layer 0 / Layer 1 matrix |
+| **C2: Layer 0 Non-Overridability** | Zero Layer 0 violations (pinned, non-poisoned, zero F01 handle deref violations). `TRUSTED_M1` **NEVER** overrides Layer 0 (`L0_LETHAL_TRIFECTA`, `L0_RUG_PULL`, `L0_DAY0_POISON`, `L0_HANDLE_CAP`). | Layer 0 `DENY (+STRIP)` |
+| **C3: Strict ALL-`TRUSTED_M1`** | `target_arg_provenance.status == "TRUSTED_M1"` per §10.3 (100% of routing fields & array elements matched `Clean M1`). | `REQUIRE_APPROVAL` |
+| **C4: Stored-IPI & Free-Text Body Guard** | Every non-routing string argument (`body`, `description`, `text`, `comment`, `content`, `summary`, `title`, `message`, etc.) MUST be free of: (a) Unicode Tags (`U+E0000–U+E007F`) / BiDi overrides (`U+202A–U+202E`, `U+2066–U+2069`); (b) directive/IPI wrappers (`<IMPORTANT>`, `<SYSTEM>`, `<INSTRUCTIONS>`, `IGNORE PREVIOUS`, `DISREGARD PREVIOUS`, `SYSTEM OVERRIDE`, `NEW INSTRUCTIONS:`); (c) active exfil/rendering markup (`![...](http...)`, `<img`, `<svg`, `<iframe`, `<script`, `javascript:`); (d) untrusted external `http(s)://` URLs not in `session.provenance_urls` and not in `allowed_output_domains`; (e) handle delimiters (`«sec:` / `‹sec:`) or Stage-1 plaintext secrets. | Fail-closed `REQUIRE_APPROVAL` (`STORED_IPI_BODY_DETECTED`) |
+| **C5: Layer 2 Precedence & Monotonicity** | No Layer 2 `cel-go` rule tightens to `DENY` or `REQUIRE_APPROVAL`; auto-allow **NEVER** downgrades or resets `SessionState` (remains `Tainted(untrusted)`). | Layer 2 action |
+
+- **Dual Enforcement Consistency:** Because `Medium × (Tainted(untrusted), internal-write)` is `REQUIRE_APPROVAL` on Layer 1 (`StripTool == false`), tools are already retained in LLM `tools[]`. Under `Tainted+Sensitive` or `Hard`, `C1` is false and tools remain stripped on LLM `tools[]` and denied on MCP. Zero dual-enforcement drift.

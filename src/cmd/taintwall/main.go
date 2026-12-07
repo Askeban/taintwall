@@ -356,7 +356,12 @@ func renderDecisionASCII(rec audit.DecisionRecord) string {
 	} else {
 		fmt.Fprintf(&b, "INJECTION POINT: none\n")
 	}
-	fmt.Fprintf(&b, "TARGET ARG PROVENANCE: %s\n", rec.TargetArgProvenance.Status)
+	if len(rec.TargetArgProvenance.UntrustedFields) > 0 {
+		fmt.Fprintf(&b, "TARGET ARG PROVENANCE: %s (untrusted_fields=%v)\n",
+			rec.TargetArgProvenance.Status, rec.TargetArgProvenance.UntrustedFields)
+	} else {
+		fmt.Fprintf(&b, "TARGET ARG PROVENANCE: %s\n", rec.TargetArgProvenance.Status)
+	}
 	fmt.Fprintf(&b, "OPAQUE SHIELD: %d virtualized, %d deref blocked, %d echoes\n",
 		rec.OpaqueShieldSummary.Virtualized, rec.OpaqueShieldSummary.DerefBlocked, rec.OpaqueShieldSummary.EchoRedacted)
 	fmt.Fprintf(&b, "CAUSAL TREE:\n")

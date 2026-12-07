@@ -159,6 +159,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		apprPers = opt.store
 	}
 	dag := taint.NewDAG(cfg.SessionTTL, cfg.SourceBarrierTimeout, taintPers)
+	dag.SetTrustedTargets(cfg.TrustedTargets)
 	apprMgr := approval.NewManager(cfg.ApprovalSyncHold, cfg.ApprovalTTL, apprPers)
 	metrics := audit.NewMetrics()
 	ring := audit.NewRingBuffer(cfg.AuditRingSize, cfg.AuditOverflow, opt.store, metrics)

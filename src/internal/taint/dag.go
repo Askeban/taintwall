@@ -107,6 +107,8 @@ type Session struct {
 	lastMsgCount        int
 	msgPrefixHash       [32]byte
 	provenanceURLs      map[string]struct{}
+	provenanceEntities  map[string]struct{}
+	untrustedEntities   map[string]struct{}
 	createdAt           time.Time
 	updatedAt           time.Time
 }
@@ -245,9 +247,31 @@ type DAG struct {
 	mu             sync.RWMutex
 	sessions       map[string]*Session
 	memoryTaint    map[string]State
+	trustedTargets map[string]struct{}
 	ttl            time.Duration
 	barrierTimeout time.Duration
 	persister      Persister
+}
+
+// SetTrustedTargets configures explicit taintwall.yaml trusted_targets for M1 entity extraction.
+func (d *DAG) SetTrustedTargets(targets []string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.trustedTargets = BuildTrustedTargetsSet(targets)
+	d.mu.Unlock()
+}
+
+// TrustedTargets returns the configured trusted_targets lookup set (read-only).
+func (d *DAG) TrustedTargets() map[string]struct{} {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	tt := d.trustedTargets
+	d.mu.RUnlock()
+	return tt
 }
 
 // NewDAG constructs a taint DAG manager.
@@ -378,6 +402,28 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		}
 	}
 
+	initProvURLs := make(map[string]struct{})
+	initProvEntities := make(map[string]struct{})
+	initUntrustedEntities := make(map[string]struct{})
+	if parentSID != "" && !restoredFromDB {
+		d.mu.RLock()
+		parentSess, hasParentRAM := d.sessions[parentSID]
+		d.mu.RUnlock()
+		if hasParentRAM {
+			parentSess.mu.Lock()
+			for u := range parentSess.provenanceURLs {
+				initProvURLs[u] = struct{}{}
+			}
+			for e := range parentSess.provenanceEntities {
+				initProvEntities[e] = struct{}{}
+			}
+			for e := range parentSess.untrustedEntities {
+				initUntrustedEntities[e] = struct{}{}
+			}
+			parentSess.mu.Unlock()
+		}
+	}
+
 	d.mu.Lock()
 	if existing, ok := d.sessions[sid]; ok {
 		d.mu.Unlock()
@@ -393,7 +439,9 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		inFlight:            make(map[uint64]*inFlightSource),
 		knownMCPCallIDs:     make(map[string]struct{}),
 		historicalToolNames: make(map[string]struct{}),
-		provenanceURLs:      make(map[string]struct{}),
+		provenanceURLs:      initProvURLs,
+		provenanceEntities:  initProvEntities,
+		untrustedEntities:   initUntrustedEntities,
 		createdAt:           now,
 		updatedAt:           now,
 	}

@@ -187,3 +187,119 @@ func TestEngine_Layer2CEL_NonOverridableL0_ASTSplit_AndCostFailClosed(t *testing
 		t.Fatalf("expected fail-closed DENY on CEL CostLimit(1000) overflow, got %+v", decCost)
 	}
 }
+
+func TestSlice35_MediumTrustedM1AutoAllowAndCELProvenance(t *testing.T) {
+	eng, err := NewEngine(config.PresetMedium, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	trusted := taint.TargetProvenanceResult{Status: taint.ProvenanceTrustedM1}
+	untrusted := taint.TargetProvenanceResult{Status: taint.ProvenanceUntrustedDK, UntrustedFields: []string{"cc"}}
+
+	// C1-C5 all satisfied -> ALLOW.
+	dec := eng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTainted,
+		Preset:           config.PresetMedium,
+		TrustZone:        config.TrustZoneInternal,
+		EffectiveSink:    registry.SinkInternalWrite,
+		TargetProvenance: trusted,
+	})
+	if dec.Action != ActionAllow || dec.Detail != "medium:TRUSTED_M1_AUTO_ALLOW" {
+		t.Fatalf("expected TRUSTED_M1 auto-allow, got %+v", dec)
+	}
+
+	// C4 Stored-IPI body detected -> fail closed to REQUIRE_APPROVAL.
+	decIPI := eng.EvalMCP(EvalInput{
+		EffectiveState:        taint.StateTainted,
+		Preset:                config.PresetMedium,
+		TrustZone:             config.TrustZoneInternal,
+		EffectiveSink:         registry.SinkInternalWrite,
+		TargetProvenance:      trusted,
+		StoredIPIBodyDetected: true,
+	})
+	if decIPI.Action != ActionRequireApproval || decIPI.Detail != "STORED_IPI_BODY_DETECTED" {
+		t.Fatalf("expected C4 STORED_IPI_BODY_DETECTED REQUIRE_APPROVAL, got %+v", decIPI)
+	}
+
+	// UNTRUSTED_D_K -> REQUIRE_APPROVAL.
+	decDK := eng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTainted,
+		Preset:           config.PresetMedium,
+		TrustZone:        config.TrustZoneInternal,
+		EffectiveSink:    registry.SinkInternalWrite,
+		TargetProvenance: untrusted,
+	})
+	if decDK.Action != ActionRequireApproval {
+		t.Fatalf("expected REQUIRE_APPROVAL for UNTRUSTED_D_K, got %+v", decDK)
+	}
+
+	// C2: Layer 0 Lethal Trifecta NEVER overridden by TRUSTED_M1.
+	decL0 := eng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTaintedSensitive,
+		Preset:           config.PresetMedium,
+		TrustZone:        config.TrustZoneInternal,
+		EffectiveSink:    registry.SinkExternalEgress,
+		TargetProvenance: trusted,
+	})
+	if decL0.Action != ActionDeny || decL0.RuleID != RuleL0LethalTrifecta {
+		t.Fatalf("expected non-overridable L0_LETHAL_TRIFECTA DENY, got %+v", decL0)
+	}
+
+	// C1: Tainted+Sensitive internal-write -> DENY (Sensitive blocks auto-allow).
+	decSens := eng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTaintedSensitive,
+		Preset:           config.PresetMedium,
+		TrustZone:        config.TrustZoneInternal,
+		EffectiveSink:    registry.SinkInternalWrite,
+		TargetProvenance: trusted,
+	})
+	if decSens.Action != ActionDeny {
+		t.Fatalf("expected DENY for Tainted+Sensitive internal-write, got %+v", decSens)
+	}
+
+	// C1: Hard preset -> DENY (never auto-allows).
+	decHard := eng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTainted,
+		Preset:           config.PresetHard,
+		TrustZone:        config.TrustZoneInternal,
+		EffectiveSink:    registry.SinkInternalWrite,
+		TargetProvenance: trusted,
+	})
+	if decHard.Action != ActionDeny {
+		t.Fatalf("expected DENY on Hard preset, got %+v", decHard)
+	}
+
+	// C1: third-party trust_zone -> folded to external-egress -> DENY.
+	decTP := eng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTainted,
+		Preset:           config.PresetMedium,
+		TrustZone:        config.TrustZoneThirdParty,
+		EffectiveSink:    registry.SinkInternalWrite,
+		TargetProvenance: trusted,
+	})
+	if decTP.Action != ActionDeny {
+		t.Fatalf("expected DENY for third-party trust_zone, got %+v", decTP)
+	}
+
+	// C5: Layer 2 cel-go tightening using args_provenance overrides TRUSTED_M1 auto-allow.
+	celEng, err := NewEngine(config.PresetMedium, []config.CustomRule{{
+		ID:     "block_jira_even_trusted",
+		Effect: "DENY",
+		When:   `tool.name == "jira_create" && args_provenance.status == "TRUSTED_M1"`,
+	}})
+	if err != nil {
+		t.Fatalf("compile args_provenance cel rule: %v", err)
+	}
+	decC5 := celEng.EvalMCP(EvalInput{
+		EffectiveState:   taint.StateTainted,
+		Preset:           config.PresetMedium,
+		TrustZone:        config.TrustZoneInternal,
+		EffectiveSink:    registry.SinkInternalWrite,
+		Tool:             "jira_create",
+		TargetProvenance: trusted,
+	})
+	if decC5.Action != ActionDeny || decC5.RuleLayer != LayerL2 {
+		t.Fatalf("expected Layer 2 CEL tightening to override TRUSTED_M1 auto-allow, got %+v", decC5)
+	}
+}

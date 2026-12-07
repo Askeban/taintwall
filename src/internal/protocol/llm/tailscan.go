@@ -72,11 +72,17 @@ func ScanMessagesTail(
 		return res, nil
 	}
 	var msgSpan []byte
+	var sysSpan []byte
 	for _, sp := range spans {
-		if sp.Key == "messages" {
+		switch sp.Key {
+		case "messages":
 			msgSpan = body[sp.ValueStart:sp.ValueEnd]
-			break
+		case "system":
+			sysSpan = body[sp.ValueStart:sp.ValueEnd]
 		}
+	}
+	if len(sysSpan) > 0 && sess != nil && sess.State() == taint.StateClean {
+		inspectUserOrSystemText(ctx, dag, sess, "system", extractTextContent(sysSpan), &res)
 	}
 	if len(msgSpan) == 0 {
 		return res, nil
@@ -253,6 +259,7 @@ func handleToolResult(
 	}
 
 	if dag != nil && sess != nil {
+		sess.RecordUntrustedEntities(text)
 		add := taint.StateTainted
 		tier := ""
 		if hasSecret {
@@ -268,12 +275,17 @@ func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Se
 	if text == "" || sess == nil {
 		return
 	}
-	// Strip Unicode Tags / BiDi when extracting provenance URLs on Clean turns.
+	// Strip Unicode Tags / BiDi when extracting provenance URLs & M1 entities on Clean user/system turns ONLY.
 	cleaned := StripUnicodeStealth(text)
-	if sess.State() == taint.StateClean {
+	if (role == "user" || role == "system") && sess.State() == taint.StateClean {
 		for _, u := range urlTokenRE.FindAllString(cleaned, 32) {
 			sess.AddProvenanceURL(strings.TrimRight(u, ".,;:!?"))
 		}
+		var trustedTargets map[string]struct{}
+		if dag != nil {
+			trustedTargets = dag.TrustedTargets()
+		}
+		sess.RecordM1Provenance(cleaned, trustedTargets)
 	}
 	if role == "user" && stage1SecretRE.MatchString(cleaned) {
 		res.PlaintextSecretFound = true

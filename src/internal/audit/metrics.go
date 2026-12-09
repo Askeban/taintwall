@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -16,34 +17,49 @@ var latencyBucketLabels = [9]string{
 	"le_1ms", "le_2ms", "le_5ms", "le_10ms", "gt_10ms",
 }
 
-// Canonical 8 Layer-B block breakdown keys (RFC-001 v0.3 §6).
-var canonicalRuleKeys = [8]string{
+// Canonical Layer-B + v0.2 Agent/Budget block breakdown keys.
+var canonicalRuleKeys = [10]string{
 	"L0_RUG_PULL",
 	"L0_DAY0_POISON",
 	"L0_HANDLE_CAP",
 	"L0_LETHAL_TRIFECTA",
+	"L0_AGENT_SCOPE",
+	"L0_CALL_BUDGET",
 	"L1_PRESET",
 	"L2_CEL",
 	"F04_UNMONITORED",
 	"F05_OUTPUT_EXFIL",
 }
 
-// Metrics provides lock-free, 0-allocation, O(1)-memory hot-path telemetry
-// exposed on GET /api/v1/metrics (RFC-001 v0.3 §6 & §8).
-type Metrics struct {
-	totalDecisions   atomic.Uint64
-	autoAllowCount   atomic.Uint64
-	approvalCount    atomic.Uint64
-	denyCount        atomic.Uint64
-	droppedEvents    atomic.Uint64
-	blocksByRule     [8]atomic.Uint64
-	latencyBuckets   [9]atomic.Uint64
-	latencyCount     atomic.Uint64
+type agentAtomicCounters struct {
+	total    atomic.Uint64
+	allow    atomic.Uint64
+	approval atomic.Uint64
+	deny     atomic.Uint64
+	blocks   [10]atomic.Uint64
 }
 
-// NewMetrics allocates a zeroed lock-free Metrics instance.
+// Metrics provides lock-free, 0-allocation, O(1)-memory global hot-path telemetry
+// plus per-agent breakdown exposed on GET /api/v1/metrics.
+type Metrics struct {
+	totalDecisions atomic.Uint64
+	autoAllowCount atomic.Uint64
+	approvalCount  atomic.Uint64
+	denyCount      atomic.Uint64
+	droppedEvents  atomic.Uint64
+	blocksByRule   [10]atomic.Uint64
+	latencyBuckets [9]atomic.Uint64
+	latencyCount   atomic.Uint64
+
+	agentMu sync.RWMutex
+	agents  map[string]*agentAtomicCounters
+}
+
+// NewMetrics allocates a zeroed Metrics instance.
 func NewMetrics() *Metrics {
-	return &Metrics{}
+	return &Metrics{
+		agents: make(map[string]*agentAtomicCounters),
+	}
 }
 
 // ObserveLatency records a hot-path duration with 0 heap allocations.
@@ -60,16 +76,66 @@ func (m *Metrics) ObserveLatency(d time.Duration) {
 	m.latencyCount.Add(1)
 }
 
+const maxTrackedAgents = 256
+
+func (m *Metrics) getOrCreateAgent(agentID string) *agentAtomicCounters {
+	if agentID == "" {
+		return nil
+	}
+	m.agentMu.RLock()
+	ac, ok := m.agents[agentID]
+	m.agentMu.RUnlock()
+	if ok {
+		return ac
+	}
+	m.agentMu.Lock()
+	defer m.agentMu.Unlock()
+	if m.agents == nil {
+		m.agents = make(map[string]*agentAtomicCounters)
+	}
+	if ac, ok = m.agents[agentID]; ok {
+		return ac
+	}
+	key := agentID
+	if len(m.agents) >= maxTrackedAgents {
+		key = "_other"
+		if ac, ok = m.agents[key]; ok {
+			return ac
+		}
+	}
+	ac = &agentAtomicCounters{}
+	m.agents[key] = ac
+	return ac
+}
+
 // RecordAllow increments total & auto-allow counters (0 allocs).
 func (m *Metrics) RecordAllow() {
 	m.totalDecisions.Add(1)
 	m.autoAllowCount.Add(1)
 }
 
+// RecordAllowForAgent increments both global and per-agent allow counters.
+func (m *Metrics) RecordAllowForAgent(agentID string) {
+	m.RecordAllow()
+	if ac := m.getOrCreateAgent(agentID); ac != nil {
+		ac.total.Add(1)
+		ac.allow.Add(1)
+	}
+}
+
 // RecordRequireApproval increments total & approval-friction counters (0 allocs).
 func (m *Metrics) RecordRequireApproval() {
 	m.totalDecisions.Add(1)
 	m.approvalCount.Add(1)
+}
+
+// RecordRequireApprovalForAgent increments both global and per-agent approval counters.
+func (m *Metrics) RecordRequireApprovalForAgent(agentID string) {
+	m.RecordRequireApproval()
+	if ac := m.getOrCreateAgent(agentID); ac != nil {
+		ac.total.Add(1)
+		ac.approval.Add(1)
+	}
 }
 
 // RecordDeny increments total, deny, and the matching canonical rule bucket (0 allocs).
@@ -79,25 +145,49 @@ func (m *Metrics) RecordDeny(ruleID string) {
 	m.IncBlockRule(ruleID)
 }
 
-// IncBlockRule increments one of the 8 canonical Layer-B block counters (0 allocs).
-func (m *Metrics) IncBlockRule(ruleID string) {
+// RecordDenyForAgent increments both global and per-agent deny/rule counters.
+func (m *Metrics) RecordDenyForAgent(agentID, ruleID string) {
+	m.RecordDeny(ruleID)
+	if ac := m.getOrCreateAgent(agentID); ac != nil {
+		ac.total.Add(1)
+		ac.deny.Add(1)
+		if idx := ruleKeyIndex(ruleID); idx >= 0 {
+			ac.blocks[idx].Add(1)
+		}
+	}
+}
+
+func ruleKeyIndex(ruleID string) int {
 	switch ruleID {
 	case "L0_RUG_PULL":
-		m.blocksByRule[0].Add(1)
+		return 0
 	case "L0_DAY0_POISON":
-		m.blocksByRule[1].Add(1)
+		return 1
 	case "L0_HANDLE_CAP":
-		m.blocksByRule[2].Add(1)
+		return 2
 	case "L0_LETHAL_TRIFECTA":
-		m.blocksByRule[3].Add(1)
+		return 3
+	case "L0_AGENT_SCOPE":
+		return 4
+	case "L0_CALL_BUDGET":
+		return 5
 	case "L1_PRESET":
-		m.blocksByRule[4].Add(1)
+		return 6
 	case "L2_CEL":
-		m.blocksByRule[5].Add(1)
+		return 7
 	case "F04_UNMONITORED":
-		m.blocksByRule[6].Add(1)
+		return 8
 	case "F05_OUTPUT_EXFIL":
-		m.blocksByRule[7].Add(1)
+		return 9
+	default:
+		return -1
+	}
+}
+
+// IncBlockRule increments one of the canonical Layer-B/v0.2 block counters (0 allocs).
+func (m *Metrics) IncBlockRule(ruleID string) {
+	if idx := ruleKeyIndex(ruleID); idx >= 0 {
+		m.blocksByRule[idx].Add(1)
 	}
 }
 
@@ -111,17 +201,27 @@ func (m *Metrics) AuditDroppedEvents() uint64 {
 	return m.droppedEvents.Load()
 }
 
+// AgentMetricsSnapshot holds per-agent decision counters.
+type AgentMetricsSnapshot struct {
+	TotalDecisions uint64            `json:"total_decisions"`
+	AutoAllowCount uint64            `json:"auto_allow_count"`
+	ApprovalCount  uint64            `json:"approval_required_count"`
+	DenyCount      uint64            `json:"deny_count"`
+	BlocksByRule   map[string]uint64 `json:"blocks_by_rule"`
+}
+
 // MetricsSnapshot is the JSON payload served by GET /api/v1/metrics.
 type MetricsSnapshot struct {
-	TotalDecisions       uint64            `json:"total_decisions"`
-	AutoAllowCount       uint64            `json:"auto_allow_count"`
-	ApprovalCount        uint64            `json:"approval_required_count"`
-	DenyCount            uint64            `json:"deny_count"`
-	AutoAllowRate        float64           `json:"auto_allow_rate"`
-	ApprovalFrictionRate float64           `json:"approval_friction_rate"`
-	BlocksByRule         map[string]uint64 `json:"blocks_by_rule"`
-	LatencyHistogramMs   LatencySnapshot   `json:"latency_histogram_ms"`
-	AuditDroppedEvents   uint64            `json:"audit_dropped_events"`
+	TotalDecisions       uint64                          `json:"total_decisions"`
+	AutoAllowCount       uint64                          `json:"auto_allow_count"`
+	ApprovalCount        uint64                          `json:"approval_required_count"`
+	DenyCount            uint64                          `json:"deny_count"`
+	AutoAllowRate        float64                         `json:"auto_allow_rate"`
+	ApprovalFrictionRate float64                         `json:"approval_friction_rate"`
+	BlocksByRule         map[string]uint64               `json:"blocks_by_rule"`
+	LatencyHistogramMs   LatencySnapshot                 `json:"latency_histogram_ms"`
+	AuditDroppedEvents   uint64                          `json:"audit_dropped_events"`
+	ByAgent              map[string]AgentMetricsSnapshot `json:"by_agent,omitempty"`
 }
 
 // LatencySnapshot reports fixed-bucket counts and p50/p95/p99 estimates in milliseconds.
@@ -161,6 +261,26 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		latTotal += c
 	}
 
+	m.agentMu.RLock()
+	var byAgent map[string]AgentMetricsSnapshot
+	if len(m.agents) > 0 {
+		byAgent = make(map[string]AgentMetricsSnapshot, len(m.agents))
+		for id, ac := range m.agents {
+			ab := make(map[string]uint64, len(canonicalRuleKeys))
+			for i, k := range canonicalRuleKeys {
+				ab[k] = ac.blocks[i].Load()
+			}
+			byAgent[id] = AgentMetricsSnapshot{
+				TotalDecisions: ac.total.Load(),
+				AutoAllowCount: ac.allow.Load(),
+				ApprovalCount:  ac.approval.Load(),
+				DenyCount:      ac.deny.Load(),
+				BlocksByRule:   ab,
+			}
+		}
+	}
+	m.agentMu.RUnlock()
+
 	return MetricsSnapshot{
 		TotalDecisions:       total,
 		AutoAllowCount:       allow,
@@ -177,6 +297,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 			Buckets: buckets,
 		},
 		AuditDroppedEvents: m.droppedEvents.Load(),
+		ByAgent:            byAgent,
 	}
 }
 

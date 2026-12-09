@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -43,6 +44,58 @@ ON CONFLICT(session_id) DO UPDATE SET
     updated_at = excluded.updated_at
 `, sessionID, parentID, int(stateMask), time.Now().UnixMilli())
 	return err
+}
+
+// SaveSessionAgentMeta persists immutable Turn-0 agent_id, transitive ancestor agent IDs,
+// and call/repeat budget counters for cold-fallback recovery after TTL eviction or restart.
+func (s *Store) SaveSessionAgentMeta(ctx context.Context, sessionID, agentID string, ancestorAgents []string, totalCalls int, toolCounts map[string]int) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	ancJSON := marshalStringSlice(ancestorAgents)
+	countsBytes, err := json.Marshal(toolCounts)
+	if err != nil || len(toolCounts) == 0 {
+		countsBytes = []byte("{}")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, agent_id, ancestor_agent_ids_json, total_tool_calls, tool_counts_json, state_mask, updated_at
+) VALUES (?, '', ?, ?, ?, ?, 0, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    agent_id = CASE WHEN session_states.agent_id = '' THEN excluded.agent_id ELSE session_states.agent_id END,
+    ancestor_agent_ids_json = CASE WHEN excluded.ancestor_agent_ids_json != '[]' THEN excluded.ancestor_agent_ids_json ELSE session_states.ancestor_agent_ids_json END,
+    total_tool_calls = CASE WHEN excluded.total_tool_calls > session_states.total_tool_calls THEN excluded.total_tool_calls ELSE session_states.total_tool_calls END,
+    tool_counts_json = excluded.tool_counts_json,
+    updated_at = excluded.updated_at
+`, sessionID, agentID, ancJSON, totalCalls, string(countsBytes), time.Now().UnixMilli())
+	return err
+}
+
+// LoadSessionAgentMeta restores Turn-0 agent_id, transitive ancestor agent IDs,
+// and call budget counters from SQLite `session_states`.
+func (s *Store) LoadSessionAgentMeta(ctx context.Context, sessionID string) (agentID string, ancestorAgents []string, totalCalls int, toolCounts map[string]int, found bool, err error) {
+	if s == nil || s.db == nil {
+		return "", nil, 0, nil, false, nil
+	}
+	var ancRaw, countsRaw string
+	err = s.db.QueryRowContext(ctx, `
+SELECT agent_id, ancestor_agent_ids_json, total_tool_calls, tool_counts_json
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&agentID, &ancRaw, &totalCalls, &countsRaw)
+	if err == sql.ErrNoRows {
+		return "", nil, 0, nil, false, nil
+	}
+	if err != nil {
+		return "", nil, 0, nil, false, err
+	}
+	ancestorAgents = unmarshalStringSlice(ancRaw)
+	toolCounts = make(map[string]int)
+	if countsRaw != "" && countsRaw != "{}" {
+		_ = json.Unmarshal([]byte(countsRaw), &toolCounts)
+	}
+	return agentID, ancestorAgents, totalCalls, toolCounts, true, nil
 }
 
 // LoadMemoryTaint loads persistent MCP memory/RAG namespace taint from SQLite `memory_taint`.
@@ -168,12 +221,13 @@ func (s *Store) InsertDecision(ctx context.Context, rec DecisionRecord) error {
 	defer s.writeMu.Unlock()
 	_, err = s.db.ExecContext(ctx, `
 INSERT OR REPLACE INTO decisions (
-    decision_id, session_id, ts_ms, turn, action, rule_layer, rule_id,
+    decision_id, session_id, agent_id, ts_ms, turn, action, rule_layer, rule_id,
     trifecta_legs, prr_bps, target_arg_provenance, record_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		rec.DecisionID,
 		rec.SessionID,
+		rec.AgentID,
 		rec.TimestampMs,
 		rec.Turn,
 		rec.Action,
@@ -189,23 +243,35 @@ INSERT OR REPLACE INTO decisions (
 
 // ListDecisions queries persisted DecisionRecords newest-first (optionally filtered by sessionID).
 func (s *Store) ListDecisions(ctx context.Context, sessionID string, limit int) ([]DecisionRecord, error) {
+	return s.ListDecisionsFiltered(ctx, sessionID, "", limit)
+}
+
+// ListDecisionsFiltered queries persisted DecisionRecords newest-first filtered by optional sessionID and agentID.
+func (s *Store) ListDecisionsFiltered(ctx context.Context, sessionID, agentID string, limit int) ([]DecisionRecord, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 50
 	}
-	var rows *sql.Rows
-	var err error
+	var where []string
+	var args []any
 	if sessionID != "" {
-		rows, err = s.db.QueryContext(ctx, `
-SELECT record_json FROM decisions WHERE session_id = ? ORDER BY ts_ms DESC, rowid DESC LIMIT ?
-`, sessionID, limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `
-SELECT record_json FROM decisions ORDER BY ts_ms DESC, rowid DESC LIMIT ?
-`, limit)
+		where = append(where, "session_id = ?")
+		args = append(args, sessionID)
 	}
+	if agentID != "" {
+		where = append(where, "agent_id = ?")
+		args = append(args, agentID)
+	}
+	query := "SELECT record_json FROM decisions"
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY ts_ms DESC, rowid DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query decisions: %w", err)
 	}

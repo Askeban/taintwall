@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -32,10 +33,17 @@ type Slice3Source interface {
 	AuditRing() *audit.RingBuffer
 }
 
-// NewHandler constructs the read-only v1 JSON API mux plus token-gated approval endpoint.
+// PolicyController exposes on-the-fly dynamic policy import and active policy inspection.
+type PolicyController interface {
+	ReloadPolicy(raw []byte, importMode string) (httpproxy.PolicyReloadResult, error)
+	PolicySummary() httpproxy.PolicySummary
+}
+
+// NewHandler constructs the read-only v1 JSON API mux plus token-gated approval & policy endpoints.
 func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handler {
 	mux := http.NewServeMux()
 	s3, _ := src.(Slice3Source)
+	pc, _ := src.(PolicyController)
 
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		var m httpproxy.HealthMetrics
@@ -45,12 +53,18 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 		if m.SessionChurnAlerts == nil {
 			m.SessionChurnAlerts = []httpproxy.ChurnAlert{}
 		}
+		activePreset := cfg.Preset
+		if pc != nil {
+			if sum := pc.PolicySummary(); sum.Preset != "" {
+				activePreset = sum.Preset
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":                      "ok",
 			"version":                     version,
 			"mode":                        cfg.Mode,
-			"preset":                      cfg.Preset,
+			"preset":                      activePreset,
 			"session_churn_alerts":        m.SessionChurnAlerts,
 			"unmonitored_responses_count": m.UnmonitoredResponsesCount,
 			"ssrf_blocked_count":          m.SSRFBlockedCount,
@@ -61,14 +75,25 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 		})
 	})
 
-	mux.HandleFunc("GET /api/v1/metrics", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
 		var snap audit.MetricsSnapshot
 		if s3 != nil && s3.AuditMetrics() != nil {
 			snap = s3.AuditMetrics().Snapshot()
 		} else {
 			snap = audit.NewMetrics().Snapshot()
 		}
+		agentFilter := strings.TrimSpace(r.URL.Query().Get("agent_id"))
 		w.Header().Set("Content-Type", "application/json")
+		if agentFilter != "" {
+			if am, ok := snap.ByAgent[agentFilter]; ok {
+				_ = json.NewEncoder(w).Encode(am)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(audit.AgentMetricsSnapshot{
+				BlocksByRule: map[string]uint64{},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(snap)
 	})
 
@@ -85,6 +110,7 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 
 	mux.HandleFunc("GET /api/v1/audit", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.URL.Query().Get("session"))
+		agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
 		limit := 50
 		if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
 			if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 500 {
@@ -93,7 +119,7 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 		}
 		recs := []audit.DecisionRecord{}
 		if s3 != nil && s3.AuditRing() != nil {
-			if got := s3.AuditRing().Recent(r.Context(), sessionID, limit); got != nil {
+			if got := s3.AuditRing().RecentFiltered(r.Context(), sessionID, agentID, limit); got != nil {
 				recs = got
 			}
 		}
@@ -103,25 +129,40 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 		})
 	})
 
+	mux.HandleFunc("GET /api/v1/policy", func(w http.ResponseWriter, _ *http.Request) {
+		if pc == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "POLICY_CONTROLLER_UNAVAILABLE", "policy controller not initialized")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(pc.PolicySummary())
+	})
+
+	mux.HandleFunc("POST /api/v1/policy/import", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdminToken(cfg, w, r, "POLICY_API_TOKEN_NOT_CONFIGURED") {
+			return
+		}
+		if pc == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "POLICY_CONTROLLER_UNAVAILABLE", "policy controller not initialized")
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(http.MaxBytesReader(w, r.Body, 1<<20), (1<<20)+1))
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "INVALID_BODY", "failed to read policy payload (max 1 MiB)")
+			return
+		}
+		mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+		res, err := pc.ReloadPolicy(raw, mode)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "POLICY_IMPORT_REJECTED", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+
 	mux.HandleFunc("POST /api/v1/approvals/{id}/decide", func(w http.ResponseWriter, r *http.Request) {
-		expectedToken := strings.TrimSpace(cfg.APIToken)
-		if expectedToken == "" {
-			expectedToken = strings.TrimSpace(os.Getenv("TAINTWALL_API_TOKEN"))
-		}
-		// Fail closed if no API token is configured or bearer header does not match in constant time.
-		if expectedToken == "" {
-			writeAPIError(w, http.StatusForbidden, "APPROVAL_API_TOKEN_NOT_CONFIGURED",
-				"configure api_token or TAINTWALL_API_TOKEN to use approval decisions")
-			return
-		}
-		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-		if !strings.HasPrefix(authHdr, "Bearer ") {
-			writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing Bearer token")
-			return
-		}
-		provided := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) != 1 {
-			writeAPIError(w, http.StatusForbidden, "FORBIDDEN", "invalid approval API token")
+		if !authorizeAdminToken(cfg, w, r, "APPROVAL_API_TOKEN_NOT_CONFIGURED") {
 			return
 		}
 
@@ -177,6 +218,29 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 	})
 
 	return mux
+}
+
+func authorizeAdminToken(cfg config.Config, w http.ResponseWriter, r *http.Request, unsetCode string) bool {
+	expectedToken := strings.TrimSpace(cfg.APIToken)
+	if expectedToken == "" {
+		expectedToken = strings.TrimSpace(os.Getenv("TAINTWALL_API_TOKEN"))
+	}
+	if expectedToken == "" {
+		writeAPIError(w, http.StatusForbidden, unsetCode,
+			"configure api_token or TAINTWALL_API_TOKEN to access admin control endpoints")
+		return false
+	}
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(authHdr, "Bearer ") {
+		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing Bearer token")
+		return false
+	}
+	provided := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) != 1 {
+		writeAPIError(w, http.StatusForbidden, "FORBIDDEN", "invalid admin API token")
+		return false
+	}
+	return true
 }
 
 func writeAPIError(w http.ResponseWriter, status int, code, msg string) {

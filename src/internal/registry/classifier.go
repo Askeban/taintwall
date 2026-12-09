@@ -26,7 +26,7 @@ var (
 		"fetch": {}, "curl": {}, "wget": {}, "http": {}, "https": {},
 		"browse": {}, "scrape": {}, "crawl": {}, "webhook": {},
 		"smtp": {}, "upload": {}, "publish": {}, "tweet": {}, "sms": {},
-		"dns": {}, "socket": {},
+		"dns": {}, "socket": {}, "wire": {},
 	}
 	egressSubstrings = []string{
 		"fetch_url", "http_get", "http_post", "http_put", "http_request",
@@ -34,7 +34,7 @@ var (
 		"search_web", "open_url", "download_url", "get_url", "post_url",
 		"send_email", "send_mail", "email_send", "mail_send", "send_sms",
 		"send_webhook", "post_webhook", "public_comment", "external_post",
-		"external_request", "network_request",
+		"external_request", "network_request", "wire_transfer", "external_transfer",
 	}
 
 	internalWriteExact = map[string]struct{}{
@@ -43,6 +43,7 @@ var (
 		"post": {}, "commit": {}, "push": {}, "merge": {}, "assign": {},
 		"comment": {}, "close": {}, "reopen": {}, "move": {}, "rename": {},
 		"save": {}, "store": {}, "modify": {}, "add": {},
+		"restart": {}, "rightsize": {}, "refund": {}, "scale": {}, "rollback": {},
 	}
 	internalWriteSubstrings = []string{
 		"create_issue", "jira_create", "slack_post", "post_message",
@@ -66,6 +67,7 @@ var (
 		"webhook": {}, "ticket": {}, "tickets": {}, "issue": {}, "issues": {},
 		"comment": {}, "comments": {}, "slack": {}, "message": {}, "messages": {},
 		"chat": {}, "external": {}, "search": {},
+		"log": {}, "logs": {}, "pr": {}, "diff": {},
 	}
 )
 

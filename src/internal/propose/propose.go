@@ -228,9 +228,11 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 		cfg.Upstreams.MCP[ev.ServerName] = srv
 	}
 
-	// Offline Easy / Medium / Hard Preset Impact Preview over observed mcp_tools_call events.
+	// Offline Easy / Medium / Hard Preset Impact Preview over observed mcp_tools_call events,
+	// plus per-agent observed tool allowlist discovery.
 	sessions := make(map[string][]audit.ObservedEvent)
 	var sessionOrder []string
+	agentToolSets := make(map[string]map[string]struct{})
 	totalCalls := 0
 	for _, ev := range events {
 		if ev.EventType != "mcp_tools_call" {
@@ -241,6 +243,31 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 		}
 		sessions[ev.SessionID] = append(sessions[ev.SessionID], ev)
 		totalCalls++
+
+		if ev.AgentID != "" && ev.AgentID != "default" && ev.AgentID != "bootstrap" && ev.ServerName != "" && ev.ToolName != "" {
+			if meta, hasMeta := toolMetaMap[ev.ServerName+"\x00"+ev.ToolName]; hasMeta && meta.poisoned {
+				continue
+			}
+			if agentToolSets[ev.AgentID] == nil {
+				agentToolSets[ev.AgentID] = make(map[string]struct{})
+			}
+			agentToolSets[ev.AgentID][ev.ServerName+"__"+ev.ToolName] = struct{}{}
+		}
+	}
+	if len(agentToolSets) > 0 {
+		if cfg.Agents == nil {
+			cfg.Agents = make(map[string]config.AgentScopeConfig, len(agentToolSets))
+		}
+		for aid, set := range agentToolSets {
+			allow := make([]string, 0, len(set))
+			for qt := range set {
+				allow = append(allow, qt)
+			}
+			sort.Strings(allow)
+			sc := cfg.Agents[aid]
+			sc.AllowTools = allow
+			cfg.Agents[aid] = sc
+		}
 	}
 	rep.ObservedCalls = totalCalls
 	rep.ObservedSessions = len(sessionOrder)
@@ -452,7 +479,19 @@ func cloneBaseConfig(base *config.Config) config.Config {
 	}
 	cp := *base
 	cp.AllowedOutputDomains = append([]string(nil), base.AllowedOutputDomains...)
+	cp.TrustedTargets = append([]string(nil), base.TrustedTargets...)
 	cp.Rules = append([]config.CustomRule(nil), base.Rules...)
+	if base.Agents != nil {
+		cp.Agents = make(map[string]config.AgentScopeConfig, len(base.Agents))
+		for k, v := range base.Agents {
+			cp.Agents[k] = config.AgentScopeConfig{
+				AllowTools:         append([]string(nil), v.AllowTools...),
+				DenyTools:          append([]string(nil), v.DenyTools...),
+				MaxCallsPerSession: v.MaxCallsPerSession,
+				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
+			}
+		}
+	}
 	cp.Upstreams.LLM = make(map[string]config.LLMUpstream, len(base.Upstreams.LLM))
 	for k, v := range base.Upstreams.LLM {
 		cp.Upstreams.LLM[k] = v

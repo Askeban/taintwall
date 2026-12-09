@@ -59,30 +59,45 @@ const (
 	DefaultAuditOverflow        = AuditOverflowDropWarn
 )
 
-var validUpstreamName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var (
+	validUpstreamName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	validAgentName    = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
+)
+
+// AgentScopeConfig declares per-agent tool allow/deny lists and optional call budgets.
+type AgentScopeConfig struct {
+	AllowTools         []string `yaml:"allow_tools,omitempty"`
+	DenyTools          []string `yaml:"deny_tools,omitempty"`
+	MaxCallsPerSession int      `yaml:"max_calls_per_session,omitempty"`
+	MaxRepeatToolCalls int      `yaml:"max_repeat_tool_calls,omitempty"`
+}
 
 // Config is the top-level taintwall.yaml schema.
 type Config struct {
-	Listen               string              `yaml:"listen"`
-	APIListen            string              `yaml:"api_listen"`
-	APIToken             string              `yaml:"api_token,omitempty"`
-	DBPath               string              `yaml:"db_path"`
-	Mode                 Mode                `yaml:"mode"`
-	Preset               Preset              `yaml:"preset"`
-	AllowIPFallback      bool                `yaml:"allow_ip_fallback"`
-	MaxBodyBytes         int64               `yaml:"max_body_bytes"`
-	SessionTTL           time.Duration       `yaml:"session_ttl"`
-	SourceBarrierTimeout time.Duration       `yaml:"source_barrier_timeout"`
-	ApprovalSyncHold     time.Duration       `yaml:"approval_sync_hold,omitempty"`
-	ApprovalTTL          time.Duration       `yaml:"approval_ttl,omitempty"`
-	AuditRingSize        int                 `yaml:"audit_ring_size,omitempty"`
-	AuditOverflow        AuditOverflowPolicy `yaml:"audit_overflow"`
-	AllowedOutputDomains []string            `yaml:"allowed_output_domains"`
-	TrustedTargets       []string            `yaml:"trusted_targets,omitempty"`
-	Auth                 AuthConfig          `yaml:"auth,omitempty"`
-	Handles              HandlesConfig       `yaml:"handles,omitempty"`
-	Upstreams            UpstreamsConfig     `yaml:"upstreams"`
-	Rules                []CustomRule        `yaml:"rules,omitempty"`
+	Listen               string                      `yaml:"listen"`
+	APIListen            string                      `yaml:"api_listen"`
+	APIToken             string                      `yaml:"api_token,omitempty"`
+	DBPath               string                      `yaml:"db_path"`
+	Mode                 Mode                        `yaml:"mode"`
+	Preset               Preset                      `yaml:"preset"`
+	DefaultAgentPolicy   string                      `yaml:"default_agent_policy,omitempty"` // inherit_global (default) | deny
+	MaxCallsPerSession   int                         `yaml:"max_calls_per_session,omitempty"`
+	MaxRepeatToolCalls   int                         `yaml:"max_repeat_tool_calls,omitempty"`
+	AllowIPFallback      bool                        `yaml:"allow_ip_fallback"`
+	MaxBodyBytes         int64                       `yaml:"max_body_bytes"`
+	SessionTTL           time.Duration               `yaml:"session_ttl"`
+	SourceBarrierTimeout time.Duration               `yaml:"source_barrier_timeout"`
+	ApprovalSyncHold     time.Duration               `yaml:"approval_sync_hold,omitempty"`
+	ApprovalTTL          time.Duration               `yaml:"approval_ttl,omitempty"`
+	AuditRingSize        int                         `yaml:"audit_ring_size,omitempty"`
+	AuditOverflow        AuditOverflowPolicy         `yaml:"audit_overflow"`
+	AllowedOutputDomains []string                    `yaml:"allowed_output_domains"`
+	TrustedTargets       []string                    `yaml:"trusted_targets,omitempty"`
+	Auth                 AuthConfig                  `yaml:"auth,omitempty"`
+	Handles              HandlesConfig               `yaml:"handles,omitempty"`
+	Upstreams            UpstreamsConfig             `yaml:"upstreams"`
+	Agents               map[string]AgentScopeConfig `yaml:"agents,omitempty"`
+	Rules                []CustomRule                `yaml:"rules,omitempty"`
 }
 
 // AuthConfig configures Mode B gw_tok JWT verification (EdDSA / ES256 only, F11).
@@ -230,6 +245,11 @@ func (c *Config) ApplyDefaults() {
 	if c.AuditOverflow == "" {
 		c.AuditOverflow = DefaultAuditOverflow
 	}
+	if strings.TrimSpace(c.DefaultAgentPolicy) == "" {
+		c.DefaultAgentPolicy = "inherit_global"
+	} else {
+		c.DefaultAgentPolicy = strings.ToLower(strings.TrimSpace(c.DefaultAgentPolicy))
+	}
 	if c.Upstreams.LLM == nil {
 		c.Upstreams.LLM = make(map[string]LLMUpstream)
 	}
@@ -303,6 +323,29 @@ func (c *Config) Validate() error {
 			if !isValidPinHash(pin) {
 				return fmt.Errorf("upstreams.mcp[%q].pins[%q]: invalid sha256 pin hash %q", name, toolName, pin)
 			}
+		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.DefaultAgentPolicy)) {
+	case "", "inherit_global", "deny":
+	default:
+		return fmt.Errorf("invalid default_agent_policy %q: must be inherit_global or deny", c.DefaultAgentPolicy)
+	}
+	if c.MaxCallsPerSession < 0 {
+		return fmt.Errorf("max_calls_per_session must be >= 0, got %d", c.MaxCallsPerSession)
+	}
+	if c.MaxRepeatToolCalls < 0 {
+		return fmt.Errorf("max_repeat_tool_calls must be >= 0, got %d", c.MaxRepeatToolCalls)
+	}
+	for agentName, scope := range c.Agents {
+		if !validAgentName.MatchString(agentName) {
+			return fmt.Errorf("agents[%q]: agent id must match ^[a-zA-Z0-9._-]{1,64}$", agentName)
+		}
+		if scope.MaxCallsPerSession < 0 {
+			return fmt.Errorf("agents[%q].max_calls_per_session must be >= 0", agentName)
+		}
+		if scope.MaxRepeatToolCalls < 0 {
+			return fmt.Errorf("agents[%q].max_repeat_tool_calls must be >= 0", agentName)
 		}
 	}
 

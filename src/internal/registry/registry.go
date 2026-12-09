@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -484,4 +485,148 @@ func (r *Registry) ToolLayer0Status(server, toolName string) (unpinnedOrDrift, d
 // Counters returns atomic Layer-0 supply-chain block and invalidation counters.
 func (r *Registry) Counters() (rugPullBlocked, day0Blocked, listChangedInvalidations int64) {
 	return r.rugPullBlocked.Load(), r.day0Blocked.Load(), r.listChangedCount.Load()
+}
+
+// UpdatePolicy atomically updates MCP pins, aliases, and trust zones from a validated config
+// without resetting active session taints or F03 third-party trust floors.
+func (r *Registry) UpdatePolicy(cfg config.Config) error {
+	if r == nil {
+		return nil
+	}
+	cfg.ApplyDefaults()
+
+	type preparedServer struct {
+		trustZone config.TrustZone
+		pins      map[string]string
+		aliases   map[string]string
+	}
+	prep := make(map[string]preparedServer, len(cfg.Upstreams.MCP))
+	for srvName, mcpCfg := range cfg.Upstreams.MCP {
+		tz := mcpCfg.TrustZone
+		if tz == "" {
+			tz = config.TrustZoneThirdParty
+		}
+		pins := make(map[string]string, len(mcpCfg.Pins))
+		for toolName, rawHash := range mcpCfg.Pins {
+			norm, err := jsonutil.NormalizePinHash(rawHash)
+			if err != nil {
+				return fmt.Errorf("upstreams.mcp[%q].pins[%q]: %w", srvName, toolName, err)
+			}
+			pins[toolName] = norm
+		}
+		aliases := make(map[string]string, len(mcpCfg.Aliases))
+		for llmName, mcpTool := range mcpCfg.Aliases {
+			aliases[llmName] = mcpTool
+		}
+		prep[srvName] = preparedServer{
+			trustZone: tz,
+			pins:      pins,
+			aliases:   aliases,
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for srvName, pSrv := range prep {
+		srv, exists := r.servers[srvName]
+		if !exists {
+			srv = &serverState{
+				trustZone:      pSrv.trustZone,
+				pins:           pSrv.pins,
+				aliases:        pSrv.aliases,
+				verified:       make(map[string]*ToolEvaluation),
+				blocked:        make(map[string]blockedEntry),
+				known:          make(map[string]ToolDefinition),
+				observedHashes: make(map[string]string),
+			}
+			r.servers[srvName] = srv
+		} else {
+			// F03 invariant: never downgrade an existing third-party server to internal on reload.
+			if srv.trustZone == config.TrustZoneThirdParty {
+				pSrv.trustZone = config.TrustZoneThirdParty
+			}
+			srv.trustZone = pSrv.trustZone
+			srv.pins = pSrv.pins
+			srv.aliases = pSrv.aliases
+			for toolName, eval := range srv.verified {
+				newPin, pinned := pSrv.pins[toolName]
+				if !pinned || eval.SchemaSHA256 != newPin {
+					delete(srv.verified, toolName)
+				}
+			}
+			for toolName := range srv.blocked {
+				if newPin, pinned := pSrv.pins[toolName]; pinned {
+					// If newly pinned cleanly (and not Day-0 poisoned), allow fresh verification on next list/call.
+					if srv.blocked[toolName].ruleID != RuleL0Day0Poison {
+						delete(srv.blocked, toolName)
+						if def, ok := srv.known[toolName]; ok {
+							_, shaHex, err := jsonutil.CanonicalizeToolSchema(def.Name, def.Description, def.InputSchema)
+							if err == nil && shaHex == newPin && !ScanTool(def).Blocked {
+								srcs, effSink := ClassifyTool(toolName, pSrv.trustZone)
+								srv.verified[toolName] = &ToolEvaluation{
+									ServerName:    srvName,
+									ToolName:      toolName,
+									TrustZone:     pSrv.trustZone,
+									SchemaSHA256:  shaHex,
+									PinnedSHA256:  newPin,
+									InferredSources: srcs,
+									EffectiveSink: effSink,
+									Status:        StatusVerified,
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Atomically replace configured aliases & pinned sets in binder so removed items are pruned.
+	allAliases := make(map[string]BoundTool)
+	allPinned := make(map[string]map[string]bool, len(prep))
+	for srvName, pSrv := range prep {
+		for llmName, mcpTool := range pSrv.aliases {
+			if name := strings.TrimSpace(llmName); name != "" && mcpTool != "" {
+				allAliases[name] = BoundTool{ServerName: srvName, ToolName: mcpTool, Tier: Tier1Alias}
+			}
+		}
+		pm := make(map[string]bool, len(pSrv.pins))
+		for toolName := range pSrv.pins {
+			pm[toolName] = true
+		}
+		allPinned[srvName] = pm
+	}
+	r.binder.ResetConfigured(allAliases, allPinned)
+	return nil
+}
+
+// ToolSchemaProperties returns declared top-level `inputSchema.properties` keys
+// for (server, toolName) when known, used to reject decoy routing arguments.
+func (r *Registry) ToolSchemaProperties(server, toolName string) (map[string]struct{}, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.RLock()
+	srv, ok := r.servers[server]
+	if !ok {
+		r.mu.RUnlock()
+		return nil, false
+	}
+	def, known := srv.known[toolName]
+	r.mu.RUnlock()
+	if !known || len(def.InputSchema) == 0 {
+		return nil, false
+	}
+	var schemaObj struct {
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal(def.InputSchema, &schemaObj); err != nil || schemaObj.Properties == nil {
+		return nil, false
+	}
+	props := make(map[string]struct{}, len(schemaObj.Properties))
+	for k := range schemaObj.Properties {
+		props[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+	}
+	return props, true
 }

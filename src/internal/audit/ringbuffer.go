@@ -81,6 +81,7 @@ type DecisionRecord struct {
 	SpecVersion             string               `json:"spec_version"`
 	PolicyVersion           string               `json:"policy_version,omitempty"`
 	SessionID               string               `json:"session_id"`
+	AgentID                 string               `json:"agent_id,omitempty"`
 	Turn                    int                  `json:"turn"`
 	TimestampMs             int64                `json:"ts_ms"`
 	SessionState            string               `json:"session_state,omitempty"`
@@ -203,11 +204,16 @@ func (rb *RingBuffer) Enqueue(rec DecisionRecord) error {
 
 // Recent returns up to limit recent records (from SQLite if available, else RAM ring).
 func (rb *RingBuffer) Recent(ctx context.Context, sessionID string, limit int) []DecisionRecord {
+	return rb.RecentFiltered(ctx, sessionID, "", limit)
+}
+
+// RecentFiltered returns up to limit recent records optionally filtered by sessionID and agentID.
+func (rb *RingBuffer) RecentFiltered(ctx context.Context, sessionID, agentID string, limit int) []DecisionRecord {
 	if limit <= 0 {
 		limit = 50
 	}
 	if rb.store != nil {
-		if recs, err := rb.store.ListDecisions(ctx, sessionID, limit); err == nil && len(recs) > 0 {
+		if recs, err := rb.store.ListDecisionsFiltered(ctx, sessionID, agentID, limit); err == nil && len(recs) > 0 {
 			return recs
 		}
 	}
@@ -216,6 +222,9 @@ func (rb *RingBuffer) Recent(ctx context.Context, sessionID string, limit int) [
 	var out []DecisionRecord
 	for i := len(rb.recent) - 1; i >= 0 && len(out) < limit; i-- {
 		if sessionID != "" && rb.recent[i].SessionID != sessionID {
+			continue
+		}
+		if agentID != "" && rb.recent[i].AgentID != agentID {
 			continue
 		}
 		out = append(out, rb.recent[i])

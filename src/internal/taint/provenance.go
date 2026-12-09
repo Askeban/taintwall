@@ -48,6 +48,18 @@ var routingKeys = map[string]struct{}{
 	"destination": {},
 	"issue_key":   {},
 	"ticket":      {},
+	"account":     {},
+	"branch":      {},
+	"instance":    {},
+	"domain":      {},
+	"customer_id": {},
+	"iban":        {},
+}
+
+// IsRoutingKey reports whether key is in the canonical M1 provenance routingKeys set.
+func IsRoutingKey(key string) bool {
+	_, ok := routingKeys[strings.ToLower(strings.TrimSpace(key))]
+	return ok
 }
 
 // excludedFileExtensions prevents source/config filenames (e.g., main.go, config.yaml)

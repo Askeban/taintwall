@@ -47,7 +47,10 @@ func (s State) String() string {
 	}
 }
 
-var ErrUnknownParentSession = errors.New("UNKNOWN_PARENT_SESSION")
+var (
+	ErrUnknownParentSession = errors.New("UNKNOWN_PARENT_SESSION")
+	ErrAgentIDMismatch      = errors.New("AGENT_ID_MISMATCH")
+)
 
 // AncestorNode records one causal taint transition in a session's DAG.
 type AncestorNode struct {
@@ -81,6 +84,13 @@ type Persister interface {
 	SaveMemoryTaint(ctx context.Context, server, namespace string, stateMask uint8) error
 }
 
+// AgentMetaPersister extends Persister with cold-fallback persistence for Turn-0
+// locked agent_id, multi-hop ancestor agent IDs, and session call budgets.
+type AgentMetaPersister interface {
+	LoadSessionAgentMeta(ctx context.Context, sessionID string) (agentID string, ancestorAgents []string, totalCalls int, toolCounts map[string]int, found bool, err error)
+	SaveSessionAgentMeta(ctx context.Context, sessionID, agentID string, ancestorAgents []string, totalCalls int, toolCounts map[string]int) error
+}
+
 type inFlightSource struct {
 	id       uint64
 	server   string
@@ -94,6 +104,9 @@ type Session struct {
 	mu                  sync.Mutex
 	id                  string
 	parentID            string
+	parentAgentID       string
+	ancestorAgentIDs    []string
+	parentTainted       bool
 	agentID             string
 	state               State
 	turn                int
@@ -109,6 +122,8 @@ type Session struct {
 	provenanceURLs      map[string]struct{}
 	provenanceEntities  map[string]struct{}
 	untrustedEntities   map[string]struct{}
+	totalToolCalls      int
+	toolCallCounts      map[string]int
 	createdAt           time.Time
 	updatedAt           time.Time
 }
@@ -162,6 +177,115 @@ func (s *Session) NextTurn() int {
 	s.turn++
 	s.updatedAt = time.Now()
 	return s.turn
+}
+
+// ToolCallCounts returns total tool calls and repeated calls for (server, tool) in this session.
+func (s *Session) ToolCallCounts(server, tool string) (total int, sameTool int) {
+	if s == nil {
+		return 0, 0
+	}
+	key := server + "\x00" + tool
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.totalToolCalls, s.toolCallCounts[key]
+}
+
+// RecordToolCall increments total and per-tool call counters for loop & budget guards.
+func (s *Session) RecordToolCall(server, tool string) {
+	if s == nil {
+		return
+	}
+	key := server + "\x00" + tool
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.toolCallCounts == nil {
+		s.toolCallCounts = make(map[string]int)
+	}
+	s.totalToolCalls++
+	s.toolCallCounts[key]++
+	s.updatedAt = time.Now()
+}
+
+// AgentID returns the Turn-0 locked agent identifier for this session.
+func (s *Session) AgentID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agentID
+}
+
+// ParentAgentID returns the parent session's bound agent identifier (when known).
+func (s *Session) ParentAgentID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.parentAgentID
+}
+
+// AncestorAgentIDs returns a copy of all transitive ancestor agent IDs for multi-hop confinement.
+func (s *Session) AncestorAgentIDs() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.ancestorAgentIDs...)
+}
+
+// HasTaintedAncestor reports whether this session descended from any tainted parent/ancestor.
+func (s *Session) HasTaintedAncestor() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.parentTainted
+}
+
+// TryReserveToolCall atomically checks maxCalls/maxRepeat under s.mu and reserves one slot
+// so concurrent requests cannot race past L0_CALL_BUDGET.
+func (s *Session) TryReserveToolCall(server, tool string, maxCalls, maxRepeat int) (bool, string) {
+	if s == nil {
+		return true, ""
+	}
+	key := server + "\x00" + tool
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxCalls > 0 && s.totalToolCalls >= maxCalls {
+		return false, fmt.Sprintf("MAX_CALLS_EXCEEDED(%d/%d)", s.totalToolCalls+1, maxCalls)
+	}
+	if maxRepeat > 0 && s.toolCallCounts[key] >= maxRepeat {
+		return false, fmt.Sprintf("MAX_REPEAT_EXCEEDED(%d/%d)", s.toolCallCounts[key]+1, maxRepeat)
+	}
+	if s.toolCallCounts == nil {
+		s.toolCallCounts = make(map[string]int)
+	}
+	s.totalToolCalls++
+	s.toolCallCounts[key]++
+	s.updatedAt = time.Now()
+	return true, ""
+}
+
+// ReleaseToolCall rolls back a reservation when a later policy/approval/handle gate blocks execution.
+func (s *Session) ReleaseToolCall(server, tool string) {
+	if s == nil {
+		return
+	}
+	key := server + "\x00" + tool
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.totalToolCalls > 0 {
+		s.totalToolCalls--
+	}
+	if s.toolCallCounts[key] > 1 {
+		s.toolCallCounts[key]--
+	} else {
+		delete(s.toolCallCounts, key)
+	}
 }
 
 // RegisterMCPCallID records an MCP tool_call_id / tool_use_id observed by the proxy (F04).
@@ -299,23 +423,40 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	d.mu.RLock()
 	if existing, ok := d.sessions[sid]; ok {
 		d.mu.RUnlock()
+		existing.mu.Lock()
+		lockedAgent := existing.agentID
+		existing.mu.Unlock()
+		if lockedAgent != "" && agentID != "" && lockedAgent != agentID {
+			return nil, "", fmt.Errorf("%w: session %q locked to %q, got %q", ErrAgentIDMismatch, sid, lockedAgent, agentID)
+		}
 		var warn string
 		if parentSID != "" {
 			// Anti-spoof: even if child was pre-warmed as Clean, calling it under a
-			// parent lineage MUST inherit the parent's taint monotonically!
+			// parent lineage MUST inherit the parent's taint and transitive agent scope monotonically!
 			parentState, parentInj, found := d.lookupParentState(ctx, parentSID)
+			parentAID, parentAnc, _, _ := d.LookupSessionAncestors(ctx, parentSID)
 			if !found {
 				if preset == config.PresetHard {
 					return nil, "", fmt.Errorf("%w: parent session %q not found", ErrUnknownParentSession, parentSID)
 				}
 				warn = fmt.Sprintf("unknown parent_session_id %q; elevated existing child to Tainted(untrusted)", parentSID)
+				existing.mu.Lock()
+				existing.parentTainted = true
+				existing.mu.Unlock()
 				d.JoinState(ctx, existing, StateTainted, "subagent_parent", "lineage", parentSID, "")
-			} else if parentState != StateClean {
+			} else {
 				existing.mu.Lock()
 				if existing.parentID == "" {
 					existing.parentID = parentSID
 				}
-				needJoin := (existing.state | parentState) != existing.state
+				if existing.parentAgentID == "" && parentAID != "" {
+					existing.parentAgentID = parentAID
+				}
+				existing.ancestorAgentIDs = mergeUniqueAgents(existing.ancestorAgentIDs, parentAID, parentAnc)
+				if parentState != StateClean {
+					existing.parentTainted = true
+				}
+				needJoin := parentState != StateClean && (existing.state|parentState) != existing.state
 				if existing.injectionPoint == nil && parentInj != nil {
 					cp := *parentInj
 					existing.injectionPoint = &cp
@@ -324,6 +465,7 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 				if needJoin {
 					d.JoinState(ctx, existing, parentState, "subagent_parent", "lineage", parentSID, "")
 				}
+				d.PersistSessionMeta(ctx, existing)
 			}
 		}
 		existing.mu.Lock()
@@ -333,9 +475,13 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	}
 	d.mu.RUnlock()
 
-	// Check SQLite cold fallback for this session_id (evicted past TTL).
+	// Check SQLite cold fallback for this session_id (evicted past TTL or restart).
 	var restoredState State
 	var restoredParent string
+	var restoredAgentID string
+	var restoredAncAgents []string
+	var restoredTotalCalls int
+	var restoredToolCounts map[string]int
 	var restoredFromDB bool
 	if d.persister != nil {
 		pID, mask, found, err := d.persister.LoadSessionState(ctx, sid)
@@ -348,21 +494,51 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 			restoredParent = pID
 			restoredFromDB = true
 		}
+		if amp, ok := d.persister.(AgentMetaPersister); ok {
+			rAID, rAnc, rCalls, rCounts, mFound, mErr := amp.LoadSessionAgentMeta(ctx, sid)
+			if mErr == nil && mFound {
+				if rAID != "" && agentID != "" && rAID != agentID {
+					return nil, "", fmt.Errorf("%w: session %q locked to %q, got %q", ErrAgentIDMismatch, sid, rAID, agentID)
+				}
+				restoredAgentID = rAID
+				restoredAncAgents = rAnc
+				restoredTotalCalls = rCalls
+				restoredToolCounts = rCounts
+			}
+		}
 	}
 
 	var warning string
 	var initState State
 	var initAncestors []AncestorNode
 	var initInj *AncestorNode
+	var initParentAgentID string
+	var initAncAgentIDs []string
+	var initParentTainted bool
 
 	if restoredFromDB {
 		initState = restoredState
 		if parentSID == "" {
 			parentSID = restoredParent
 		}
+		if restoredAgentID != "" {
+			agentID = restoredAgentID
+		}
+		initAncAgentIDs = append(initAncAgentIDs, restoredAncAgents...)
+		if parentSID != "" {
+			pAID, pAnc, pSt, pFound := d.LookupSessionAncestors(ctx, parentSID)
+			initParentAgentID = pAID
+			initAncAgentIDs = mergeUniqueAgents(initAncAgentIDs, pAID, pAnc)
+			if (pFound && pSt != StateClean) || restoredState != StateClean {
+				initParentTainted = true
+			}
+		}
 	} else if parentSID != "" {
 		// Sub-agent inheritance: look up parent in RAM, then SQLite cold fallback.
 		parentState, parentInj, found := d.lookupParentState(ctx, parentSID)
+		pAID, pAnc, _, _ := d.LookupSessionAncestors(ctx, parentSID)
+		initParentAgentID = pAID
+		initAncAgentIDs = mergeUniqueAgents(nil, pAID, pAnc)
 		if !found {
 			if preset == config.PresetHard {
 				return nil, "", fmt.Errorf("%w: parent session %q not found", ErrUnknownParentSession, parentSID)
@@ -370,6 +546,7 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 			// Easy/Medium: WARN + initialize as Tainted(untrusted) (never Clean!).
 			warning = fmt.Sprintf("unknown parent_session_id %q; initialized child as Tainted(untrusted)", parentSID)
 			initState = StateTainted
+			initParentTainted = true
 			node := AncestorNode{
 				Node:  "P1",
 				Kind:  "subagent_parent",
@@ -383,6 +560,7 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		} else {
 			initState = parentState
 			if parentState != StateClean {
+				initParentTainted = true
 				node := AncestorNode{
 					Node:  "P1",
 					Kind:  "subagent_parent",
@@ -411,6 +589,13 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		d.mu.RUnlock()
 		if hasParentRAM {
 			parentSess.mu.Lock()
+			if initParentAgentID == "" {
+				initParentAgentID = parentSess.agentID
+			}
+			initAncAgentIDs = mergeUniqueAgents(initAncAgentIDs, parentSess.agentID, parentSess.ancestorAgentIDs)
+			if parentSess.state != StateClean || parentSess.parentTainted {
+				initParentTainted = true
+			}
 			for u := range parentSess.provenanceURLs {
 				initProvURLs[u] = struct{}{}
 			}
@@ -424,14 +609,27 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		}
 	}
 
+	if restoredToolCounts == nil {
+		restoredToolCounts = make(map[string]int)
+	}
+
 	d.mu.Lock()
 	if existing, ok := d.sessions[sid]; ok {
 		d.mu.Unlock()
+		existing.mu.Lock()
+		lockedAgent := existing.agentID
+		existing.mu.Unlock()
+		if lockedAgent != "" && agentID != "" && lockedAgent != agentID {
+			return nil, "", fmt.Errorf("%w: session %q locked to %q, got %q", ErrAgentIDMismatch, sid, lockedAgent, agentID)
+		}
 		return existing, warning, nil
 	}
 	sess := &Session{
 		id:                  sid,
 		parentID:            parentSID,
+		parentAgentID:       initParentAgentID,
+		ancestorAgentIDs:    initAncAgentIDs,
+		parentTainted:       initParentTainted,
 		agentID:             agentID,
 		state:               initState,
 		ancestors:           initAncestors,
@@ -442,6 +640,8 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		provenanceURLs:      initProvURLs,
 		provenanceEntities:  initProvEntities,
 		untrustedEntities:   initUntrustedEntities,
+		totalToolCalls:      restoredTotalCalls,
+		toolCallCounts:      restoredToolCounts,
 		createdAt:           now,
 		updatedAt:           now,
 	}
@@ -450,8 +650,53 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 
 	if d.persister != nil {
 		_ = d.persister.SaveSessionState(ctx, sid, parentSID, uint8(initState))
+		d.PersistSessionMeta(ctx, sess)
 	}
 	return sess, warning, nil
+}
+
+func mergeUniqueAgents(base []string, extra string, more []string) []string {
+	seen := make(map[string]struct{}, len(base)+len(more)+1)
+	out := make([]string, 0, len(base)+len(more)+1)
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	for _, id := range base {
+		add(id)
+	}
+	add(extra)
+	for _, id := range more {
+		add(id)
+	}
+	return out
+}
+
+// PersistSessionMeta saves Turn-0 agent_id, transitive ancestors, and call budgets to SQLite if supported.
+func (d *DAG) PersistSessionMeta(ctx context.Context, s *Session) {
+	if d == nil || d.persister == nil || s == nil {
+		return
+	}
+	amp, ok := d.persister.(AgentMetaPersister)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	sid := s.id
+	aid := s.agentID
+	anc := append([]string(nil), s.ancestorAgentIDs...)
+	total := s.totalToolCalls
+	counts := make(map[string]int, len(s.toolCallCounts))
+	for k, v := range s.toolCallCounts {
+		counts[k] = v
+	}
+	s.mu.Unlock()
+	_ = amp.SaveSessionAgentMeta(ctx, sid, aid, anc, total, counts)
 }
 
 func (d *DAG) lookupParentState(ctx context.Context, parentSID string) (State, *AncestorNode, bool) {
@@ -472,6 +717,45 @@ func (d *DAG) lookupParentState(ctx context.Context, parentSID string) (State, *
 		}
 	}
 	return StateClean, nil, false
+}
+
+// LookupSessionAgentInfo returns a parent session's bound agent_id and taint state
+// (checking RAM and SQLite cold fallback).
+func (d *DAG) LookupSessionAgentInfo(ctx context.Context, sid string) (agentID string, state State, found bool) {
+	aid, _, st, ok := d.LookupSessionAncestors(ctx, sid)
+	return aid, st, ok
+}
+
+// LookupSessionAncestors returns a session's bound agent_id, transitive ancestor
+// agent IDs, and taint state (checking RAM and SQLite cold fallback).
+func (d *DAG) LookupSessionAncestors(ctx context.Context, sid string) (agentID string, ancestorAgents []string, state State, found bool) {
+	if d == nil || sid == "" {
+		return "", nil, StateClean, false
+	}
+	d.mu.RLock()
+	p, ok := d.sessions[sid]
+	d.mu.RUnlock()
+	if ok {
+		p.mu.Lock()
+		aid := p.agentID
+		anc := append([]string(nil), p.ancestorAgentIDs...)
+		st := p.state
+		if p.parentTainted && st == StateClean {
+			st = StateTainted
+		}
+		p.mu.Unlock()
+		return aid, anc, st, true
+	}
+	st, _, stFound := d.lookupParentState(ctx, sid)
+	if d.persister != nil {
+		if amp, ok := d.persister.(AgentMetaPersister); ok {
+			rAID, rAnc, _, _, mFound, err := amp.LoadSessionAgentMeta(ctx, sid)
+			if err == nil && mFound {
+				return rAID, rAnc, st, stFound || mFound
+			}
+		}
+	}
+	return "", nil, st, stFound
 }
 
 // GetSession returns an active session if present in RAM.
@@ -517,6 +801,7 @@ func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
 		for _, s := range evicted {
 			snap := s.Snapshot()
 			_ = d.persister.SaveSessionState(ctx, snap.SessionID, snap.ParentSessionID, uint8(snap.State))
+			d.PersistSessionMeta(ctx, s)
 		}
 	}
 	return len(evicted)
@@ -556,6 +841,7 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 
 	if d.persister != nil {
 		_ = d.persister.SaveSessionState(ctx, sid, psid, uint8(newState))
+		d.PersistSessionMeta(ctx, sess)
 	}
 	return newState
 }

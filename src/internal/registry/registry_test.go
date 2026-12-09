@@ -428,3 +428,34 @@ func TestRegistry_ConcurrentSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestClassifyTool_EnterpriseTools(t *testing.T) {
+	cases := []struct {
+		name     string
+		wantSrc  SourceClass
+		wantSink SinkClass
+	}{
+		{"datadog_logs_read", SourceUntrusted, SinkReadOnly},
+		{"github_pr_diff", SourceUntrusted, SinkReadOnly},
+		{"wire_transfer_external", SourceUntrusted, SinkExternalEgress},
+		{"k8s_restart_pod", SourceTrusted, SinkInternalWrite},
+		{"aws_rightsize", SourceTrusted, SinkInternalWrite},
+		{"stripe_refund", SourceTrusted, SinkInternalWrite},
+	}
+	for _, tc := range cases {
+		srcs, sink := ClassifyTool(tc.name, config.TrustZoneInternal)
+		if sink != tc.wantSink {
+			t.Fatalf("%s: expected sink %s, got %s", tc.name, tc.wantSink, sink)
+		}
+		found := false
+		for _, s := range srcs {
+			if s == tc.wantSrc {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected source %s in %v", tc.name, tc.wantSrc, srcs)
+		}
+	}
+}

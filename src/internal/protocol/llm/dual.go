@@ -86,6 +86,15 @@ func EnforceToolsSplice(
 			continue
 		}
 
+		var parentAgentID string
+		var ancestorAgentIDs []string
+		var parentTainted bool
+		if sess != nil {
+			parentAgentID = sess.ParentAgentID()
+			ancestorAgentIDs = sess.AncestorAgentIDs()
+			parentTainted = sess.HasTaintedAncestor()
+		}
+
 		var dec policy.Decision
 		bound, matched := binder.Bind(spec)
 		if matched {
@@ -100,21 +109,48 @@ func EnforceToolsSplice(
 			unpinnedOrDrift, day0Poisoned := reg.ToolLayer0Status(bound.ServerName, bound.ToolName)
 
 			dec = eng.EvalLLM(policy.EvalInput{
-				SessionState:    effectiveState,
-				EffectiveState:  effectiveState,
-				Preset:          cfg.Preset,
-				AgentID:         agentID,
-				Server:          bound.ServerName,
-				Tool:            bound.ToolName,
-				TrustZone:       tz,
-				EffectiveSink:   effSink,
-				SinkClasses:     sinkClasses,
-				UnpinnedOrDrift: unpinnedOrDrift,
-				Day0Poisoned:    day0Poisoned,
+				SessionState:     effectiveState,
+				EffectiveState:   effectiveState,
+				Preset:           cfg.Preset,
+				AgentID:          agentID,
+				ParentAgentID:    parentAgentID,
+				AncestorAgentIDs: ancestorAgentIDs,
+				ParentTainted:    parentTainted,
+				Server:           bound.ServerName,
+				Tool:             bound.ToolName,
+				TrustZone:        tz,
+				EffectiveSink:    effSink,
+				SinkClasses:      sinkClasses,
+				UnpinnedOrDrift:  unpinnedOrDrift,
+				Day0Poisoned:     day0Poisoned,
 			})
 		} else {
+			// Check agent scope allowlist / default_agent_policy: deny / sub-agent escalation even on unbound LLM tool names.
+			checkAgent := agentID
+			if checkAgent == "" {
+				checkAgent = "default"
+			}
+			_, hasAgentCfg := cfg.Agents[checkAgent]
+			hasAncestor := parentTainted && (parentAgentID != "" || len(ancestorAgentIDs) > 0)
+			if hasAgentCfg || strings.EqualFold(cfg.DefaultAgentPolicy, "deny") || hasAncestor {
+				scopeDec := eng.EvalLLM(policy.EvalInput{
+					SessionState:     effectiveState,
+					EffectiveState:   effectiveState,
+					Preset:           cfg.Preset,
+					AgentID:          checkAgent,
+					ParentAgentID:    parentAgentID,
+					AncestorAgentIDs: ancestorAgentIDs,
+					ParentTainted:    parentTainted,
+					Tool:             spec.Name,
+					TrustZone:        config.TrustZoneInternal,
+					EffectiveSink:    registry.SinkReadOnly,
+				})
+				if scopeDec.RuleID == policy.RuleL0AgentScope {
+					dec = scopeDec
+				}
+			}
 			// Unrecognized/unbound LLM tool: under Tainted+Sensitive in Hard, strip conservatively.
-			if effectiveState == taint.StateTaintedSensitive && cfg.Preset == config.PresetHard {
+			if !dec.StripTool && effectiveState == taint.StateTaintedSensitive && cfg.Preset == config.PresetHard {
 				dec = policy.Decision{
 					Action:    policy.ActionDeny,
 					RuleLayer: policy.LayerL1,

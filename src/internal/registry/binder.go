@@ -90,6 +90,34 @@ func (b *Binder) AddConfiguredAlias(llmName, serverName, mcpToolName string) {
 	}
 }
 
+// ResetConfigured atomically replaces configured Tier-1 aliases and pinned tools
+// during hot policy reload, pruning deleted entries cleanly.
+func (b *Binder) ResetConfigured(aliases map[string]BoundTool, pinnedBySrv map[string]map[string]bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.aliases = make(map[string]BoundTool, len(aliases))
+	for k, v := range aliases {
+		b.aliases[k] = v
+	}
+	b.pinnedBySrv = make(map[string]map[string]bool, len(pinnedBySrv))
+	for srv, tools := range pinnedBySrv {
+		cp := make(map[string]bool, len(tools))
+		for tn := range tools {
+			cp[tn] = true
+		}
+		// Retain live observed tools on known servers.
+		for key, sig := range b.mcpTools {
+			if sig.serverName == srv && strings.HasPrefix(key, srv+"\x00") {
+				cp[sig.toolName] = true
+			}
+		}
+		b.pinnedBySrv[srv] = cp
+	}
+}
+
 // RegisterPinnedTool records a configured pinned tool for Tier-1 prefix matching.
 func (b *Binder) RegisterPinnedTool(serverName, mcpToolName string) {
 	if serverName == "" || mcpToolName == "" {

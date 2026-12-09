@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 
 	"cel.dev/cel-go/cel"
@@ -52,6 +53,8 @@ const (
 	RuleL0Day0Poison     = "L0_DAY0_POISON"
 	RuleL0HandleCap      = "L0_HANDLE_CAP"
 	RuleL0LethalTrifecta = "L0_LETHAL_TRIFECTA"
+	RuleL0AgentScope     = "L0_AGENT_SCOPE"
+	RuleL0CallBudget     = "L0_CALL_BUDGET"
 	RuleL1Preset         = "L1_PRESET"
 	RuleL2CEL            = "L2_CEL"
 	RuleF04Unmonitored   = "F04_UNMONITORED"
@@ -105,7 +108,12 @@ type EvalInput struct {
 	SessionState    taint.State
 	EffectiveState  taint.State
 	Preset          config.Preset
-	AgentID         string
+	AgentID          string
+	ParentAgentID    string
+	AncestorAgentIDs []string
+	ParentTainted    bool
+	SessionToolCalls int
+	SameToolCalls   int
 	Server          string
 	Tool            string
 	TrustZone       config.TrustZone
@@ -136,25 +144,54 @@ type compiledRule struct {
 	partialPrg cel.Program // used on LLM plane with `args` marked unknown (IFC-001 §7.3)
 }
 
+type compiledAgentScope struct {
+	hasAllowList bool
+	allowExact   map[string]struct{} // "server__tool" or bare "tool"
+	denyExact    map[string]struct{} // "server__tool" or bare "tool"
+	maxCalls     int
+	maxRepeat    int
+}
+
 // Engine executes Layer 0 + Layer 1 in <50ns (0 alloc) and optional Layer 2 cel-go rules.
 type Engine struct {
-	preset        config.Preset
-	policyVersion string
-	rules         []compiledRule
-	hasArgAllow   bool // true if any compiled rule relaxes DENY via args-conditioned exception
+	preset             config.Preset
+	policyVersion      string
+	rules              []compiledRule
+	hasArgAllow        bool // true if any compiled rule relaxes DENY via args-conditioned exception
+	defaultAgentPolicy string
+	globalMaxCalls     int
+	globalMaxRepeat    int
+	agents             map[string]compiledAgentScope
 }
 
 // NewEngine compiles and type-checks all optional Layer-2 cel-go rules at startup.
 func NewEngine(preset config.Preset, customRules []config.CustomRule) (*Engine, error) {
+	return NewEngineWithConfig(config.Config{
+		Preset: preset,
+		Rules:  customRules,
+	})
+}
+
+// NewEngineWithConfig compiles Layer-2 cel-go rules, per-agent tool allowlists, and call budgets.
+func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
+	preset := cfg.Preset
 	if preset == "" {
 		preset = config.PresetMedium
 	}
+	defAgentPol := strings.ToLower(strings.TrimSpace(cfg.DefaultAgentPolicy))
+	if defAgentPol == "" {
+		defAgentPol = "inherit_global"
+	}
 	e := &Engine{
-		preset: preset,
+		preset:             preset,
+		defaultAgentPolicy: defAgentPol,
+		globalMaxCalls:     cfg.MaxCallsPerSession,
+		globalMaxRepeat:    cfg.MaxRepeatToolCalls,
+		agents:             make(map[string]compiledAgentScope, len(cfg.Agents)),
 	}
 
 	h := sha256.New()
-	if len(customRules) > 0 {
+	if len(cfg.Rules) > 0 {
 		env, err := cel.NewEnv(
 			cel.Variable("session", cel.MapType(cel.StringType, cel.DynType)),
 			cel.Variable("tool", cel.MapType(cel.StringType, cel.DynType)),
@@ -165,7 +202,7 @@ func NewEngine(preset config.Preset, customRules []config.CustomRule) (*Engine, 
 			return nil, fmt.Errorf("init cel-go env: %w", err)
 		}
 
-		for _, r := range customRules {
+		for _, r := range cfg.Rules {
 			act, err := parseRuleAction(r.EffectiveAction())
 			if err != nil {
 				return nil, fmt.Errorf("rule %q: %w", r.ID, err)
@@ -206,6 +243,43 @@ func NewEngine(preset config.Preset, customRules []config.CustomRule) (*Engine, 
 		}
 	}
 
+	if defAgentPol != "inherit_global" || e.globalMaxCalls > 0 || e.globalMaxRepeat > 0 || len(cfg.Agents) > 0 {
+		h.Write([]byte(fmt.Sprintf("agents:%s:%d:%d\n", defAgentPol, e.globalMaxCalls, e.globalMaxRepeat)))
+		agentIDs := make([]string, 0, len(cfg.Agents))
+		for id := range cfg.Agents {
+			agentIDs = append(agentIDs, id)
+		}
+		sort.Strings(agentIDs)
+		for _, id := range agentIDs {
+			sc := cfg.Agents[id]
+			cs := compiledAgentScope{
+				hasAllowList: len(sc.AllowTools) > 0,
+				allowExact:   make(map[string]struct{}, len(sc.AllowTools)),
+				denyExact:    make(map[string]struct{}, len(sc.DenyTools)),
+				maxCalls:     sc.MaxCallsPerSession,
+				maxRepeat:    sc.MaxRepeatToolCalls,
+			}
+			allowSorted := append([]string(nil), sc.AllowTools...)
+			sort.Strings(allowSorted)
+			for _, tok := range allowSorted {
+				t := strings.ToLower(strings.TrimSpace(tok))
+				if t != "" {
+					cs.allowExact[t] = struct{}{}
+				}
+			}
+			denySorted := append([]string(nil), sc.DenyTools...)
+			sort.Strings(denySorted)
+			for _, tok := range denySorted {
+				t := strings.ToLower(strings.TrimSpace(tok))
+				if t != "" {
+					cs.denyExact[t] = struct{}{}
+				}
+			}
+			e.agents[id] = cs
+			h.Write([]byte(fmt.Sprintf("agent:%s|%v|%v|%d|%d\n", id, allowSorted, denySorted, cs.maxCalls, cs.maxRepeat)))
+		}
+	}
+
 	sumHex := hex.EncodeToString(h.Sum(nil))[:12]
 	e.policyVersion = fmt.Sprintf("preset:%s+rules:sha256:%s", preset, sumHex)
 	return e, nil
@@ -231,6 +305,9 @@ func (e *Engine) EvalLLM(in EvalInput) Decision {
 // EvalFast evaluates Layer 0 + Layer 1 only with 0 heap allocations (<50ns).
 func (e *Engine) EvalFast(in EvalInput) Decision {
 	// Layer 0: Non-overridable Hard Invariants.
+	if denied, detail := e.evalAgentScope(in); denied {
+		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0AgentScope, Detail: detail, StripTool: true}
+	}
 	if in.Day0Poisoned {
 		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0Day0Poison, Detail: "DAY0_POISON", StripTool: true}
 	}
@@ -307,6 +384,11 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 	// Layer 0 is strictly NON-OVERRIDABLE on both LLM and MCP planes.
 	if base.RuleLayer == LayerL0 {
 		return base
+	}
+	if isMCP {
+		if denied, detail := e.evalCallBudget(in); denied {
+			return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0CallBudget, Detail: detail, StripTool: false}
+		}
 	}
 
 	// Fast path: 0 custom rules -> 0 allocations, pure Go L0/L1.
@@ -501,4 +583,114 @@ func astReferencesIdent(checked *ast.AST, ident string) bool {
 		}
 	}))
 	return found
+}
+
+func (e *Engine) agentPermitsTool(agentID, server, tool string) (bool, string) {
+	if e == nil {
+		return true, ""
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	cs, hasCfg := e.agents[agentID]
+	toolLower := strings.ToLower(strings.TrimSpace(tool))
+	qualifiedLower := strings.ToLower(strings.TrimSpace(server)) + "__" + toolLower
+	if hasCfg {
+		if _, denied := cs.denyExact[qualifiedLower]; denied {
+			return false, "AGENT_TOOL_DENIED"
+		}
+		if _, denied := cs.denyExact[toolLower]; denied {
+			return false, "AGENT_TOOL_DENIED"
+		}
+		if cs.hasAllowList {
+			if _, okQ := cs.allowExact[qualifiedLower]; !okQ {
+				if _, okB := cs.allowExact[toolLower]; !okB {
+					return false, "AGENT_TOOL_NOT_ALLOWED"
+				}
+			}
+		}
+		return true, ""
+	}
+	if e.defaultAgentPolicy == "deny" {
+		return false, "UNKNOWN_AGENT_DENIED"
+	}
+	return true, ""
+}
+
+func (e *Engine) evalAgentScope(in EvalInput) (bool, string) {
+	if e == nil {
+		return false, ""
+	}
+	agentID := in.AgentID
+	if agentID == "" {
+		agentID = "default"
+	}
+	if ok, reason := e.agentPermitsTool(agentID, in.Server, in.Tool); !ok {
+		return true, reason
+	}
+	if in.ParentTainted {
+		for _, ancID := range in.AncestorAgentIDs {
+			if ancID == "" || ancID == agentID {
+				continue
+			}
+			if ok, _ := e.agentPermitsTool(ancID, in.Server, in.Tool); !ok {
+				return true, "SUBAGENT_SCOPE_ESCALATION"
+			}
+		}
+		if in.ParentAgentID != "" && in.ParentAgentID != agentID {
+			if ok, _ := e.agentPermitsTool(in.ParentAgentID, in.Server, in.Tool); !ok {
+				return true, "SUBAGENT_SCOPE_ESCALATION"
+			}
+		}
+	}
+	return false, ""
+}
+
+// EffectiveCallBudgets returns the active (maxCallsPerSession, maxRepeatToolCalls)
+// for atomic pre-execution reservation under Session mutex.
+func (e *Engine) EffectiveCallBudgets(agentID string) (maxCalls, maxRepeat int) {
+	if e == nil {
+		return 0, 0
+	}
+	maxCalls = e.globalMaxCalls
+	maxRepeat = e.globalMaxRepeat
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok {
+		if cs.maxCalls > 0 {
+			maxCalls = cs.maxCalls
+		}
+		if cs.maxRepeat > 0 {
+			maxRepeat = cs.maxRepeat
+		}
+	}
+	return maxCalls, maxRepeat
+}
+
+func (e *Engine) evalCallBudget(in EvalInput) (bool, string) {
+	if e == nil {
+		return false, ""
+	}
+	maxCalls := e.globalMaxCalls
+	maxRepeat := e.globalMaxRepeat
+	agentID := in.AgentID
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok {
+		if cs.maxCalls > 0 {
+			maxCalls = cs.maxCalls
+		}
+		if cs.maxRepeat > 0 {
+			maxRepeat = cs.maxRepeat
+		}
+	}
+	if maxCalls > 0 && in.SessionToolCalls >= maxCalls {
+		return true, fmt.Sprintf("MAX_CALLS_EXCEEDED(%d/%d)", in.SessionToolCalls+1, maxCalls)
+	}
+	if maxRepeat > 0 && in.SameToolCalls >= maxRepeat {
+		return true, fmt.Sprintf("MAX_REPEAT_EXCEEDED(%d/%d)", in.SameToolCalls+1, maxRepeat)
+	}
+	return false, ""
 }

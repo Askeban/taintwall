@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS observed_events (
     id                        INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id                TEXT NOT NULL,
     parent_session_id         TEXT NOT NULL DEFAULT '',
+    agent_id                  TEXT NOT NULL DEFAULT '',
     seq                       INTEGER NOT NULL DEFAULT 0,
     ts_ms                     INTEGER NOT NULL,
     event_type                TEXT NOT NULL,
@@ -61,10 +62,14 @@ CREATE TABLE IF NOT EXISTS observed_events (
 CREATE INDEX IF NOT EXISTS idx_observed_events_session ON observed_events(session_id, ts_ms, id);
 
 CREATE TABLE IF NOT EXISTS session_states (
-    session_id        TEXT PRIMARY KEY,
-    parent_session_id TEXT NOT NULL DEFAULT '',
-    state_mask        INTEGER NOT NULL DEFAULT 0,
-    updated_at        INTEGER NOT NULL
+    session_id              TEXT PRIMARY KEY,
+    parent_session_id       TEXT NOT NULL DEFAULT '',
+    agent_id                TEXT NOT NULL DEFAULT '',
+    ancestor_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+    total_tool_calls        INTEGER NOT NULL DEFAULT 0,
+    tool_counts_json        TEXT NOT NULL DEFAULT '{}',
+    state_mask              INTEGER NOT NULL DEFAULT 0,
+    updated_at              INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memory_taint (
@@ -78,6 +83,7 @@ CREATE TABLE IF NOT EXISTS memory_taint (
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id           TEXT PRIMARY KEY,
     session_id            TEXT NOT NULL,
+    agent_id              TEXT NOT NULL DEFAULT '',
     ts_ms                 INTEGER NOT NULL,
     turn                  INTEGER NOT NULL DEFAULT 0,
     action                TEXT NOT NULL,
@@ -89,6 +95,7 @@ CREATE TABLE IF NOT EXISTS decisions (
     record_json           TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_session ON decisions(session_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_decisions_agent ON decisions(agent_id, ts_ms);
 
 CREATE TABLE IF NOT EXISTS approvals (
     approval_id         TEXT PRIMARY KEY,
@@ -121,6 +128,7 @@ type ObservedEvent struct {
 	ID                 int64
 	SessionID          string
 	ParentSessionID    string
+	AgentID            string
 	Seq                int64
 	TimestampMs        int64
 	EventType          string // e.g., mcp_tools_list, mcp_tools_call, llm_tools_declared
@@ -183,6 +191,20 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
+	for _, colSpec := range [][3]string{
+		{"observed_events", "agent_id", "TEXT NOT NULL DEFAULT ''"},
+		{"decisions", "agent_id", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "agent_id", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "ancestor_agent_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"session_states", "total_tool_calls", "INTEGER NOT NULL DEFAULT 0"},
+		{"session_states", "tool_counts_json", "TEXT NOT NULL DEFAULT '{}'"},
+	} {
+		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_decisions_agent ON decisions(agent_id, ts_ms)`)
 
 	return &Store{
 		db:     db,
@@ -329,13 +351,14 @@ func (s *Store) RecordObservedEvent(ctx context.Context, ev ObservedEvent) error
 
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO observed_events (
-    session_id, parent_session_id, seq, ts_ms, event_type,
+    session_id, parent_session_id, agent_id, seq, ts_ms, event_type,
     server_name, tool_name, llm_tool_name, schema_sha256, args_sha256,
     arg_keys_json, matched_secret_rules_json, egress_hosts_json, had_output_exfil
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		ev.SessionID,
 		ev.ParentSessionID,
+		ev.AgentID,
 		seq,
 		tsMs,
 		ev.EventType,
@@ -361,7 +384,7 @@ func (s *Store) ListObservedEvents(ctx context.Context) ([]ObservedEvent, error)
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, session_id, parent_session_id, seq, ts_ms, event_type,
+SELECT id, session_id, parent_session_id, agent_id, seq, ts_ms, event_type,
        server_name, tool_name, llm_tool_name, schema_sha256, args_sha256,
        arg_keys_json, matched_secret_rules_json, egress_hosts_json, had_output_exfil
 FROM observed_events
@@ -377,7 +400,7 @@ ORDER BY ts_ms ASC, id ASC`)
 		var keysRaw, secretsRaw, hostsRaw string
 		var hadExfil int
 		if err := rows.Scan(
-			&ev.ID, &ev.SessionID, &ev.ParentSessionID, &ev.Seq, &ev.TimestampMs, &ev.EventType,
+			&ev.ID, &ev.SessionID, &ev.ParentSessionID, &ev.AgentID, &ev.Seq, &ev.TimestampMs, &ev.EventType,
 			&ev.ServerName, &ev.ToolName, &ev.LLMToolName, &ev.SchemaSHA256, &ev.ArgsSHA256,
 			&keysRaw, &secretsRaw, &hostsRaw, &hadExfil,
 		); err != nil {
@@ -397,6 +420,37 @@ func (s *Store) nextSeq(sessionID string) int64 {
 	defer s.seqMu.Unlock()
 	s.seqMap[sessionID]++
 	return s.seqMap[sessionID]
+}
+
+func ensureColumn(db *sql.DB, table, column, colDef string) error {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colDef))
+	return err
 }
 
 var urlExtractRE = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)

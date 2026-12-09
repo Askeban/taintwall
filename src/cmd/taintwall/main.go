@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -24,7 +25,7 @@ import (
 	"github.com/sec-company/taintwall/internal/propose"
 )
 
-const version = "0.4.0-slice4"
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -48,6 +49,10 @@ func main() {
 	case "audit":
 		if err := runAudit(os.Args[2:]); err != nil {
 			log.Fatalf("taintwall audit: %v", err)
+		}
+	case "policy":
+		if err := runPolicy(os.Args[2:]); err != nil {
+			log.Fatalf("taintwall policy: %v", err)
 		}
 	case "demo":
 		if err := runDemo(); err != nil {
@@ -136,6 +141,31 @@ func runServe(args []string, forcedMode config.Mode) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Dynamic on-the-fly config reload via SIGHUP (atomic compile-before-swap, active sessions untouched).
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hupCh:
+				raw, rErr := os.ReadFile(*cfgPath)
+				if rErr != nil {
+					logger.Printf("ERROR SIGHUP policy reload failed reading %s: %v", *cfgPath, rErr)
+					continue
+				}
+				res, relErr := proxy.ReloadPolicy(raw, "replace")
+				if relErr != nil {
+					logger.Printf("ERROR SIGHUP policy reload rejected (old policy retained): %v", relErr)
+					continue
+				}
+				logger.Printf("INFO SIGHUP policy reloaded cleanly version=%s agents=%d", res.PolicyVersion, res.AgentsCount)
+			}
+		}
+	}()
+
 	errCh := make(chan error, 2)
 	go func() {
 		logger.Printf("proxy listening on %s (mode=%s preset=%s db=%s)", cfg.Listen, cfg.Mode, cfg.Preset, cfg.DBPath)
@@ -214,6 +244,7 @@ func runAudit(args []string) error {
 	dbPath := fs.String("db", config.DefaultDBPath, "path to SQLite database")
 	lastFlag := fs.Bool("last", false, "render only the most recent decision")
 	sessionFlag := fs.String("session", "", "filter decisions by session_id")
+	agentFlag := fs.String("agent", "", "filter decisions by agent_id")
 	jsonFlag := fs.Bool("json", false, "emit machine-readable JSON")
 	limitFlag := fs.Int("limit", 20, "max decisions to display")
 	approveID := fs.String("approve", "", "out-of-band approve a pending approval_id")
@@ -265,7 +296,7 @@ func runAudit(args []string) error {
 	}
 	defer func() { _ = store.Close() }()
 
-	recs, err := store.ListDecisions(context.Background(), *sessionFlag, limit)
+	recs, err := store.ListDecisionsFiltered(context.Background(), *sessionFlag, *agentFlag, limit)
 	if err != nil {
 		return err
 	}
@@ -380,6 +411,57 @@ func renderDecisionASCII(rec audit.DecisionRecord) string {
 	return b.String()
 }
 
+func runPolicy(args []string) error {
+	if len(args) < 1 || args[0] != "import" {
+		return fmt.Errorf("usage: taintwall policy import --file <policy.yaml> [--mode merge|replace] [--api http://127.0.0.1:8081] [--token <tok>]")
+	}
+	fs := flag.NewFlagSet("policy import", flag.ContinueOnError)
+	filePath := fs.String("file", "", "path to YAML/JSON policy patch or config file")
+	modeFlag := fs.String("mode", "merge", "import mode: merge or replace")
+	apiURL := fs.String("api", "http://"+config.DefaultAPIListen, "local API base URL")
+	tokenFlag := fs.String("token", "", "bearer token for admin API (or TAINTWALL_API_TOKEN)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*filePath) == "" {
+		return fmt.Errorf("--file is required")
+	}
+	raw, err := os.ReadFile(*filePath)
+	if err != nil {
+		return fmt.Errorf("read %q: %w", *filePath, err)
+	}
+	tok := strings.TrimSpace(*tokenFlag)
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("TAINTWALL_API_TOKEN"))
+	}
+	endpoint := strings.TrimRight(*apiURL, "/") + "/api/v1/policy/import?mode=" + url.QueryEscape(strings.TrimSpace(*modeFlag))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/yaml")
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("policy import failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Println(strings.TrimSpace(string(body)))
+	return nil
+}
+
 func printUsage() {
 	fmt.Println(`taintwall — Deterministic Runtime Taint Firewall for LLM + MCP Agents
 
@@ -387,7 +469,8 @@ Usage:
   taintwall serve [--config taintwall.yaml] [--mode observe|enforce] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall observe [--config taintwall.yaml] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall propose [--db taintwall.db] [--config taintwall.yaml] [--out taintwall.pinned.yaml]
-  taintwall audit [--db taintwall.db] [--last] [--session <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
+  taintwall policy import --file <policy.yaml> [--mode merge|replace] [--api http://127.0.0.1:8081] [--token <tok>]
+  taintwall audit [--db taintwall.db] [--last] [--session <id>] [--agent <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
   taintwall demo      (offline <10s Lethal Trifecta + opaque handle demo)
   taintwall version`)
 }

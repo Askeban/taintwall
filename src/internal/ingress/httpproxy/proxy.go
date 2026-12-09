@@ -16,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -105,6 +106,8 @@ type Proxy struct {
 	store          *audit.Store
 	dag            *taint.DAG
 	policyEngine   *policy.Engine
+	policySnap     atomic.Pointer[runtimePolicy]
+	reloadMu       sync.Mutex
 	approvalMgr    *approval.Manager
 	auditMetrics   *audit.Metrics
 	auditRing      *audit.RingBuffer
@@ -147,7 +150,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		}
 	}
 
-	eng, err := policy.NewEngine(cfg.Preset, cfg.Rules)
+	eng, err := policy.NewEngineWithConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("init policy engine: %w", err)
 	}
@@ -261,6 +264,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		llmUpstreams:   llmURLs,
 		mcpUpstreams:   mcpURLs,
 	}
+	p.policySnap.Store(&runtimePolicy{cfg: clonePolicyConfig(cfg), eng: eng})
 	p.canary = NewSessionChurnCanary(func(a ChurnAlert) {
 		p.logger.Printf("WARN %s agent_id=%s sampled=%d single_turn=%.2f mcp_only=%.2f",
 			a.Reason, a.AgentID, a.SampledSessions, a.SingleTurnRatio, a.MCPOnlyRatio)
@@ -296,7 +300,10 @@ func (p *Proxy) Binder() *registry.Binder { return p.reg.Binder() }
 func (p *Proxy) DAG() *taint.DAG { return p.dag }
 
 // PolicyEngine returns the Hybrid 3-Layer Policy Engine.
-func (p *Proxy) PolicyEngine() *policy.Engine { return p.policyEngine }
+func (p *Proxy) PolicyEngine() *policy.Engine {
+	_, eng := p.currentPolicy()
+	return eng
+}
 
 // ApprovalManager returns the F10 Two-Phase Approval Manager.
 func (p *Proxy) ApprovalManager() *approval.Manager { return p.approvalMgr }
@@ -323,16 +330,17 @@ func (p *Proxy) Metrics() HealthMetrics {
 
 // ServeHTTP routes, validates, enforces IFC policy, and reverse-proxies LLM and MCP requests.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	curCfg, curEng := p.currentPolicy()
 	var bodyBytes []byte
 	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		r.Body = http.MaxBytesReader(w, r.Body, p.cfg.MaxBodyBytes)
+		r.Body = http.MaxBytesReader(w, r.Body, curCfg.MaxBodyBytes)
 		var err error
 		bodyBytes, err = io.ReadAll(r.Body)
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE",
-					fmt.Sprintf("request body exceeds max_body_bytes (%d)", p.cfg.MaxBodyBytes))
+					fmt.Sprintf("request body exceeds max_body_bytes (%d)", curCfg.MaxBodyBytes))
 				return
 			}
 			writeJSONError(w, http.StatusBadRequest, "BODY_READ_ERROR", "failed to read request body")
@@ -348,7 +356,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isGwTok {
 		r.Header.Del("Authorization")
 	}
-	if isGwTok || p.cfg.Auth.ModeBEnabled {
+	if isGwTok || curCfg.Auth.ModeBEnabled {
 		if !isGwTok || p.tokenVerifier == nil {
 			writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "valid Mode B gw_tok Bearer token required")
 			return
@@ -375,7 +383,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	route, err := ParseRoute(r, p.cfg.Preset, p.cfg.AllowIPFallback, bodyBytes)
+	route, err := ParseRoute(r, curCfg.Preset, curCfg.AllowIPFallback, bodyBytes)
 	if err != nil {
 		var rErr *RouteError
 		if errors.As(err, &rErr) {
@@ -413,7 +421,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// OpenAI /v1/responses guard (Stage 2 Fix — canonicalized path).
 	if route.Kind == RouteLLM && isResponsesEndpoint(route.UpstreamPath) {
-		if p.cfg.Mode == config.ModeEnforce {
+		if curCfg.Mode == config.ModeEnforce {
 			writeOpenAIError(w, http.StatusNotImplemented, "responses_api_unsupported",
 				"use /v1/chat/completions or enable responses adapter")
 			return
@@ -423,9 +431,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			route.SessionID, route.AgentID, route.UpstreamName)
 	}
 
-	// Resolve/create session in Taint DAG with sub-agent lineage inheritance.
-	sess, sessWarn, sessErr := p.dag.GetOrCreateSession(r.Context(), route.SessionID, route.ParentSessionID, route.AgentID, p.cfg.Preset)
+	// Resolve/create session in Taint DAG with sub-agent lineage inheritance & Turn-0 agent_id lock.
+	sess, sessWarn, sessErr := p.dag.GetOrCreateSession(r.Context(), route.SessionID, route.ParentSessionID, route.AgentID, curCfg.Preset)
 	if sessErr != nil {
+		if errors.Is(sessErr, taint.ErrAgentIDMismatch) {
+			writeJSONError(w, http.StatusForbidden, "AGENT_ID_MISMATCH", sessErr.Error())
+			return
+		}
 		if errors.Is(sessErr, taint.ErrUnknownParentSession) {
 			writeJSONError(w, http.StatusBadRequest, "UNKNOWN_PARENT_SESSION", sessErr.Error())
 			return
@@ -443,7 +455,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Body validation & enforcement on any request carrying a non-empty body.
 	if len(bodyBytes) > 0 {
 		if !isJSONContentType(r.Header.Get("Content-Type")) {
-			if p.cfg.Mode == config.ModeEnforce {
+			if curCfg.Mode == config.ModeEnforce {
 				writeJSONError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 					"application/json Content-Type required on inspected LLM/MCP requests")
 				return
@@ -454,14 +466,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch route.Kind {
 		case RouteLLM:
 			if _, err := jsonutil.LocateTopLevelFields(bodyBytes); err != nil {
-				if p.cfg.Mode == config.ModeEnforce {
+				if curCfg.Mode == config.ModeEnforce {
 					writeJSONError(w, http.StatusBadRequest, "MALFORMED_JSON", "invalid or duplicate-key JSON payload")
 					return
 				}
 				p.logger.Printf("WARN malformed llm json in observe mode session_id=%s: %v", route.SessionID, err)
 			} else {
 				sess.NextTurn()
-				if p.cfg.Mode == config.ModeObserve {
+				if curCfg.Mode == config.ModeObserve {
 					p.mcpInterceptor.ObserveLLMTools(r.Context(), route.SessionID, route.ParentSessionID, bodyBytes)
 				}
 
@@ -469,17 +481,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				tailRes, tailErr := llm.ScanMessagesTail(
 					r.Context(), p.dag, sess, bodyBytes,
 					r.Header.Get("X-Taintwall-Input-Taint"),
-					p.cfg.Preset, p.cfg.Mode,
+					curCfg.Preset, curCfg.Mode,
 				)
 				if tailErr != nil {
 					if errors.Is(tailErr, llm.ErrUnmonitoredToolResult) {
 						decID := audit.NewDecisionID()
-						p.auditMetrics.RecordDeny(policy.RuleF04Unmonitored)
+						p.auditMetrics.RecordDenyForAgent(route.AgentID, policy.RuleF04Unmonitored)
 						snap := sess.Snapshot()
 						_ = p.auditRing.Enqueue(audit.DecisionRecord{
 							DecisionID:          decID,
-							PolicyVersion:       p.policyEngine.PolicyVersion(),
+							PolicyVersion:       curEng.PolicyVersion(),
 							SessionID:           route.SessionID,
+							AgentID:             route.AgentID,
 							Turn:                snap.Turn,
 							SessionState:        snap.StateName,
 							EffectiveState:      snap.StateName,
@@ -495,7 +508,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						writeJSONError(w, http.StatusForbidden, "UNMONITORED_TOOL_RESULT", tailErr.Error())
 						return
 					}
-					if p.cfg.Mode == config.ModeEnforce {
+					if curCfg.Mode == config.ModeEnforce {
 						writeJSONError(w, http.StatusBadRequest, "MALFORMED_MESSAGES_JSON", tailErr.Error())
 						return
 					}
@@ -508,8 +521,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					snap := sess.Snapshot()
 					_ = p.auditRing.Enqueue(audit.DecisionRecord{
 						DecisionID:          audit.NewDecisionID(),
-						PolicyVersion:       p.policyEngine.PolicyVersion(),
+						PolicyVersion:       curEng.PolicyVersion(),
 						SessionID:           route.SessionID,
+						AgentID:             route.AgentID,
 						Turn:                snap.Turn,
 						SessionState:        snap.StateName,
 						EffectiveState:      snap.StateName,
@@ -526,12 +540,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 				// Dual Enforcement LLM tools[] splice from one atomic snapshot.
 				llmEffectiveState = sess.EffectiveState()
-				if p.cfg.Mode == config.ModeEnforce {
+				if curCfg.Mode == config.ModeEnforce {
 					isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 						strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
 					dualRes, dualErr := llm.EnforceToolsSplice(
 						bodyBytes, isAnthropic, sess, llmEffectiveState,
-						route.AgentID, p.cfg, p.reg, p.policyEngine,
+						route.AgentID, curCfg, p.reg, curEng,
 					)
 					if dualErr != nil {
 						if errors.Is(dualErr, llm.ErrPolicyDeniedToolChoice) {
@@ -540,12 +554,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							if ruleID == "" {
 								ruleID = policy.RuleL1Preset
 							}
-							p.auditMetrics.RecordDeny(ruleID)
+							p.auditMetrics.RecordDenyForAgent(route.AgentID, ruleID)
 							snap := sess.Snapshot()
 							_ = p.auditRing.Enqueue(audit.DecisionRecord{
 								DecisionID:              decID,
-								PolicyVersion:           p.policyEngine.PolicyVersion(),
+								PolicyVersion:           curEng.PolicyVersion(),
 								SessionID:               route.SessionID,
+								AgentID:                 route.AgentID,
 								Turn:                    snap.Turn,
 								SessionState:            snap.StateName,
 								EffectiveState:          llmEffectiveState.String(),
@@ -579,8 +594,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						if err := p.auditRing.Enqueue(audit.DecisionRecord{
 							DecisionID:              audit.NewDecisionID(),
-							PolicyVersion:           p.policyEngine.PolicyVersion(),
+							PolicyVersion:           curEng.PolicyVersion(),
 							SessionID:               route.SessionID,
+							AgentID:                 route.AgentID,
 							Turn:                    snap.Turn,
 							SessionState:            snap.StateName,
 							EffectiveState:          llmEffectiveState.String(),
@@ -604,7 +620,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if p.llmModifier != nil {
 					mod, err := p.llmModifier(r.Context(), route, bodyBytes)
 					if err != nil {
-						if p.cfg.Mode == config.ModeEnforce {
+						if curCfg.Mode == config.ModeEnforce {
 							writeJSONError(w, http.StatusForbidden, "POLICY_DENIED", err.Error())
 							return
 						}
@@ -618,7 +634,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case RouteMCP:
 			dup, err := jsonutil.HasDuplicateKeys(bodyBytes)
 			if err != nil || dup {
-				if p.cfg.Mode == config.ModeEnforce {
+				if curCfg.Mode == config.ModeEnforce {
 					writeJSONRPCErr(w, http.StatusBadRequest, -32700, "DUPLICATE_OR_INVALID_JSON",
 						"malformed JSON or duplicate key rejected")
 					return
@@ -641,7 +657,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						writeJSONError(w, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
 						return
 					}
-					if p.cfg.Mode == config.ModeEnforce {
+					if curCfg.Mode == config.ModeEnforce {
 						writeJSONRPCErr(w, http.StatusOK, mcp.ErrCodePolicyDenied, registry.RuleL0RugPull,
 							"MCP request inspection failed closed")
 						return
@@ -714,16 +730,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
-			if route.Kind == RouteLLM && p.cfg.Mode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if route.Kind == RouteLLM && curCfg.Mode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				ct := strings.ToLower(resp.Header.Get("Content-Type"))
 				isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 					strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
-				fsm := llm.NewOutputFSM(llmEffectiveState, p.cfg.Preset, p.cfg.AllowedOutputDomains, sess)
+				fsm := llm.NewOutputFSM(llmEffectiveState, curCfg.Preset, curCfg.AllowedOutputDomains, sess)
 				if strings.Contains(ct, "text/event-stream") {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
 					}
-					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, p.cfg.MaxBodyBytes, func(count int) {
+					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, func(count int) {
 						if count > 0 {
 							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
 						}
@@ -736,13 +752,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
 					}
-					rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxBodyBytes+1))
+					rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes+1))
 					_ = resp.Body.Close()
 					if readErr != nil {
 						return readErr
 					}
-					if int64(len(rawResp)) > p.cfg.MaxBodyBytes {
-						return fmt.Errorf("upstream LLM JSON response exceeds max_body_bytes (%d)", p.cfg.MaxBodyBytes)
+					if int64(len(rawResp)) > curCfg.MaxBodyBytes {
+						return fmt.Errorf("upstream LLM JSON response exceeds max_body_bytes (%d)", curCfg.MaxBodyBytes)
 					}
 					outBody, changed := llm.SanitizeLLMJSONResponse(rawResp, fsm)
 					if changed && fsm.RedactedCount() > 0 {
@@ -795,7 +811,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							out = vOut
 						}
 						return out, nil
-					}, p.cfg.MaxBodyBytes),
+					}, curCfg.MaxBodyBytes),
 				)
 				if mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
 					resp.Body = &onCloseReadCloser{
@@ -820,12 +836,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if err := unwrapUnsupportedEncoding(resp); err != nil {
 					return err
 				}
-				rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxBodyBytes+1))
+				rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes+1))
 				_ = resp.Body.Close()
 				if readErr != nil {
 					return fmt.Errorf("%w: read upstream MCP response: %v", ErrMCPInspectFailed, readErr)
 				}
-				if int64(len(rawResp)) > p.cfg.MaxBodyBytes {
+				if int64(len(rawResp)) > curCfg.MaxBodyBytes {
 					return fmt.Errorf("%w: upstream MCP response exceeds max_body_bytes", ErrMCPInspectFailed)
 				}
 
@@ -833,7 +849,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					r.Context(), route.SessionID, route.ParentSessionID, route.UpstreamName, mcpPlan, rawResp,
 				)
 				if inspErr != nil {
-					if p.cfg.Mode == config.ModeEnforce {
+					if curCfg.Mode == config.ModeEnforce {
 						return fmt.Errorf("%w: %v", ErrMCPInspectFailed, inspErr)
 					}
 					p.logger.Printf("WARN mcp response inspect error in observe mode session_id=%s: %v",
@@ -848,9 +864,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				resp.ContentLength = int64(len(outBody))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
 			} else if resp.StatusCode >= 400 &&
-				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 && p.cfg.Mode == config.ModeEnforce && p.handleStore != nil {
+				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 && curCfg.Mode == config.ModeEnforce && p.handleStore != nil {
 				if err := unwrapUnsupportedEncoding(resp); err == nil {
-					if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxBodyBytes)); rErr == nil {
+					if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes)); rErr == nil {
 						_ = resp.Body.Close()
 						cleanErr, _ := p.handleStore.RevirtualizeEchoes(route.SessionID, rawErr)
 						resp.Body = io.NopCloser(bytes.NewReader(cleanErr))

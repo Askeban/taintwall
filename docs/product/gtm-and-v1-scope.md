@@ -8,20 +8,21 @@
 ## 1. Pitch & Positioning (Locked)
 
 ### Hero Pitch (1-Sentence — README / Show HN / Above the Fold)
-> **Taintwall** is a single-binary Go firewall for production LLM + MCP agents that deterministically stops prompt-injection data exfiltration—without touching your agent code or putting an LLM judge in the hot path.
+> **Taintwall** is a cross-cloud, single-binary Go runtime execution-flow and Information-Flow Control Plane for LLM + MCP agents that stops prompt-injection data exfiltration and unauthorized tool chaining deterministically—with zero agent SDK rewrites and zero LLM judges in the hot path.
 
-### 30-Second Buyer Pitch (VP Eng / CTO / Head of Sec)
-> Enterprise InfoSec is blocking your agent deals because one poisoned email or web page can trick an LLM into exfiltrating customer secrets through MCP tools. Taintwall drops in front of your LLM and Remote MCP traffic via 1 env var—zero SDK rewrites, `<2ms` overhead. It tracks deterministic data taint across turns, virtualizes secrets into opaque wire handles (`«sec:h1»`) so the LLM never sees raw credentials, and enforces dual blocking (denying the MCP call *and* stripping the tool from the next LLM turn) with a causal audit graph your buyer's security team can verify.
+### 30-Second Buyer Pitch (VP Eng / CTO / CISO)
+> Enterprise CISOs are blocking agent launches because authenticated MCP tools can still be hijacked mid-session via indirect prompt injection. Taintwall drops into your AWS, Azure, GCP, or on-prem VPC via 1 env var (`<2ms` overhead) and generates a 15-minute shadow-mode **Toxic-Flow HTML/SVG Report**. In enforce mode, it tracks deterministic taint and execution-flow transitions (`L0_FLOW_TRANSITION`) across every LLM + MCP hop, virtualizes secrets into opaque handles (`«sec:h1»`), strips disallowed tools from LLM `tools[]`, enforces a one-click Kill Switch, and exports OWASP `ASI01–10`, OTLP (`traceparent`), and EU AI Act Art. 12 SHA-256 hash-chained audit logs.
 
 ### Positioning Guardrails (Avoid Red Ocean → Own Our Category)
 
 | Never Say (Crowded / Weak) | Own Instead (Sharp / Defensible) | Why |
 |---|---|---|
-| "Enterprise MCP Gateway" | **Deterministic Taint Firewall for Production Agents** | Avoids head-on collision with F5/Zenity (\$700M) & Runlayer (\$42M) |
-| "Shadow AI Discovery" | **Zero-Rewrite Information-Flow Control (IFC)** | We protect custom prod agents, not employee laptops |
+| "Enterprise MCP Gateway" | **Cross-Cloud Runtime Execution-Flow Control Plane** | Avoids commodity `$5/M`-call gateway war with AWS AgentCore, F5/Zenity (\$700M), & Runlayer (\$850M val) |
+| "Shadow AI Discovery" | **Zero-Rewrite Information-Flow & Trajectory Enforcement** | Governs multi-cloud production agent execution graphs, not employee browser clicks |
 | "Prompt Injection Guardrail / AI WAF" | **Wire-Level Opaque Handle Virtualization (`«sec:h1»`)** | Probabilistic classifiers fail; structural IFC + virtualization cannot be prompt-injected |
-| "MCP Scanner" | **Dual Enforcement (MCP Block + LLM `tools[]` Strip)** | Runtime enforcement + SHA-256 rug-pull pinning, not static checklists |
-| "Enterprise Security Platform" | **1 Static Go Binary, 1 Env Var (`<2ms` p95)** | Instant developer trust; zero infra bloat |
+| "MCP Scanner" | **Dual Enforcement + Deterministic Flow Transitions** | Runtime MCP blocking, `tools[]` stripping, `Mcp-Method`/`Mcp-Name` parity & SHA-256 rug-pull pinning |
+| "Enterprise Security Platform" | **1 Static Go Binary, BYOC VPC (`<2ms` p95)** | Common gateway on Day 1 → K8s native sidecar at scale; air-gapped & sovereign ready |
+| "Per-Call Usage Meter" | **Predictable Platform / Per-Agent Tiers** | Prevents unpredictable retry-loop bills vs. commodity per-request proxy tolls |
 
 ### 60-Second Demo Script (Live Terminal / Video)
 
@@ -70,13 +71,13 @@ Slices 1–3 (Private Pilots)         Slice 4 Gate (Public Launch)          Mont
 
 ### Open-Core Packaging & Pricing
 
-> **Trust Principle:** Never paywall core security correctness. Every security invariant ships free in Apache 2.0 OSS; paid tiers monetize production operations, credential infrastructure, and compliance proof.
+> **Trust Principle:** Never paywall core security correctness or charge punitive per-call usage taxes on retry loops. Every security invariant ships free in Apache 2.0 OSS; paid tiers monetize production operations, credential infrastructure, and compliance proof via predictable platform / per-agent pricing.
 
 | Tier | Price | Included Capabilities |
 |---|---|---|
-| **OSS Core** (Apache 2.0) | **\$0** | Single static Go binary, LLM + Remote MCP reverse proxy, `serve` / `observe` / `propose` / `audit` / `demo` / `bench`, SHA-256 tool pinning, 4-state Taint DAG, Easy/Medium/Hard `cel-go` presets, Dual Enforcement, Opaque Handle Virtualization (`«sec:h1»`), local SQLite audit DB, Mode A auth passthrough, Mode B `gw_tok` interface (local/env backend), CLI/webhook approval hook |
-| **Team / Pro** (Self-serve Stripe) | **\$499–\$999/mo** | Mode B **Vault / AWS / GCP Secrets Manager** Credential Brokering, Out-of-Band **Slack / PagerDuty / Webhook** Approval UI, **Ed25519 Signed Audit Graphs** (Postgres / S3 / OTel export), Fleet Tool-Drift & Rug-Pull Alerts |
-| **Enterprise** (Annual) | **\$24k–\$48k/yr** | Multi-node **Redis** session/DAG sync, SSO/RBAC console, SOC2/HIPAA/PCI compliance packs, air-gapped deployment & SLA |
+| **OSS Core** (Apache 2.0) | **\$0** | Single static Go binary, LLM + Remote MCP reverse proxy, `serve` / `observe` / `propose` / `report` / `kill` / `audit` / `policy import` / `demo` / `bench`, SHA-256 tool pinning, `Mcp-Method`/`Mcp-Name` header parity, 4-state Taint DAG, deterministic `requires_prior` & `allowed_transitions`, Easy/Medium/Hard `cel-go` presets, Dual Enforcement, Opaque Handle Virtualization (`«sec:h1»`), SHA-256 hash-chained SQLite audit + OWASP `ASI01–10` tags, async OTLP (`traceparent`), static HTML/SVG Toxic-Flow Report |
+| **Team / Pro** (Platform / Per-Agent) | **\$499–\$999/mo** (or ~\$20/agent/mo) | Mode B **Vault / AWS / GCP Secrets Manager** Credential Brokering, Out-of-Band **Slack / PagerDuty / Webhook** Approval Console, **Ed25519 Signed Audit Packs** (Postgres / S3 / SIEM), Fleet Tool-Drift & Rug-Pull Alerts |
+| **Enterprise** (Annual) | **\$50k–\$250k ACV** | Multi-node **Redis** session/DAG sync, K8s native sidecar + SPIFFE attestation fleet orchestration, EU AI Act Art. 12 / SOC2 / HIPAA compliance packs, air-gapped VPC/on-prem deployment & SLA |
 
 ---
 
@@ -84,16 +85,19 @@ Slices 1–3 (Private Pilots)         Slice 4 Gate (Public Launch)          Mont
 
 *Scope sized strictly for a **1-person founder + AI agents** shipping Slices 1–4 cleanly.*
 
-### A. CLI Surface (6 Commands — All in 1 Static Go Binary)
+### A. CLI Surface (9 Commands — All in 1 Static Go Binary)
 
-| Command | Purpose | Slice |
+| Command | Purpose | Version |
 |---|---|---|
-| `taintwall serve` | Run proxy (`--mode observe\|enforce`, `--preset easy\|medium\|hard`, `--config taintwall.yaml`) | Slice 1–3 |
-| `taintwall observe` | Zero-block recording shortcut; captures tool schemas (SHA-256), call graphs, and observed labels into SQLite | Slice 2 |
-| `taintwall propose` | Outputs least-privilege `taintwall.yaml` (pinned SHA-256 hashes + inferred source/sink classes) **plus Preset Impact Preview** (replays observed traces to show exact counts: *"0 benign blocked, 2 would need approval"*) | Slice 2–3 |
-| `taintwall audit` | Inspects Decision-Reason Graphs: `--last`, `--session <id>`, `--json`, renders readable **ASCII causal tree** | Slice 3 |
-| `taintwall demo` | `<10s` **zero-API-key** local mock LLM + MCP playground running the full 60s Lethal Trifecta + `«sec:h1»` walkthrough | Slice 4 |
-| `taintwall bench` | Reproducible `make bench` harness executing **AgentDojo + MCPTox** exfil suites against deterministic taint vs. regex & LLM-judge baselines | Slice 4 |
+| `taintwall serve` | Run proxy (`--mode observe\|enforce`, `--preset easy\|medium\|hard`, `--config taintwall.yaml`) | v0.1–v0.3 |
+| `taintwall observe` | Zero-block recording shortcut; captures tool schemas (SHA-256), call graphs, and observed labels into SQLite | v0.1 |
+| `taintwall propose` | Outputs least-privilege `taintwall.yaml` (pinned SHA-256 hashes + inferred source/sink classes) **plus Preset Impact Preview** | v0.1 |
+| `taintwall report` | Generates self-contained 15-min **Toxic-Flow & EU AI Act Art. 12 HTML/SVG Report** (`--db`, `--out`, `--session`) | v0.3 |
+| `taintwall policy import` | Live zero-downtime policy reload (`--mode merge\|replace`) over loopback API without resetting session taint | v0.2 |
+| `taintwall kill` | One-click emergency session/agent revocation (`--session`, `--agent`, `--reason`) clearing handles & pending HITL | v0.3 |
+| `taintwall audit` | Inspects Decision-Reason Graphs (`--last`, `--session`, `--agent`, `--json`), approves/denies HITL, or runs `--verify` on SHA-256 hash chain | v0.1–v0.3 |
+| `taintwall demo` | `<10s` **zero-API-key** local mock LLM + MCP playground running the full 60s Lethal Trifecta + `«sec:h1»` walkthrough | v0.1 |
+| `taintwall bench` | Benchmark harness executing **AgentDojo + MCPTox** exfil suites (`make bench`) | Roadmap |
 
 ### B. Protocol & Correlation Contract
 

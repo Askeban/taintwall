@@ -64,12 +64,14 @@ var (
 	validAgentName    = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 )
 
-// AgentScopeConfig declares per-agent tool allow/deny lists and optional call budgets.
+// AgentScopeConfig declares per-agent tool allow/deny lists, call budgets, and deterministic flow rules.
 type AgentScopeConfig struct {
-	AllowTools         []string `yaml:"allow_tools,omitempty"`
-	DenyTools          []string `yaml:"deny_tools,omitempty"`
-	MaxCallsPerSession int      `yaml:"max_calls_per_session,omitempty"`
-	MaxRepeatToolCalls int      `yaml:"max_repeat_tool_calls,omitempty"`
+	AllowTools         []string            `yaml:"allow_tools,omitempty"`
+	DenyTools          []string            `yaml:"deny_tools,omitempty"`
+	MaxCallsPerSession int                 `yaml:"max_calls_per_session,omitempty"`
+	MaxRepeatToolCalls int                 `yaml:"max_repeat_tool_calls,omitempty"`
+	RequiresPrior      map[string][]string `yaml:"requires_prior,omitempty"`
+	AllowedTransitions map[string][]string `yaml:"allowed_transitions,omitempty"`
 }
 
 // Config is the top-level taintwall.yaml schema.
@@ -78,6 +80,7 @@ type Config struct {
 	APIListen            string                      `yaml:"api_listen"`
 	APIToken             string                      `yaml:"api_token,omitempty"`
 	DBPath               string                      `yaml:"db_path"`
+	OtelEndpoint         string                      `yaml:"otel_endpoint,omitempty"`
 	Mode                 Mode                        `yaml:"mode"`
 	Preset               Preset                      `yaml:"preset"`
 	DefaultAgentPolicy   string                      `yaml:"default_agent_policy,omitempty"` // inherit_global (default) | deny
@@ -336,6 +339,11 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxRepeatToolCalls < 0 {
 		return fmt.Errorf("max_repeat_tool_calls must be >= 0, got %d", c.MaxRepeatToolCalls)
+	}
+	if strings.TrimSpace(c.OtelEndpoint) != "" {
+		if err := validateHTTPURL(c.OtelEndpoint); err != nil {
+			return fmt.Errorf("otel_endpoint: %w", err)
+		}
 	}
 	for agentName, scope := range c.Agents {
 		if !validAgentName.MatchString(agentName) {

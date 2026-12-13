@@ -30,6 +30,11 @@ var (
 	ErrExpired      = errors.New("approval ticket expired")
 )
 
+// SessionApprovalsCanceller optionally cancels DB-persisted pending/unconsumed tickets for a killed session.
+type SessionApprovalsCanceller interface {
+	CancelSessionApprovals(ctx context.Context, sessionID string) error
+}
+
 // Ticket represents a single-use approval bound to exact RFC 8785 JCS args hash.
 type Ticket struct {
 	ApprovalID        string `json:"approval_id"`
@@ -325,6 +330,49 @@ func (m *Manager) Decide(ctx context.Context, approvalID string, approve bool) (
 		}
 	}
 	return cp, nil
+}
+
+// CancelSession immediately denies all pending or unconsumed tickets belonging to sessionID
+// and wakes any waiting Sync Hold goroutines (used by the v0.3 one-click Kill Switch).
+func (m *Manager) CancelSession(ctx context.Context, sessionID string) int {
+	if m == nil || sessionID == "" {
+		return 0
+	}
+	type wakeTarget struct {
+		id string
+		ch chan Status
+	}
+	var toCancel []wakeTarget
+
+	m.mu.Lock()
+	for id, t := range m.tickets {
+		if t == nil || t.SessionID != sessionID {
+			continue
+		}
+		if t.Status == StatusPending || (t.Status == StatusApproved && t.ConsumedAtUnixMs == 0) {
+			t.Status = StatusDenied
+			ch := m.waiters[id]
+			delete(m.waiters, id)
+			toCancel = append(toCancel, wakeTarget{id: id, ch: ch})
+		}
+	}
+	m.mu.Unlock()
+
+	for _, item := range toCancel {
+		if m.persister != nil {
+			_ = m.persister.UpdateApprovalStatus(ctx, item.id, string(StatusDenied), 0)
+		}
+		if item.ch != nil {
+			select {
+			case item.ch <- StatusDenied:
+			default:
+			}
+		}
+	}
+	if sc, ok := m.persister.(SessionApprovalsCanceller); ok && m.persister != nil {
+		_ = sc.CancelSessionApprovals(ctx, sessionID)
+	}
+	return len(toCancel)
 }
 
 func randHex(nBytes int) string {

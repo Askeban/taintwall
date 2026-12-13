@@ -22,23 +22,30 @@ import (
 	"github.com/sec-company/taintwall/internal/taint"
 )
 
-// CallContext carries optional per-HTTP-request headers & session context for Slice 3.
+// CallContext carries optional per-HTTP-request headers & session context for Slice 3/v0.3.
 type CallContext struct {
-	Session        *taint.Session
-	AgentID        string
-	ApprovalHeader string // X-Taintwall-Approval-ID
-	ToolCallID     string // optional X-Tool-Call-ID
+	Session         *taint.Session
+	AgentID         string
+	TraceID         string
+	ApprovalHeader  string   // X-Taintwall-Approval-ID
+	ToolCallID      string   // optional X-Tool-Call-ID
+	McpMethodHeader string   // optional MCP 2026-07-28 Mcp-Method header (legacy single-value)
+	McpNameHeader   string   // optional MCP 2026-07-28 Mcp-Name header (legacy single-value)
+	McpMethodValues []string // raw multi-header values from http.Request.Header.Values
+	McpNameValues   []string // raw multi-header values from http.Request.Header.Values
 }
 
 // ActiveToolCall tracks an allowed MCP tools/call so post-call F02 joins,
-// memory_taint updates, and F06 barrier releases run cleanly on response.
+// memory_taint updates, F06 barrier releases, and success-only flow transitions run cleanly.
 type ActiveToolCall struct {
+	IDKey           string
 	Server          string
 	ToolName        string
 	Sources         []registry.SourceClass
 	MemoryOp        string
 	MemoryNamespace string
 	InFlightHandle  uint64
+	FlowSlotHeld    bool
 }
 
 // RequestPlan tracks per-request MCP inspection state between request and response phases.
@@ -52,6 +59,10 @@ type RequestPlan struct {
 	ExpectToolsList  bool
 	ToolsListIDs     map[string]bool
 	ActiveCalls      []ActiveToolCall
+	UpstreamMethod   string
+	UpstreamToolName string
+	SingleSucceeded  bool
+	CompletedByID    map[string]bool
 }
 
 // DeniedBatchSSEFrames formats any locally denied items in a mixed batch as
@@ -171,12 +182,84 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 		TotalItems:    len(reqs),
 		DeniedByIndex: make(map[int]json.RawMessage),
 		ToolsListIDs:  make(map[string]bool),
+		CompletedByID: make(map[string]bool),
 	}
 
 	var forwardItems []json.RawMessage
 	bodyRewritten := false
+	sessStateForAudit := sessionStateOrClean(cctx.Session)
+
+	methodVals := cctx.McpMethodValues
+	if methodVals == nil && cctx.McpMethodHeader != "" {
+		methodVals = []string{cctx.McpMethodHeader}
+	}
+	nameVals := cctx.McpNameValues
+	if nameVals == nil && cctx.McpNameHeader != "" {
+		nameVals = []string{cctx.McpNameHeader}
+	}
+
+	var mcpMethodHdr, mcpNameHdr string
+	if ic.mode == config.ModeEnforce {
+		if len(methodVals) > 1 || (len(methodVals) == 1 && strings.TrimSpace(methodVals[0]) == "") {
+			return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, "duplicate or empty Mcp-Method header rejected")
+		}
+		if len(nameVals) > 1 || (len(nameVals) == 1 && strings.TrimSpace(nameVals[0]) == "") {
+			return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, "duplicate or empty Mcp-Name header rejected")
+		}
+	}
+	if len(methodVals) == 1 {
+		mcpMethodHdr = strings.TrimSpace(methodVals[0])
+	}
+	if len(nameVals) == 1 {
+		mcpNameHdr = strings.TrimSpace(nameVals[0])
+	}
+	if !isBatch && len(reqs) == 1 {
+		plan.UpstreamMethod = reqs[0].Method
+	}
+
+	if ic.mode == config.ModeEnforce && isBatch && (mcpMethodHdr != "" || mcpNameHdr != "") {
+		for _, req := range reqs {
+			if mcpMethodHdr != "" && req.Method != mcpMethodHdr {
+				reason := fmt.Sprintf("Mcp-Method header %q != JSON-RPC batch method %q", mcpMethodHdr, req.Method)
+				return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, reason)
+			}
+			if mcpNameHdr != "" {
+				if req.Method != "tools/call" {
+					reason := fmt.Sprintf("Mcp-Name header %q not permitted on batch method %q", mcpNameHdr, req.Method)
+					return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, reason)
+				}
+				tName, _, pErr := ParseToolCallParams(req.Params)
+				if pErr == nil && tName != mcpNameHdr {
+					reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC batch tool %q", mcpNameHdr, tName)
+					return ic.rejectHeaderMismatch(cctx, plan, nil, server, tName, sessStateForAudit, reason)
+				}
+			}
+		}
+	}
+
+	hasFlowRules := ic.mode == config.ModeEnforce && curEng != nil && cctx.Session != nil &&
+		curEng.HasFlowConstraints(cctx.AgentID, cctx.Session.AncestorAgentIDs(), cctx.Session.ParentAgentID(), cctx.Session.HasTaintedAncestor())
+	flowBatchCount := 0
 
 	for i, req := range reqs {
+		if ic.mode == config.ModeEnforce && !isBatch && mcpMethodHdr != "" && req.Method != mcpMethodHdr {
+			reason := fmt.Sprintf("Mcp-Method header %q != JSON-RPC method %q", mcpMethodHdr, req.Method)
+			deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, "", sessStateForAudit, reason)
+			if err != nil {
+				return nil, err
+			}
+			plan.DeniedByIndex[i] = deniedObj
+			continue
+		}
+		if ic.mode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && req.Method != "tools/call" {
+			reason := fmt.Sprintf("Mcp-Name header %q not permitted on method %q", mcpNameHdr, req.Method)
+			deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, "", sessStateForAudit, reason)
+			if err != nil {
+				return nil, err
+			}
+			plan.DeniedByIndex[i] = deniedObj
+			continue
+		}
 		switch req.Method {
 		case "tools/list":
 			plan.ExpectToolsList = true
@@ -204,6 +287,18 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				plan.ForwardedIndices = append(plan.ForwardedIndices, i)
 				continue
 			}
+			if !isBatch && plan.UpstreamToolName == "" {
+				plan.UpstreamToolName = toolName
+			}
+			if ic.mode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && toolName != mcpNameHdr {
+				reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC tool %q", mcpNameHdr, toolName)
+				deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, toolName, sessStateForAudit, reason)
+				if err != nil {
+					return nil, err
+				}
+				plan.DeniedByIndex[i] = deniedObj
+				continue
+			}
 
 			// Layer 0 Slice 2 pinning / Day-0 / list_changed check.
 			regDec := ic.reg.CheckToolCall(server, toolName, ic.mode)
@@ -215,6 +310,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					SessionID:       sessionID,
 					ParentSessionID: parentSessionID,
 					AgentID:         cctx.AgentID,
+					TraceID:         cctx.TraceID,
 					EventType:       "mcp_tools_call",
 					ServerName:      server,
 					ToolName:        toolName,
@@ -235,8 +331,8 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					ic.metrics.RecordDenyForAgent(cctx.AgentID, regDec.RuleID)
 					ic.metrics.ObserveLatency(time.Since(evalStart))
 				}
-				if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, regDec.EffectiveSink,
-					taint.StateClean, taint.StateClean, 0, "DENY_AND_STRIP", policy.LayerL0, regDec.RuleID, regDec.Reason,
+				if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, regDec.EffectiveSink,
+					sessStateForAudit, sessStateForAudit, 0, "DENY_AND_STRIP", policy.LayerL0, regDec.RuleID, regDec.Reason,
 					taint.TargetProvenanceResult{Status: taint.ProvenanceUnknown}); errors.Is(err, audit.ErrAuditBackpressure) {
 					ic.ReleaseInFlight(cctx.Session, plan)
 					return nil, err
@@ -246,14 +342,70 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				continue
 			}
 
-			// In enforce mode with Slice 3 engine wired: F10 JCS canonicalize, F06 barrier, 3-Layer policy, F10 approvals.
+			// In enforce mode with Slice 3 engine wired: F10 JCS canonicalize, flow slot lock, F06 barrier, 3-Layer policy, F10 approvals.
 			forwardedRaw := req.Raw
 			sources, effSink, sinkClasses, memOp, memNS := ic.resolveToolMetadata(curCfg, server, toolName, regDec)
+			flowSlotHeld := false
 
 			if ic.mode == config.ModeEnforce && curEng != nil && ic.dag != nil && cctx.Session != nil {
+				if hasFlowRules {
+					if flowBatchCount > 0 {
+						decID := audit.NewDecisionID()
+						if ic.metrics != nil {
+							ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0FlowTransition)
+						}
+						if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
+							sessStateForAudit, sessStateForAudit, 0, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0FlowTransition,
+							"BATCH_FLOW_CONCURRENCY_DENIED", taint.TargetProvenanceResult{Status: taint.ProvenanceUnknown}); errors.Is(err, audit.ErrAuditBackpressure) {
+							ic.ReleaseInFlight(cctx.Session, plan)
+							return nil, err
+						}
+						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+							"decision_id": decID,
+							"rule_id":     policy.RuleL0FlowTransition,
+							"rule_layer":  policy.LayerL0,
+							"reason":      "BATCH_FLOW_CONCURRENCY_DENIED",
+							"server":      server,
+							"tool":        toolName,
+						})
+						continue
+					}
+					if !cctx.Session.TryAcquireFlowSlot() {
+						decID := audit.NewDecisionID()
+						if ic.metrics != nil {
+							ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0FlowTransition)
+						}
+						if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
+							sessStateForAudit, sessStateForAudit, 0, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0FlowTransition,
+							"CONCURRENT_FLOW_TRANSITION_DENIED", taint.TargetProvenanceResult{Status: taint.ProvenanceUnknown}); errors.Is(err, audit.ErrAuditBackpressure) {
+							ic.ReleaseInFlight(cctx.Session, plan)
+							return nil, err
+						}
+						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+							"decision_id": decID,
+							"rule_id":     policy.RuleL0FlowTransition,
+							"rule_layer":  policy.LayerL0,
+							"reason":      "CONCURRENT_FLOW_TRANSITION_DENIED",
+							"server":      server,
+							"tool":        toolName,
+						})
+						continue
+					}
+					flowSlotHeld = true
+					flowBatchCount++
+				}
+
+				releaseFlowOnDeny := func() {
+					if flowSlotHeld {
+						cctx.Session.ReleaseFlowSlot()
+						flowSlotHeld = false
+					}
+				}
+
 				// 1. Extract optional _taintwall_approval_id and canonicalize remaining args per RFC 8785 JCS (F10).
 				approvalID, cleanedArgs, canonArgsBytes, canonArgsHash, canonErr := canonicalizeCallArgs(rawArgs, cctx.ApprovalHeader)
 				if canonErr != nil {
+					releaseFlowOnDeny()
 					if ic.metrics != nil {
 						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0RugPull)
 					}
@@ -265,12 +417,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				// 2. Atomic L0_CALL_BUDGET reservation under Session mutex (eliminates concurrent TOCTOU race).
 				maxCalls, maxRepeat := curEng.EffectiveCallBudgets(cctx.AgentID)
 				if okBudget, budgetReason := cctx.Session.TryReserveToolCall(server, toolName, maxCalls, maxRepeat); !okBudget {
+					releaseFlowOnDeny()
 					decID := audit.NewDecisionID()
 					if ic.metrics != nil {
 						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0CallBudget)
 						ic.metrics.ObserveLatency(time.Since(evalStart))
 					}
-					_ = ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
+					_ = ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 						cctx.Session.State(), cctx.Session.State(), 0, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0CallBudget, budgetReason,
 						taint.TargetProvenanceResult{Status: taint.ProvenanceUnknown})
 					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
@@ -323,6 +476,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					}
 				}
 
+				completedTools, lastSrv, lastTool := cctx.Session.FlowHistory()
 				pDec := curEng.EvalMCP(policy.EvalInput{
 					SessionState:          sessState,
 					EffectiveState:        effState,
@@ -331,6 +485,9 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					ParentAgentID:         parentAgentID,
 					AncestorAgentIDs:      ancestorAgentIDs,
 					ParentTainted:         parentTainted,
+					CompletedTools:        completedTools,
+					LastCompletedServer:   lastSrv,
+					LastCompletedTool:     lastTool,
 					Server:                server,
 					Tool:                  toolName,
 					TrustZone:             regDec.TrustZone,
@@ -348,11 +505,12 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 
 				switch pDec.Action {
 				case policy.ActionDeny:
+					releaseFlowOnDeny()
 					cctx.Session.ReleaseToolCall(server, toolName)
 					if ic.metrics != nil {
 						ic.metrics.RecordDenyForAgent(cctx.AgentID, pDec.RuleID)
 					}
-					if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
+					if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail, targetProv); errors.Is(err, audit.ErrAuditBackpressure) {
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
@@ -372,8 +530,9 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					if ic.metrics != nil {
 						ic.metrics.RecordRequireApprovalForAgent(cctx.AgentID)
 					}
-					if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
+					if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail, targetProv); errors.Is(err, audit.ErrAuditBackpressure) {
+						releaseFlowOnDeny()
 						cctx.Session.ReleaseToolCall(server, toolName)
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
@@ -386,6 +545,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 							if ic.approval.TryConsume(ctx, approvalID, sessionID, server, toolName, canonArgsHash) {
 								approved = true
 							} else {
+								releaseFlowOnDeny()
 								cctx.Session.ReleaseToolCall(server, toolName)
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 									"decision_id": decID,
@@ -400,6 +560,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 							// Phase 1: Sync Hold (default 25s) -> Phase 2: Async Ticket (-32002).
 							tkt, tErr := ic.approval.CreatePending(ctx, decID, sessionID, server, toolName, canonArgsHash)
 							if tErr != nil {
+								releaseFlowOnDeny()
 								cctx.Session.ReleaseToolCall(server, toolName)
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 									"decision_id": decID,
@@ -412,6 +573,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 							if decided && st == approval.StatusApproved {
 								approved = true
 							} else if decided && st == approval.StatusDenied {
+								releaseFlowOnDeny()
 								cctx.Session.ReleaseToolCall(server, toolName)
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 									"decision_id": decID,
@@ -424,6 +586,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 								continue
 							} else {
 								// Phase 2: Async Ticket (-32002 APPROVAL_REQUIRED).
+								releaseFlowOnDeny()
 								cctx.Session.ReleaseToolCall(server, toolName)
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodeApprovalRequired, "APPROVAL_REQUIRED", map[string]any{
 									"approval_id":         tkt.ApprovalID,
@@ -438,6 +601,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						}
 					}
 					if !approved {
+						releaseFlowOnDeny()
 						cctx.Session.ReleaseToolCall(server, toolName)
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 							"decision_id": decID,
@@ -451,8 +615,9 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					if ic.metrics != nil {
 						ic.metrics.RecordAllowForAgent(cctx.AgentID)
 					}
-					if err := ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
+					if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 						sessState, effState, barrierMs, pDec.Action.String(), pDec.RuleLayer, pDec.RuleID, pDec.Detail, targetProv); errors.Is(err, audit.ErrAuditBackpressure) {
+						releaseFlowOnDeny()
 						cctx.Session.ReleaseToolCall(server, toolName)
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
@@ -465,14 +630,16 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						sessionID, server, toolName, canonArgsBytes, effState.IsTainted(),
 					)
 					if dErr != nil {
+						releaseFlowOnDeny()
 						cctx.Session.ReleaseToolCall(server, toolName)
+						capDecID := audit.NewDecisionID()
 						if ic.metrics != nil {
 							ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0HandleCap)
 						}
-						_ = ic.emitDecision(cctx.Session, decID, server, toolName, regDec.TrustZone, effSink,
+						_ = ic.emitDecision(cctx.Session, capDecID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 							sessState, effState, barrierMs, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0HandleCap, "HANDLE_DEREF_DENIED", targetProv)
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "HANDLE_DEREF_DENIED", map[string]any{
-							"decision_id": decID,
+							"decision_id": capDecID,
 							"rule_id":     policy.RuleL0HandleCap,
 							"rule_layer":  policy.LayerL0,
 							"reason":      "HANDLE_DEREF_DENIED",
@@ -490,6 +657,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				if len(canonArgsBytes) > 0 {
 					rewritten, rwErr := replaceToolCallArguments(req.Raw, canonArgsBytes)
 					if rwErr != nil {
+						releaseFlowOnDeny()
 						cctx.Session.ReleaseToolCall(server, toolName)
 						if ic.metrics != nil {
 							ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0RugPull)
@@ -525,12 +693,14 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			}
 
 			plan.ActiveCalls = append(plan.ActiveCalls, ActiveToolCall{
+				IDKey:           normalizeIDKey(req.ID),
 				Server:          server,
 				ToolName:        toolName,
 				Sources:         sources,
 				MemoryOp:        memOp,
 				MemoryNamespace: memNS,
 				InFlightHandle:  inFlightHandle,
+				FlowSlotHeld:    flowSlotHeld,
 			})
 
 			forwardItems = append(forwardItems, forwardedRaw)
@@ -667,18 +837,33 @@ func (ic *Interceptor) FinalizeCallsWithVirtualization(ctx context.Context, sess
 		case "memory-read":
 			ic.dag.RecordMemoryRead(ctx, sess, ac.Server, ac.MemoryNamespace)
 		}
+		succeeded := false
+		if plan.IsBatch {
+			if ac.IDKey != "" {
+				succeeded = plan.CompletedByID[ac.IDKey]
+			}
+		} else {
+			succeeded = plan.SingleSucceeded
+		}
+		if succeeded {
+			ic.dag.RecordToolCompleted(ctx, sess, ac.Server, ac.ToolName)
+		}
 	}
 }
 
-// ReleaseInFlight unconditionally releases all F06 in-flight source handles on plan.
+// ReleaseInFlight unconditionally releases all F06 in-flight source handles and flow slots on plan.
 func (ic *Interceptor) ReleaseInFlight(sess *taint.Session, plan *RequestPlan) {
-	if ic.dag == nil || sess == nil || plan == nil {
+	if sess == nil || plan == nil {
 		return
 	}
 	for i := range plan.ActiveCalls {
-		if plan.ActiveCalls[i].InFlightHandle != 0 {
+		if ic.dag != nil && plan.ActiveCalls[i].InFlightHandle != 0 {
 			ic.dag.EndSource(sess, plan.ActiveCalls[i].InFlightHandle)
 			plan.ActiveCalls[i].InFlightHandle = 0
+		}
+		if plan.ActiveCalls[i].FlowSlotHeld {
+			sess.ReleaseFlowSlot()
+			plan.ActiveCalls[i].FlowSlotHeld = false
 		}
 	}
 }
@@ -723,7 +908,7 @@ func (ic *Interceptor) resolveToolMetadata(cfg config.Config, server, toolName s
 
 func (ic *Interceptor) emitDecision(
 	sess *taint.Session,
-	decID, server, toolName string,
+	decID, traceID, server, toolName string,
 	tz config.TrustZone,
 	effSink registry.SinkClass,
 	sessState, effState taint.State,
@@ -765,6 +950,7 @@ func (ic *Interceptor) emitDecision(
 		PolicyVersion:     polVer,
 		SessionID:         snap.SessionID,
 		AgentID:           snap.AgentID,
+		TraceID:           traceID,
 		Turn:              snap.Turn,
 		TimestampMs:       time.Now().UnixMilli(),
 		SessionState:      sessState.String(),
@@ -917,6 +1103,10 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 		if err != nil {
 			return nil, err
 		}
+		recordObjectCompletion(plan, out, false)
+		if mergeBatchDenied && plan != nil && plan.IsBatch && len(plan.DeniedByIndex) > 0 {
+			return mergeBatchResponses(plan, []json.RawMessage{out})
+		}
 		return out, nil
 
 	case '[':
@@ -935,6 +1125,7 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 			if err != nil {
 				return nil, err
 			}
+			recordObjectCompletion(plan, out, true)
 			processed[i] = out
 			if changed {
 				modified = true
@@ -942,27 +1133,7 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 		}
 
 		if mergeBatchDenied && plan != nil && plan.IsBatch && len(plan.DeniedByIndex) > 0 {
-			merged := make([]json.RawMessage, 0, plan.TotalItems)
-			upIdx := 0
-			for origIdx := 0; origIdx < plan.TotalItems; origIdx++ {
-				if denied, ok := plan.DeniedByIndex[origIdx]; ok {
-					merged = append(merged, denied)
-					continue
-				}
-				if upIdx < len(processed) {
-					merged = append(merged, processed[upIdx])
-					upIdx++
-				}
-			}
-			for upIdx < len(processed) {
-				merged = append(merged, processed[upIdx])
-				upIdx++
-			}
-			b, err := json.Marshal(merged)
-			if err != nil {
-				return nil, err
-			}
-			return b, nil
+			return mergeBatchResponses(plan, processed)
 		}
 
 		if !modified {
@@ -977,6 +1148,26 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 	default:
 		return respBody, nil
 	}
+}
+
+func mergeBatchResponses(plan *RequestPlan, processed []json.RawMessage) ([]byte, error) {
+	merged := make([]json.RawMessage, 0, plan.TotalItems)
+	upIdx := 0
+	for origIdx := 0; origIdx < plan.TotalItems; origIdx++ {
+		if denied, ok := plan.DeniedByIndex[origIdx]; ok {
+			merged = append(merged, denied)
+			continue
+		}
+		if upIdx < len(processed) {
+			merged = append(merged, processed[upIdx])
+			upIdx++
+		}
+	}
+	for upIdx < len(processed) {
+		merged = append(merged, processed[upIdx])
+		upIdx++
+	}
+	return json.Marshal(merged)
 }
 
 func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionID, parentSessionID, server string, raw []byte) ([]byte, bool, error) {
@@ -1213,4 +1404,77 @@ func hasUndeclaredRoutingKey(args map[string]any, reg *registry.Registry, server
 		}
 	}
 	return false
+}
+
+func sessionStateOrClean(sess *taint.Session) taint.State {
+	if sess == nil {
+		return taint.StateClean
+	}
+	return sess.State()
+}
+
+func (ic *Interceptor) rejectHeaderMismatch(cctx CallContext, plan *RequestPlan, id json.RawMessage, server, tool string, st taint.State, reason string) (*RequestPlan, error) {
+	decID := audit.NewDecisionID()
+	if ic.metrics != nil {
+		ic.metrics.RecordDenyForAgent(cctx.AgentID, "MCP_HEADER_MISMATCH")
+	}
+	if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, tool, config.TrustZoneThirdParty,
+		registry.SinkExternalEgress, st, st, 0,
+		"DENY_AND_STRIP", policy.LayerL0, "MCP_HEADER_MISMATCH", reason,
+		taint.TargetProvenanceResult{Status: taint.ProvenanceNA}); errors.Is(err, audit.ErrAuditBackpressure) {
+		ic.ReleaseInFlight(cctx.Session, plan)
+		return nil, err
+	}
+	plan.ShortCircuitBody = BuildErrorObject(id, -32600, "MCP_HEADER_MISMATCH",
+		"MCP_HEADER_MISMATCH", reason, server, tool)
+	return plan, nil
+}
+
+func (ic *Interceptor) rejectHeaderMismatchItem(cctx CallContext, plan *RequestPlan, id json.RawMessage, server, tool string, st taint.State, reason string) (json.RawMessage, error) {
+	decID := audit.NewDecisionID()
+	if ic.metrics != nil {
+		ic.metrics.RecordDenyForAgent(cctx.AgentID, "MCP_HEADER_MISMATCH")
+	}
+	if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, tool, config.TrustZoneThirdParty,
+		registry.SinkExternalEgress, st, st, 0,
+		"DENY_AND_STRIP", policy.LayerL0, "MCP_HEADER_MISMATCH", reason,
+		taint.TargetProvenanceResult{Status: taint.ProvenanceNA}); errors.Is(err, audit.ErrAuditBackpressure) {
+		ic.ReleaseInFlight(cctx.Session, plan)
+		return nil, err
+	}
+	return BuildErrorObject(id, -32600, "MCP_HEADER_MISMATCH",
+		"MCP_HEADER_MISMATCH", reason, server, tool), nil
+}
+
+func recordObjectCompletion(plan *RequestPlan, raw []byte, isBatchItem bool) {
+	if plan == nil || len(raw) == 0 {
+		return
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	if errRaw, hasErr := env["error"]; hasErr && len(bytes.TrimSpace(errRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(errRaw), []byte("null")) {
+		return
+	}
+	resRaw, hasRes := env["result"]
+	if !hasRes || len(bytes.TrimSpace(resRaw)) == 0 || bytes.Equal(bytes.TrimSpace(resRaw), []byte("null")) {
+		return
+	}
+	var resObj struct {
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(resRaw, &resObj); err == nil && resObj.IsError {
+		return
+	}
+	idKey := normalizeIDKey(env["id"])
+	if plan.CompletedByID == nil {
+		plan.CompletedByID = make(map[string]bool)
+	}
+	if idKey != "" {
+		plan.CompletedByID[idKey] = true
+	}
+	if !plan.IsBatch && !isBatchItem {
+		plan.SingleSucceeded = true
+	}
 }

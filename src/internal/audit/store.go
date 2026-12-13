@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS observed_events (
     session_id                TEXT NOT NULL,
     parent_session_id         TEXT NOT NULL DEFAULT '',
     agent_id                  TEXT NOT NULL DEFAULT '',
+    trace_id                  TEXT NOT NULL DEFAULT '',
     seq                       INTEGER NOT NULL DEFAULT 0,
     ts_ms                     INTEGER NOT NULL,
     event_type                TEXT NOT NULL,
@@ -68,6 +69,9 @@ CREATE TABLE IF NOT EXISTS session_states (
     ancestor_agent_ids_json TEXT NOT NULL DEFAULT '[]',
     total_tool_calls        INTEGER NOT NULL DEFAULT 0,
     tool_counts_json        TEXT NOT NULL DEFAULT '{}',
+    completed_tools_json    TEXT NOT NULL DEFAULT '[]',
+    last_completed_server   TEXT NOT NULL DEFAULT '',
+    last_completed_tool     TEXT NOT NULL DEFAULT '',
     state_mask              INTEGER NOT NULL DEFAULT 0,
     updated_at              INTEGER NOT NULL
 );
@@ -84,6 +88,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     decision_id           TEXT PRIMARY KEY,
     session_id            TEXT NOT NULL,
     agent_id              TEXT NOT NULL DEFAULT '',
+    trace_id              TEXT NOT NULL DEFAULT '',
+    seq                   INTEGER NOT NULL DEFAULT 0,
+    prev_hash             TEXT NOT NULL DEFAULT '',
+    entry_hash            TEXT NOT NULL DEFAULT '',
     ts_ms                 INTEGER NOT NULL,
     turn                  INTEGER NOT NULL DEFAULT 0,
     action                TEXT NOT NULL,
@@ -96,6 +104,8 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_session ON decisions(session_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_decisions_agent ON decisions(agent_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_decisions_seq ON decisions(seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_seq_unique ON decisions(seq) WHERE seq > 0;
 
 CREATE TABLE IF NOT EXISTS approvals (
     approval_id         TEXT PRIMARY KEY,
@@ -106,6 +116,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     status              TEXT NOT NULL,
     expires_at          INTEGER NOT NULL,
     consumed_at         INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS killed_entities (
+    entity_type  TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    reason       TEXT NOT NULL DEFAULT '',
+    killed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
 );
 `
 
@@ -129,6 +147,7 @@ type ObservedEvent struct {
 	SessionID          string
 	ParentSessionID    string
 	AgentID            string
+	TraceID            string
 	Seq                int64
 	TimestampMs        int64
 	EventType          string // e.g., mcp_tools_list, mcp_tools_call, llm_tools_declared
@@ -193,11 +212,19 @@ func Open(dbPath string) (*Store, error) {
 	}
 	for _, colSpec := range [][3]string{
 		{"observed_events", "agent_id", "TEXT NOT NULL DEFAULT ''"},
+		{"observed_events", "trace_id", "TEXT NOT NULL DEFAULT ''"},
 		{"decisions", "agent_id", "TEXT NOT NULL DEFAULT ''"},
+		{"decisions", "trace_id", "TEXT NOT NULL DEFAULT ''"},
+		{"decisions", "seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"decisions", "prev_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"decisions", "entry_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "agent_id", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "ancestor_agent_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"session_states", "total_tool_calls", "INTEGER NOT NULL DEFAULT 0"},
 		{"session_states", "tool_counts_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"session_states", "completed_tools_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"session_states", "last_completed_server", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "last_completed_tool", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {
 			_ = db.Close()
@@ -205,6 +232,8 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_decisions_agent ON decisions(agent_id, ts_ms)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_decisions_seq ON decisions(seq)`)
+	_, _ = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_seq_unique ON decisions(seq) WHERE seq > 0`)
 
 	return &Store{
 		db:     db,
@@ -351,14 +380,15 @@ func (s *Store) RecordObservedEvent(ctx context.Context, ev ObservedEvent) error
 
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO observed_events (
-    session_id, parent_session_id, agent_id, seq, ts_ms, event_type,
+    session_id, parent_session_id, agent_id, trace_id, seq, ts_ms, event_type,
     server_name, tool_name, llm_tool_name, schema_sha256, args_sha256,
     arg_keys_json, matched_secret_rules_json, egress_hosts_json, had_output_exfil
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		ev.SessionID,
 		ev.ParentSessionID,
 		ev.AgentID,
+		ev.TraceID,
 		seq,
 		tsMs,
 		ev.EventType,
@@ -384,7 +414,7 @@ func (s *Store) ListObservedEvents(ctx context.Context) ([]ObservedEvent, error)
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, session_id, parent_session_id, agent_id, seq, ts_ms, event_type,
+SELECT id, session_id, parent_session_id, agent_id, trace_id, seq, ts_ms, event_type,
        server_name, tool_name, llm_tool_name, schema_sha256, args_sha256,
        arg_keys_json, matched_secret_rules_json, egress_hosts_json, had_output_exfil
 FROM observed_events
@@ -400,7 +430,7 @@ ORDER BY ts_ms ASC, id ASC`)
 		var keysRaw, secretsRaw, hostsRaw string
 		var hadExfil int
 		if err := rows.Scan(
-			&ev.ID, &ev.SessionID, &ev.ParentSessionID, &ev.AgentID, &ev.Seq, &ev.TimestampMs, &ev.EventType,
+			&ev.ID, &ev.SessionID, &ev.ParentSessionID, &ev.AgentID, &ev.TraceID, &ev.Seq, &ev.TimestampMs, &ev.EventType,
 			&ev.ServerName, &ev.ToolName, &ev.LLMToolName, &ev.SchemaSHA256, &ev.ArgsSHA256,
 			&keysRaw, &secretsRaw, &hostsRaw, &hadExfil,
 		); err != nil {

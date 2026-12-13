@@ -5,16 +5,16 @@
 ---
 
 ## 1. One-Line Pitch
-A self-hosted, single-binary **Go LLM + MCP Taint Firewall** (Reverse Proxy) that brings FIDES/CaMeL-grade Information-Flow Control to **unmodified AI agents** with 1 env var—using deterministic taint tracking, Opaque Handle Virtualization, and dual tool-stripping in under 2ms.
+A self-hosted, single-binary **Cross-Cloud Runtime Execution-Flow & Information-Flow Control Plane** (Go reverse proxy, `<2ms`) that deploys inside your VPC as a common gateway on Day 1 (and scales to per-agent K8s native sidecars) to stop prompt-injection data exfiltration, enforce deterministic tool-flow transitions, virtualize secrets into wire handles (`«sec:h1»`), and emit EU AI Act Art. 12 tamper-evident audit trails—with zero agent SDK rewrites.
 
 ## 2. Locked Product & GTM Decisions (Roundtable Verdict)
 
 | Decision | Locked Choice |
 |---|---|
-| **Architecture Path** | **Path 1: Explicit Reverse Proxy** (LLM + Remote MCP HTTP/SSE) — zero MITM, zero IDE TLS-pinning hacks, zero ambient local-shell bypasses. |
-| **Distribution Motion** | **Bottom-Up Builder PLG:** 2-minute local/staging OSS binary (`OPENAI_BASE_URL` + MCP URL swap) + public **AgentDojo & MCPTox** benchmark proof. |
-| **Target Buyer** | AI Platform / AppSec / Staff Engineers shipping custom production agents (LangGraph, OpenAI/Anthropic SDKs, internal/customer-facing MCP agents). |
-| **Core Defensible Moat** | 1. **Opaque Handle Virtualization (`«sec:h1»`)** on the wire (LLM never sees raw secrets; defeats paraphrase/encoding exfil & solves label creep).<br>2. **Dual Enforcement:** Block tainted MCP calls **and** strip disallowed tools from the next LLM call.<br>3. **Observe → Propose Mode:** Auto-pins tool hashes & drafts least-privilege scopes.<br>4. **Taint-Gated Credential Brokering (Mode B):** Agent never holds real upstream keys. |
+| **Deployment Topology** | **Cross-Cloud BYOC VPC (AWS/Azure/GCP/On-Prem) Single Binary:** Starts as one common HTTP/SSE reverse proxy (Day-1 URL swap) and scales into Kubernetes native sidecars (`127.0.0.1` + Mode B token swap)—zero MITM, zero Root CA hacks. |
+| **Distribution Motion** | **15-Minute Shadow-Mode Wedge + Builder PLG:** Zero-block `observe` -> `propose` + static HTML/SVG **Toxic-Flow & Compliance Report**, plus public **AgentDojo & MCPTox** benchmark proof. |
+| **Target Buyer** | AI Platform / AppSec / Staff Engineers shipping multi-cloud production agents (LangGraph, OpenAI/Anthropic SDKs, FastMCP) and CISOs requiring runtime enforcement & EU AI Act Art. 12 audit proof. |
+| **Core Defensible Moat** | 1. **Opaque Handle Virtualization (`«sec:h1»`)** on the wire (LLM never sees raw secrets; defeats paraphrase/encoding exfil & solves label creep).<br>2. **Dual Enforcement + Deterministic Flow Transitions:** Block tainted/out-of-order MCP calls (`L0_FLOW_TRANSITION`) **and** strip disallowed tools from the next LLM call.<br>3. **Observe → Propose + Toxic-Flow Report:** Auto-pins tool hashes (`Mcp-Method`/`Mcp-Name` verified), drafts least-privilege scopes, and renders 15-min static SVG DAGs.<br>4. **One-Click Kill Switch + EU AI Act Art. 12 Audit:** Instant session/agent revocation + SHA-256 hash-chained SQLite logs + async OTLP (`traceparent`) + OWASP `ASI01–10` tags. |
 | **Policy UX** | User-selectable **Easy / Medium (Default) / Hard** strictness presets over a formal 4-state taint lattice ([001-taint-lattice-and-presets.md](../architecture/ifc/001-taint-lattice-and-presets.md)). |
 | **Monetization** | Open-core single-binary proxy → Paid Team/Enterprise Control Plane (Mode B Vault Credential Brokering, Out-of-Band Slack/Webhook Approvals, Ed25519 Signed Decision-Reason Audit Graphs, Fleet Drift Alerts). |
 | **Tech Stack (v1)** | **Go** (single static binary, stdlib `net/http` ReverseProxy + SSE streaming, official `cel-go`, SQLite/Postgres audit store). |
@@ -29,7 +29,7 @@ A self-hosted, single-binary **Go LLM + MCP Taint Firewall** (Reverse Proxy) tha
 - **No MITM / Forward Proxy / Root CA** (future v2 ingress adapter only if demanded).
 - **No local IDE `stdio` enforcement** (avoid OS/IDE/MDM support trap and ambient `bash` bypasses).
 - **No LLM-as-a-Judge in v1 hot path** (hook reserved for Tier 3 residual in v2).
-- **No heavy enterprise web UI / SCIM / SIEM** in v1 (CLI + local API + structured audit log first).
+- **No interactive web UI / SCIM** in v1 (CLI + loopback API + static self-contained HTML/SVG reports + OTLP/SQLite first).
 
 ## 5. Phased Execution Plan
 ```text

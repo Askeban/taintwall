@@ -82,8 +82,10 @@ type DecisionRecord struct {
 	PolicyVersion           string               `json:"policy_version,omitempty"`
 	SessionID               string               `json:"session_id"`
 	AgentID                 string               `json:"agent_id,omitempty"`
+	TraceID                 string               `json:"trace_id,omitempty"`
 	Turn                    int                  `json:"turn"`
 	TimestampMs             int64                `json:"ts_ms"`
+	LatencyUS               int64                `json:"latency_us,omitempty"`
 	SessionState            string               `json:"session_state,omitempty"`
 	EffectiveState          string               `json:"effective_state,omitempty"`
 	InFlightBarrierMs       int64                `json:"in_flight_barrier_ms,omitempty"`
@@ -92,6 +94,7 @@ type DecisionRecord struct {
 	Action                  string               `json:"action"`
 	RuleLayer               string               `json:"rule_layer"`
 	RuleID                  string               `json:"rule_id"`
+	OWASPASI                []string             `json:"owasp_asi,omitempty"`
 	Detail                  string               `json:"detail,omitempty"`
 	TrifectaLegs            TrifectaLegs         `json:"trifecta_legs"`
 	PrivilegeReductionRatio float64              `json:"privilege_reduction_ratio"`
@@ -102,6 +105,9 @@ type DecisionRecord struct {
 	HijackConfidence        string               `json:"hijack_confidence"`
 	TaintedAncestors        []taint.AncestorNode `json:"tainted_ancestors,omitempty"`
 	AuditGap                *AuditGapInfo        `json:"audit_gap,omitempty"`
+	Seq                     int64                `json:"seq,omitempty"`
+	PrevHash                string               `json:"prev_hash,omitempty"`
+	EntryHash               string               `json:"entry_hash,omitempty"`
 }
 
 // NewDecisionID generates a compact unique decision identifier ("dec_<16-hex>").
@@ -118,6 +124,9 @@ type RingBuffer struct {
 	store    *Store
 	metrics  *Metrics
 	overflow config.AuditOverflowPolicy
+
+	otelMu  sync.RWMutex
+	otelExp *OTELExporter
 
 	gapMu         sync.Mutex
 	gapDropped    uint64
@@ -159,22 +168,40 @@ func NewRingBuffer(capacity int, overflow config.AuditOverflowPolicy, store *Sto
 	return rb
 }
 
+// SetOTELExporter attaches (or replaces) the asynchronous OTLP trace exporter.
+func (rb *RingBuffer) SetOTELExporter(exp *OTELExporter) {
+	if rb == nil {
+		return
+	}
+	rb.otelMu.Lock()
+	rb.otelExp = exp
+	rb.otelMu.Unlock()
+}
+
 // Enqueue pushes a DecisionRecord into the bounded ring buffer.
 // Under `audit_overflow: block`, returns ErrAuditBackpressure if full.
 // Under `audit_overflow: drop_warn`, drops the record, increments audit_dropped_events,
 // and triggers an immediate AUDIT_GAP_DETECTED tombstone on the next available slot.
 func (rb *RingBuffer) Enqueue(rec DecisionRecord) error {
+	select {
+	case <-rb.stopCh:
+		return nil
+	default:
+	}
 	if rec.DecisionID == "" {
 		rec.DecisionID = NewDecisionID()
 	}
 	if rec.SpecVersion == "" {
-		rec.SpecVersion = "ifc-001@v0.2"
+		rec.SpecVersion = "ifc-001@v0.3"
 	}
 	if rec.TimestampMs == 0 {
 		rec.TimestampMs = time.Now().UnixMilli()
 	}
 	if rec.TargetArgProvenance.Status == "" {
 		rec.TargetArgProvenance.Status = "N/A"
+	}
+	if len(rec.OWASPASI) == 0 && rec.RuleID != "" {
+		rec.OWASPASI = OWASPForRule(rec.RuleID)
 	}
 
 	select {
@@ -237,6 +264,12 @@ func (rb *RingBuffer) Close() {
 	rb.stopOnce.Do(func() {
 		close(rb.stopCh)
 		<-rb.doneCh
+		rb.otelMu.RLock()
+		exp := rb.otelExp
+		rb.otelMu.RUnlock()
+		if exp != nil {
+			exp.Close()
+		}
 	})
 }
 
@@ -278,7 +311,7 @@ func (rb *RingBuffer) flushPendingGap() {
 	}
 	tombstone := DecisionRecord{
 		DecisionID:          NewDecisionID(),
-		SpecVersion:         "ifc-001@v0.2",
+		SpecVersion:         "ifc-001@v0.3",
 		SessionID:           "_system",
 		TimestampMs:         time.Now().UnixMilli(),
 		Action:              "AUDIT_GAP_DETECTED",
@@ -303,6 +336,28 @@ func (rb *RingBuffer) persist(rec DecisionRecord) {
 	rb.recentMu.Unlock()
 
 	if rb.store != nil {
-		_ = rb.store.InsertDecision(context.Background(), rec)
+		if err := rb.store.InsertDecision(context.Background(), rec); err != nil {
+			rb.metrics.IncAuditDropped()
+			if rec.RuleID != "AUDIT_GAP_DETECTED" {
+				now := time.Now().UnixMilli()
+				rb.gapMu.Lock()
+				if rb.gapDropped == 0 {
+					rb.gapStartMs = now
+				}
+				rb.gapDropped++
+				rb.gapEndMs = now
+				rb.gapMu.Unlock()
+				select {
+				case rb.notifyGapCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+	rb.otelMu.RLock()
+	exp := rb.otelExp
+	rb.otelMu.RUnlock()
+	if exp != nil {
+		exp.Enqueue(rec)
 	}
 }

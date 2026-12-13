@@ -43,10 +43,12 @@ type PolicySummary struct {
 }
 
 type agentScopePatch struct {
-	AllowTools         *[]string `yaml:"allow_tools"`
-	DenyTools          *[]string `yaml:"deny_tools"`
-	MaxCallsPerSession *int      `yaml:"max_calls_per_session"`
-	MaxRepeatToolCalls *int      `yaml:"max_repeat_tool_calls"`
+	AllowTools         *[]string            `yaml:"allow_tools"`
+	DenyTools          *[]string            `yaml:"deny_tools"`
+	MaxCallsPerSession *int                 `yaml:"max_calls_per_session"`
+	MaxRepeatToolCalls *int                 `yaml:"max_repeat_tool_calls"`
+	RequiresPrior      *map[string][]string `yaml:"requires_prior"`
+	AllowedTransitions *map[string][]string `yaml:"allowed_transitions"`
 }
 
 // policyPatch represents a partial YAML/JSON policy update for mode=merge.
@@ -92,6 +94,8 @@ func (p *Proxy) PolicySummary() PolicySummary {
 				DenyTools:          append([]string(nil), v.DenyTools...),
 				MaxCallsPerSession: v.MaxCallsPerSession,
 				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
+				RequiresPrior:      cloneStringSliceMap(v.RequiresPrior),
+				AllowedTransitions: cloneStringSliceMap(v.AllowedTransitions),
 			}
 		}
 	}
@@ -181,6 +185,12 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 				if sp.MaxRepeatToolCalls != nil {
 					mergedAgent.MaxRepeatToolCalls = *sp.MaxRepeatToolCalls
 				}
+				if sp.RequiresPrior != nil {
+					mergedAgent.RequiresPrior = cloneStringSliceMap(*sp.RequiresPrior)
+				}
+				if sp.AllowedTransitions != nil {
+					mergedAgent.AllowedTransitions = cloneStringSliceMap(*sp.AllowedTransitions)
+				}
 				nextCfg.Agents[aid] = mergedAgent
 			}
 		}
@@ -237,6 +247,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 		parsed.APIListen = curCfg.APIListen
 		parsed.APIToken = curCfg.APIToken
 		parsed.DBPath = curCfg.DBPath
+		parsed.OtelEndpoint = curCfg.OtelEndpoint
 		parsed.Mode = curCfg.Mode
 		parsed.AllowIPFallback = curCfg.AllowIPFallback
 		parsed.MaxBodyBytes = curCfg.MaxBodyBytes
@@ -313,6 +324,8 @@ func clonePolicyConfig(c config.Config) config.Config {
 				DenyTools:          append([]string(nil), v.DenyTools...),
 				MaxCallsPerSession: v.MaxCallsPerSession,
 				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
+				RequiresPrior:      cloneStringSliceMap(v.RequiresPrior),
+				AllowedTransitions: cloneStringSliceMap(v.AllowedTransitions),
 			}
 		}
 	}
@@ -351,4 +364,15 @@ func clonePolicyConfig(c config.Config) config.Config {
 		}
 	}
 	return cp
+}
+
+func cloneStringSliceMap(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for k, vals := range src {
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
 }

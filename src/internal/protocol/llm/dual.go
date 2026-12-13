@@ -89,10 +89,13 @@ func EnforceToolsSplice(
 		var parentAgentID string
 		var ancestorAgentIDs []string
 		var parentTainted bool
+		var completedTools map[string]struct{}
+		var lastSrv, lastTool string
 		if sess != nil {
 			parentAgentID = sess.ParentAgentID()
 			ancestorAgentIDs = sess.AncestorAgentIDs()
 			parentTainted = sess.HasTaintedAncestor()
+			completedTools, lastSrv, lastTool = sess.FlowHistory()
 		}
 
 		var dec policy.Decision
@@ -109,23 +112,26 @@ func EnforceToolsSplice(
 			unpinnedOrDrift, day0Poisoned := reg.ToolLayer0Status(bound.ServerName, bound.ToolName)
 
 			dec = eng.EvalLLM(policy.EvalInput{
-				SessionState:     effectiveState,
-				EffectiveState:   effectiveState,
-				Preset:           cfg.Preset,
-				AgentID:          agentID,
-				ParentAgentID:    parentAgentID,
-				AncestorAgentIDs: ancestorAgentIDs,
-				ParentTainted:    parentTainted,
-				Server:           bound.ServerName,
-				Tool:             bound.ToolName,
-				TrustZone:        tz,
-				EffectiveSink:    effSink,
-				SinkClasses:      sinkClasses,
-				UnpinnedOrDrift:  unpinnedOrDrift,
-				Day0Poisoned:     day0Poisoned,
+				SessionState:        effectiveState,
+				EffectiveState:      effectiveState,
+				Preset:              cfg.Preset,
+				AgentID:             agentID,
+				ParentAgentID:       parentAgentID,
+				AncestorAgentIDs:    ancestorAgentIDs,
+				ParentTainted:       parentTainted,
+				CompletedTools:      completedTools,
+				LastCompletedServer: lastSrv,
+				LastCompletedTool:   lastTool,
+				Server:              bound.ServerName,
+				Tool:                bound.ToolName,
+				TrustZone:           tz,
+				EffectiveSink:       effSink,
+				SinkClasses:         sinkClasses,
+				UnpinnedOrDrift:     unpinnedOrDrift,
+				Day0Poisoned:        day0Poisoned,
 			})
 		} else {
-			// Check agent scope allowlist / default_agent_policy: deny / sub-agent escalation even on unbound LLM tool names.
+			// Check agent scope allowlist / default_agent_policy: deny / sub-agent escalation / flow transitions even on unbound LLM tool names.
 			checkAgent := agentID
 			if checkAgent == "" {
 				checkAgent = "default"
@@ -134,18 +140,21 @@ func EnforceToolsSplice(
 			hasAncestor := parentTainted && (parentAgentID != "" || len(ancestorAgentIDs) > 0)
 			if hasAgentCfg || strings.EqualFold(cfg.DefaultAgentPolicy, "deny") || hasAncestor {
 				scopeDec := eng.EvalLLM(policy.EvalInput{
-					SessionState:     effectiveState,
-					EffectiveState:   effectiveState,
-					Preset:           cfg.Preset,
-					AgentID:          checkAgent,
-					ParentAgentID:    parentAgentID,
-					AncestorAgentIDs: ancestorAgentIDs,
-					ParentTainted:    parentTainted,
-					Tool:             spec.Name,
-					TrustZone:        config.TrustZoneInternal,
-					EffectiveSink:    registry.SinkReadOnly,
+					SessionState:        effectiveState,
+					EffectiveState:      effectiveState,
+					Preset:              cfg.Preset,
+					AgentID:             checkAgent,
+					ParentAgentID:       parentAgentID,
+					AncestorAgentIDs:    ancestorAgentIDs,
+					ParentTainted:       parentTainted,
+					CompletedTools:      completedTools,
+					LastCompletedServer: lastSrv,
+					LastCompletedTool:   lastTool,
+					Tool:                spec.Name,
+					TrustZone:           config.TrustZoneInternal,
+					EffectiveSink:       registry.SinkReadOnly,
 				})
-				if scopeDec.RuleID == policy.RuleL0AgentScope {
+				if scopeDec.RuleID == policy.RuleL0AgentScope || scopeDec.RuleID == policy.RuleL0FlowTransition {
 					dec = scopeDec
 				}
 			}

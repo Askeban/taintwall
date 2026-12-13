@@ -23,9 +23,10 @@ import (
 	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/propose"
+	"github.com/sec-company/taintwall/internal/report"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -53,6 +54,14 @@ func main() {
 	case "policy":
 		if err := runPolicy(os.Args[2:]); err != nil {
 			log.Fatalf("taintwall policy: %v", err)
+		}
+	case "kill":
+		if err := runKill(os.Args[2:]); err != nil {
+			log.Fatalf("taintwall kill: %v", err)
+		}
+	case "report":
+		if err := runReport(os.Args[2:]); err != nil {
+			log.Fatalf("taintwall report: %v", err)
 		}
 	case "demo":
 		if err := runDemo(); err != nil {
@@ -249,10 +258,43 @@ func runAudit(args []string) error {
 	limitFlag := fs.Int("limit", 20, "max decisions to display")
 	approveID := fs.String("approve", "", "out-of-band approve a pending approval_id")
 	denyID := fs.String("deny", "", "out-of-band deny a pending approval_id")
+	verifyFlag := fs.Bool("verify", false, "verify SHA-256 hash-chain integrity of persisted decisions")
 	apiURL := fs.String("api", "", "optional loopback API base URL (e.g. http://127.0.0.1:8081)")
 	tokenFlag := fs.String("token", "", "bearer token for loopback approval API (or TAINTWALL_API_TOKEN)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *verifyFlag {
+		if err := ensureExistingFile(*dbPath); err != nil {
+			return err
+		}
+		store, err := audit.Open(*dbPath)
+		if err != nil {
+			return fmt.Errorf("open db %q: %w", *dbPath, err)
+		}
+		defer func() { _ = store.Close() }()
+		res, err := store.VerifyDecisionChain(context.Background())
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(res); err != nil {
+				return err
+			}
+		} else if res.Valid {
+			fmt.Printf("AUDIT CHAIN VALID: %d chained rows (%d legacy), head=%s\n",
+				res.ChainedRows, res.LegacyRows, res.HeadHash)
+		} else {
+			fmt.Fprintf(os.Stderr, "AUDIT CHAIN TAMPERED: seq=%d decision_id=%s reason=%s\n",
+				res.BrokenSeq, res.BrokenDecisionID, res.Reason)
+		}
+		if !res.Valid {
+			return fmt.Errorf("decision hash chain integrity check failed: %s", res.Reason)
+		}
+		return nil
 	}
 
 	// Out-of-band approval / denial mode.
@@ -379,6 +421,14 @@ func renderDecisionASCII(rec audit.DecisionRecord) string {
 
 	fmt.Fprintf(&b, "SESSION %s | decision=%s | state=%s | trifecta_legs=%d/3 (%s)\n",
 		rec.SessionID, rec.DecisionID, rec.EffectiveState, rec.TrifectaLegs.Count, legsStr)
+	if rec.TraceID != "" || len(rec.OWASPASI) > 0 || rec.Seq > 0 {
+		hashPreview := rec.EntryHash
+		if len(hashPreview) > 12 {
+			hashPreview = hashPreview[:12]
+		}
+		fmt.Fprintf(&b, "COMPLIANCE: seq=%d owasp=%v trace=%s hash=%s\n",
+			rec.Seq, rec.OWASPASI, rec.TraceID, hashPreview)
+	}
 	fmt.Fprintf(&b, "PRR: %.1f%% (%d/%d tools stripped)\n",
 		rec.PrivilegeReductionRatio*100.0, rec.StrippedTools.Stripped, rec.StrippedTools.Total)
 	if rec.InjectionPoint != nil {
@@ -462,15 +512,165 @@ func runPolicy(args []string) error {
 	return nil
 }
 
+func runKill(args []string) error {
+	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
+	sessionID := fs.String("session", "", "session_id to immediately revoke")
+	agentID := fs.String("agent", "", "agent_id to immediately revoke")
+	reason := fs.String("reason", "emergency operator kill switch", "reason recorded in immutable audit trail")
+	apiURL := fs.String("api", "http://"+config.DefaultAPIListen, "local API base URL (set empty with --db for offline kill)")
+	tokenFlag := fs.String("token", "", "bearer token for admin API (or TAINTWALL_API_TOKEN)")
+	dbPath := fs.String("db", "", "optional SQLite DB path when killing offline with --api=\"\"")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sid := strings.TrimSpace(*sessionID)
+	aid := strings.TrimSpace(*agentID)
+	if sid == "" && aid == "" {
+		return fmt.Errorf("--session or --agent is required")
+	}
+
+	if strings.TrimSpace(*apiURL) == "" {
+		if strings.TrimSpace(*dbPath) == "" {
+			*dbPath = config.DefaultDBPath
+		}
+		store, err := audit.Open(*dbPath)
+		if err != nil {
+			return fmt.Errorf("open db %q: %w", *dbPath, err)
+		}
+		defer func() { _ = store.Close() }()
+		nowMs := time.Now().UnixMilli()
+		if sid != "" {
+			if err := store.SaveKill(context.Background(), "session", sid, *reason, nowMs); err != nil {
+				return err
+			}
+			_ = store.CancelSessionApprovals(context.Background(), sid)
+		}
+		if aid != "" {
+			if err := store.SaveKill(context.Background(), "agent", aid, *reason, nowMs); err != nil {
+				return err
+			}
+			if sids, err := store.ListSessionsByAgent(context.Background(), aid); err == nil {
+				for _, s := range sids {
+					_ = store.CancelSessionApprovals(context.Background(), s)
+				}
+			}
+		}
+		if err := store.InsertDecision(context.Background(), audit.DecisionRecord{
+			DecisionID:          audit.NewDecisionID(),
+			SpecVersion:         "ifc-001@v0.3",
+			SessionID:           sid,
+			AgentID:             aid,
+			TimestampMs:         nowMs,
+			Action:              "KILL_SWITCH",
+			RuleLayer:           "L0_INVARIANT",
+			RuleID:              "L0_SESSION_KILLED",
+			Detail:              *reason,
+			TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("killed offline (db=%s session=%q agent=%q)\n", *dbPath, sid, aid)
+		return nil
+	}
+	if strings.TrimSpace(*dbPath) != "" {
+		return fmt.Errorf("--db cannot be combined with live --api mode (use --api=\"\" --db %s for offline kill)", *dbPath)
+	}
+
+	tok := strings.TrimSpace(*tokenFlag)
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("TAINTWALL_API_TOKEN"))
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"session_id": sid,
+		"agent_id":   aid,
+		"reason":     *reason,
+	})
+	endpoint := strings.TrimRight(*apiURL, "/") + "/api/v1/kill"
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("kill API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Println(strings.TrimSpace(string(body)))
+	return nil
+}
+
+func runReport(args []string) error {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	dbPath := fs.String("db", config.DefaultDBPath, "path to SQLite database")
+	outPath := fs.String("out", "toxic-flow-report.html", "output HTML path (use - for stdout)")
+	sessionFilter := fs.String("session", "", "optional session_id filter")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := ensureExistingFile(*dbPath); err != nil {
+		return err
+	}
+	store, err := audit.Open(*dbPath)
+	if err != nil {
+		return fmt.Errorf("open db %q: %w", *dbPath, err)
+	}
+	defer func() { _ = store.Close() }()
+
+	htmlBytes, err := report.GenerateHTML(context.Background(), store, strings.TrimSpace(*sessionFilter))
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*outPath) == "" || strings.TrimSpace(*outPath) == "-" {
+		_, err = os.Stdout.Write(htmlBytes)
+		return err
+	}
+	if err := os.WriteFile(*outPath, htmlBytes, 0o600); err != nil {
+		return fmt.Errorf("write %q: %w", *outPath, err)
+	}
+	fmt.Printf("wrote %s (%d bytes)\n", *outPath, len(htmlBytes))
+	return nil
+}
+
+func ensureExistingFile(dbPath string) error {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") {
+		return nil
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil {
+		return fmt.Errorf("database %q unavailable: %w", trimmed, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("database %q is a directory", trimmed)
+	}
+	return nil
+}
+
 func printUsage() {
-	fmt.Println(`taintwall — Deterministic Runtime Taint Firewall for LLM + MCP Agents
+	fmt.Println(`taintwall — Cross-Cloud Runtime Execution-Flow Security for LLM + MCP Agents
 
 Usage:
   taintwall serve [--config taintwall.yaml] [--mode observe|enforce] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall observe [--config taintwall.yaml] [--preset easy|medium|hard] [--db taintwall.db]
   taintwall propose [--db taintwall.db] [--config taintwall.yaml] [--out taintwall.pinned.yaml]
   taintwall policy import --file <policy.yaml> [--mode merge|replace] [--api http://127.0.0.1:8081] [--token <tok>]
-  taintwall audit [--db taintwall.db] [--last] [--session <id>] [--agent <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
+  taintwall kill [--session <id>] [--agent <id>] [--reason "..."] [--api http://127.0.0.1:8081] [--token <tok>]
+  taintwall audit [--db taintwall.db] [--last] [--verify] [--session <id>] [--agent <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
+  taintwall report [--db taintwall.db] [--out toxic-flow-report.html] [--session <id>]
   taintwall demo      (offline <10s Lethal Trifecta + opaque handle demo)
   taintwall version`)
 }

@@ -2,6 +2,27 @@
 
 All notable changes to **Taintwall** are documented in this file.
 
+## [0.3.0] - 2026-12-14
+
+Compliance-grade audit integrity, emergency Kill Switch, deterministic tool-flow transitions, MCP 2026-07-28 parity, and 15-minute Toxic-Flow reporting.
+
+### Added
+- **EU AI Act Art. 12 Hash-Chained Audit & OWASP `ASI01–ASI10`:**
+  - Append-only SHA-256 hash-chained `decisions` (`BEGIN IMMEDIATE` transactions, unique `seq` index, full SQL-column-vs-`record_json` verification, sequence-gap & `seq <= 0` tamper rejection) with `taintwall audit --verify`.
+  - Deterministic OWASP Agentic Top 10 (2026) category tagging (`ASI01–ASI10`) on every `DecisionRecord` and audit-gap surfacing on DB write failures.
+- **Zero-Dep Async OTLP Trace Exporter & W3C `traceparent`:**
+  - Non-blocking HTTP/JSON `/v1/traces` exporter (`otel_endpoint`, redirect-safe, 3s bounded shutdown drain, metadata-only attributes) correlating W3C `traceparent` spans across LLM + MCP hops.
+- **One-Click Emergency Kill Switch (`L0_SESSION_KILLED`):**
+  - Token-gated `POST /api/v1/kill` and `taintwall kill` (`--session`/`--agent`) immediately revoke full session/agent lineage, zero & evict F01 opaque handles, wake Sync Hold & cancel SQLite approvals, persist across restarts (fail-closed `InitKills`), and auto-sync out-of-process offline kills via `PRAGMA data_version`.
+- **Deterministic Tool-Flow Transitions (`L0_FLOW_TRANSITION`):**
+  - Per-agent `requires_prior` (scoped to `server__tool`) and fail-closed `allowed_transitions` enforced via Dual Enforcement (MCP `tools/call` + LLM `tools[]` stripping), with success-only completion tracking, atomic per-session flow-slot concurrency/batch guards, SQLite cold-fallback persistence, and hot-reload support.
+- **MCP 2026-07-28 Header Parity Guard:**
+  - Enforces strict parity between `Mcp-Method`/`Mcp-Name` headers and JSON-RPC payloads (`-32600 MCP_HEADER_MISMATCH`), blocks duplicate/empty/spoofed headers, and mirrors canonical headers upstream.
+- **15-Minute Static HTML/SVG Toxic-Flow Report (`taintwall report`):**
+  - Self-contained XSS-safe (`html/template` + CSP) HTML/SVG Toxic-Flow & compliance report using SQL-aggregated anti-flood KPIs (`DecisionStats`, `ToxicSinkLabels`) and prioritized toxic sink DAG visualization.
+- **Positioning & Verification:**
+  - Refreshed [Charter](docs/product/charter.md) & [GTM Scope](docs/product/gtm-and-v1-scope.md); added `tests/v03_compliance_kill_flow_test.go`, `tests/v03_redteam_qa_test.go`, and [v0.3 QA Report](docs/security/qa/v0.3-report.md).
+
 ## [0.2.0] - 2026-12-10
 
 Multi-agent governance, live dynamic policy import, and runaway loop/budget breakers.

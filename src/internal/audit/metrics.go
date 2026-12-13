@@ -17,18 +17,21 @@ var latencyBucketLabels = [9]string{
 	"le_1ms", "le_2ms", "le_5ms", "le_10ms", "gt_10ms",
 }
 
-// Canonical Layer-B + v0.2 Agent/Budget block breakdown keys.
-var canonicalRuleKeys = [10]string{
+// Canonical Layer-B + v0.2/v0.3 Agent/Budget/Kill/Flow/Header block breakdown keys.
+var canonicalRuleKeys = [13]string{
 	"L0_RUG_PULL",
 	"L0_DAY0_POISON",
 	"L0_HANDLE_CAP",
 	"L0_LETHAL_TRIFECTA",
 	"L0_AGENT_SCOPE",
 	"L0_CALL_BUDGET",
+	"L0_SESSION_KILLED",
+	"L0_FLOW_TRANSITION",
 	"L1_PRESET",
 	"L2_CEL",
 	"F04_UNMONITORED",
 	"F05_OUTPUT_EXFIL",
+	"MCP_HEADER_MISMATCH",
 }
 
 type agentAtomicCounters struct {
@@ -36,7 +39,7 @@ type agentAtomicCounters struct {
 	allow    atomic.Uint64
 	approval atomic.Uint64
 	deny     atomic.Uint64
-	blocks   [10]atomic.Uint64
+	blocks   [13]atomic.Uint64
 }
 
 // Metrics provides lock-free, 0-allocation, O(1)-memory global hot-path telemetry
@@ -47,7 +50,7 @@ type Metrics struct {
 	approvalCount  atomic.Uint64
 	denyCount      atomic.Uint64
 	droppedEvents  atomic.Uint64
-	blocksByRule   [10]atomic.Uint64
+	blocksByRule   [13]atomic.Uint64
 	latencyBuckets [9]atomic.Uint64
 	latencyCount   atomic.Uint64
 
@@ -171,14 +174,20 @@ func ruleKeyIndex(ruleID string) int {
 		return 4
 	case "L0_CALL_BUDGET":
 		return 5
-	case "L1_PRESET":
+	case "L0_SESSION_KILLED":
 		return 6
-	case "L2_CEL":
+	case "L0_FLOW_TRANSITION":
 		return 7
-	case "F04_UNMONITORED":
+	case "L1_PRESET":
 		return 8
-	case "F05_OUTPUT_EXFIL":
+	case "L2_CEL":
 		return 9
+	case "F04_UNMONITORED":
+		return 10
+	case "F05_OUTPUT_EXFIL":
+		return 11
+	case "MCP_HEADER_MISMATCH":
+		return 12
 	default:
 		return -1
 	}

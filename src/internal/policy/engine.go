@@ -55,6 +55,8 @@ const (
 	RuleL0LethalTrifecta = "L0_LETHAL_TRIFECTA"
 	RuleL0AgentScope     = "L0_AGENT_SCOPE"
 	RuleL0CallBudget     = "L0_CALL_BUDGET"
+	RuleL0SessionKilled  = "L0_SESSION_KILLED"
+	RuleL0FlowTransition = "L0_FLOW_TRANSITION"
 	RuleL1Preset         = "L1_PRESET"
 	RuleL2CEL            = "L2_CEL"
 	RuleF04Unmonitored   = "F04_UNMONITORED"
@@ -114,6 +116,9 @@ type EvalInput struct {
 	ParentTainted    bool
 	SessionToolCalls int
 	SameToolCalls   int
+	CompletedTools      map[string]struct{}
+	LastCompletedServer string
+	LastCompletedTool   string
 	Server          string
 	Tool            string
 	TrustZone       config.TrustZone
@@ -145,11 +150,13 @@ type compiledRule struct {
 }
 
 type compiledAgentScope struct {
-	hasAllowList bool
-	allowExact   map[string]struct{} // "server__tool" or bare "tool"
-	denyExact    map[string]struct{} // "server__tool" or bare "tool"
-	maxCalls     int
-	maxRepeat    int
+	hasAllowList       bool
+	allowExact         map[string]struct{} // "server__tool" or bare "tool"
+	denyExact          map[string]struct{} // "server__tool" or bare "tool"
+	maxCalls           int
+	maxRepeat          int
+	requiresPrior      map[string][]string // target -> required prior tools
+	allowedTransitions map[string][]string // prev tool (or "__start__") -> allowed next tools
 }
 
 // Engine executes Layer 0 + Layer 1 in <50ns (0 alloc) and optional Layer 2 cel-go rules.
@@ -253,11 +260,13 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 		for _, id := range agentIDs {
 			sc := cfg.Agents[id]
 			cs := compiledAgentScope{
-				hasAllowList: len(sc.AllowTools) > 0,
-				allowExact:   make(map[string]struct{}, len(sc.AllowTools)),
-				denyExact:    make(map[string]struct{}, len(sc.DenyTools)),
-				maxCalls:     sc.MaxCallsPerSession,
-				maxRepeat:    sc.MaxRepeatToolCalls,
+				hasAllowList:       len(sc.AllowTools) > 0,
+				allowExact:         make(map[string]struct{}, len(sc.AllowTools)),
+				denyExact:          make(map[string]struct{}, len(sc.DenyTools)),
+				maxCalls:           sc.MaxCallsPerSession,
+				maxRepeat:          sc.MaxRepeatToolCalls,
+				requiresPrior:      normalizeFlowMap(sc.RequiresPrior),
+				allowedTransitions: normalizeFlowMap(sc.AllowedTransitions),
 			}
 			allowSorted := append([]string(nil), sc.AllowTools...)
 			sort.Strings(allowSorted)
@@ -276,7 +285,8 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				}
 			}
 			e.agents[id] = cs
-			h.Write([]byte(fmt.Sprintf("agent:%s|%v|%v|%d|%d\n", id, allowSorted, denySorted, cs.maxCalls, cs.maxRepeat)))
+			h.Write([]byte(fmt.Sprintf("agent:%s|%v|%v|%d|%d|%v|%v\n",
+				id, allowSorted, denySorted, cs.maxCalls, cs.maxRepeat, cs.requiresPrior, cs.allowedTransitions)))
 		}
 	}
 
@@ -389,6 +399,9 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 		if denied, detail := e.evalCallBudget(in); denied {
 			return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0CallBudget, Detail: detail, StripTool: false}
 		}
+	}
+	if denied, detail := e.evalFlowTransition(in); denied {
+		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0FlowTransition, Detail: detail, StripTool: true}
 	}
 
 	// Fast path: 0 custom rules -> 0 allocations, pure Go L0/L1.
@@ -691,6 +704,177 @@ func (e *Engine) evalCallBudget(in EvalInput) (bool, string) {
 	}
 	if maxRepeat > 0 && in.SameToolCalls >= maxRepeat {
 		return true, fmt.Sprintf("MAX_REPEAT_EXCEEDED(%d/%d)", in.SameToolCalls+1, maxRepeat)
+	}
+	return false, ""
+}
+
+func normalizeFlowMap(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for k, vals := range src {
+		kn := strings.ToLower(strings.TrimSpace(k))
+		if kn == "" {
+			continue
+		}
+		var normVals []string
+		for _, v := range vals {
+			vn := strings.ToLower(strings.TrimSpace(v))
+			if vn != "" {
+				normVals = append(normVals, vn)
+			}
+		}
+		sort.Strings(normVals)
+		out[kn] = normVals
+	}
+	return out
+}
+
+// HasFlowConstraints reports whether agentID or any tainted ancestor configures
+// deterministic L0_FLOW_TRANSITION rules (used to serialize concurrent/batch transitions).
+func (e *Engine) HasFlowConstraints(agentID string, ancestorAgentIDs []string, parentAgentID string, parentTainted bool) bool {
+	if e == nil {
+		return false
+	}
+	check := func(id string) bool {
+		if id == "" {
+			id = "default"
+		}
+		if cs, ok := e.agents[id]; ok {
+			return len(cs.requiresPrior) > 0 || len(cs.allowedTransitions) > 0
+		}
+		return false
+	}
+	if check(agentID) {
+		return true
+	}
+	if parentTainted {
+		if parentAgentID != "" && check(parentAgentID) {
+			return true
+		}
+		for _, anc := range ancestorAgentIDs {
+			if anc != "" && check(anc) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) evalFlowTransition(in EvalInput) (bool, string) {
+	if e == nil {
+		return false, ""
+	}
+	agentID := in.AgentID
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok {
+		if denied, reason := evalAgentFlowScope(cs, in); denied {
+			return true, reason
+		}
+	}
+	if in.ParentTainted {
+		for _, ancID := range in.AncestorAgentIDs {
+			if ancID == "" || ancID == agentID {
+				continue
+			}
+			if cs, ok := e.agents[ancID]; ok {
+				if denied, reason := evalAgentFlowScope(cs, in); denied {
+					return true, "SUBAGENT_FLOW:" + reason
+				}
+			}
+		}
+		if in.ParentAgentID != "" && in.ParentAgentID != agentID {
+			if cs, ok := e.agents[in.ParentAgentID]; ok {
+				if denied, reason := evalAgentFlowScope(cs, in); denied {
+					return true, "SUBAGENT_FLOW:" + reason
+				}
+			}
+		}
+	}
+	return false, ""
+}
+
+func evalAgentFlowScope(cs compiledAgentScope, in EvalInput) (bool, string) {
+	toolNorm := strings.ToLower(strings.TrimSpace(in.Tool))
+	srvNorm := strings.ToLower(strings.TrimSpace(in.Server))
+	qualNorm := toolNorm
+	if srvNorm != "" {
+		qualNorm = srvNorm + "__" + toolNorm
+	}
+
+	if len(cs.requiresPrior) > 0 {
+		reqs := cs.requiresPrior[qualNorm]
+		if len(reqs) == 0 {
+			reqs = cs.requiresPrior[toolNorm]
+		}
+		for _, req := range reqs {
+			lookupKey := req
+			// Scope unqualified prerequisite names to the target server to prevent cross-server spoofing.
+			if !strings.Contains(req, "__") && srvNorm != "" {
+				lookupKey = srvNorm + "__" + req
+			}
+			if _, ok := in.CompletedTools[lookupKey]; !ok {
+				return true, fmt.Sprintf("MISSING_PRIOR_TOOL:%s->%s", req, toolNorm)
+			}
+		}
+	}
+
+	if len(cs.allowedTransitions) > 0 {
+		lastTool := strings.ToLower(strings.TrimSpace(in.LastCompletedTool))
+		lastSrv := strings.ToLower(strings.TrimSpace(in.LastCompletedServer))
+		var allowedNext []string
+		var checkedKey bool
+		if lastTool == "" {
+			if list, exists := cs.allowedTransitions["__start__"]; exists {
+				allowedNext = list
+				checkedKey = true
+			} else if list, exists := cs.allowedTransitions["*"]; exists {
+				allowedNext = list
+				checkedKey = true
+			}
+		} else {
+			if lastSrv != "" {
+				if list, exists := cs.allowedTransitions[lastSrv+"__"+lastTool]; exists {
+					allowedNext = list
+					checkedKey = true
+				}
+			}
+			if !checkedKey && (lastSrv == "" || lastSrv == srvNorm) {
+				if list, exists := cs.allowedTransitions[lastTool]; exists {
+					allowedNext = list
+					checkedKey = true
+				}
+			}
+			if !checkedKey {
+				if list, exists := cs.allowedTransitions["*"]; exists {
+					allowedNext = list
+					checkedKey = true
+				}
+			}
+		}
+		// Fail closed whenever allowed_transitions is declared and no transition rule matches the current state.
+		if !checkedKey {
+			if lastTool == "" {
+				return true, fmt.Sprintf("DISALLOWED_START_TOOL:%s", toolNorm)
+			}
+			return true, fmt.Sprintf("DISALLOWED_TRANSITION:%s->%s", lastTool, toolNorm)
+		}
+		matched := false
+		for _, cand := range allowedNext {
+			if cand == "*" || cand == qualNorm || (!strings.Contains(cand, "__") && cand == toolNorm && (lastSrv == "" || lastSrv == srvNorm)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if lastTool == "" {
+				return true, fmt.Sprintf("DISALLOWED_START_TOOL:%s", toolNorm)
+			}
+			return true, fmt.Sprintf("DISALLOWED_TRANSITION:%s->%s", lastTool, toolNorm)
+		}
 	}
 	return false, ""
 }

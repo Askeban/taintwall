@@ -111,6 +111,7 @@ type Proxy struct {
 	approvalMgr    *approval.Manager
 	auditMetrics   *audit.Metrics
 	auditRing      *audit.RingBuffer
+	otelExporter   *audit.OTELExporter
 	handleStore    *handles.Store
 	tokenVerifier  *auth.Verifier
 	credBroker     auth.CredentialBroker
@@ -162,10 +163,18 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		apprPers = opt.store
 	}
 	dag := taint.NewDAG(cfg.SessionTTL, cfg.SourceBarrierTimeout, taintPers)
+	if err := dag.InitKills(context.Background()); err != nil {
+		return nil, fmt.Errorf("load persisted kills: %w", err)
+	}
 	dag.SetTrustedTargets(cfg.TrustedTargets)
 	apprMgr := approval.NewManager(cfg.ApprovalSyncHold, cfg.ApprovalTTL, apprPers)
 	metrics := audit.NewMetrics()
 	ring := audit.NewRingBuffer(cfg.AuditRingSize, cfg.AuditOverflow, opt.store, metrics)
+	var otelExp *audit.OTELExporter
+	if strings.TrimSpace(cfg.OtelEndpoint) != "" {
+		otelExp = audit.NewOTELExporter(cfg.OtelEndpoint)
+		ring.SetOTELExporter(otelExp)
+	}
 
 	llmURLs := make(map[string]*url.URL, len(cfg.Upstreams.LLM))
 	for k, v := range cfg.Upstreams.LLM {
@@ -255,6 +264,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		approvalMgr:    apprMgr,
 		auditMetrics:   metrics,
 		auditRing:      ring,
+		otelExporter:   otelExp,
 		handleStore:    handleStore,
 		tokenVerifier:  tokenVerifier,
 		credBroker:     credBroker,
@@ -313,6 +323,74 @@ func (p *Proxy) AuditMetrics() *audit.Metrics { return p.auditMetrics }
 
 // AuditRing returns the F12 async audit ring buffer.
 func (p *Proxy) AuditRing() *audit.RingBuffer { return p.auditRing }
+
+// Kill immediately terminates a compromised session or agent, zeroing F01 handles,
+// cancelling pending HITL approvals, persisting kill state across restarts, and emitting an audit record.
+func (p *Proxy) Kill(ctx context.Context, entityType, entityID, reason string) error {
+	if p == nil || p.dag == nil {
+		return fmt.Errorf("proxy DAG not initialized")
+	}
+	kind := strings.ToLower(strings.TrimSpace(entityType))
+	id := strings.TrimSpace(entityID)
+	if id == "" {
+		return fmt.Errorf("entity_id is required")
+	}
+	var sessionID, agentID string
+	var persistErr error
+	switch kind {
+	case "session":
+		sessionID = id
+		persistErr = p.dag.KillSession(ctx, id, reason)
+		if p.handleStore != nil {
+			p.handleStore.EvictSession(id)
+		}
+		if p.approvalMgr != nil {
+			p.approvalMgr.CancelSession(ctx, id)
+		}
+	case "agent":
+		agentID = id
+		evictedSIDs, err := p.dag.KillAgent(ctx, id, reason)
+		persistErr = err
+		for _, sid := range evictedSIDs {
+			if p.handleStore != nil {
+				p.handleStore.EvictSession(sid)
+			}
+			if p.approvalMgr != nil {
+				p.approvalMgr.CancelSession(ctx, sid)
+			}
+		}
+	default:
+		return fmt.Errorf("invalid kill entity_type %q: must be session or agent", entityType)
+	}
+	if persistErr != nil {
+		return persistErr
+	}
+
+	if p.auditMetrics != nil {
+		p.auditMetrics.RecordDenyForAgent(agentID, policy.RuleL0SessionKilled)
+	}
+	if p.auditRing != nil {
+		_, eng := p.currentPolicy()
+		polVer := ""
+		if eng != nil {
+			polVer = eng.PolicyVersion()
+		}
+		_ = p.auditRing.Enqueue(audit.DecisionRecord{
+			DecisionID:          audit.NewDecisionID(),
+			SpecVersion:         "ifc-001@v0.3",
+			PolicyVersion:       polVer,
+			SessionID:           sessionID,
+			AgentID:             agentID,
+			Action:              "KILL_SWITCH",
+			RuleLayer:           policy.LayerL0,
+			RuleID:              policy.RuleL0SessionKilled,
+			Detail:              reason,
+			TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+		})
+	}
+	p.logger.Printf("WARN KILL_SWITCH type=%s id=%s reason=%q", kind, id, reason)
+	return nil
+}
 
 // Metrics returns a point-in-time snapshot for /api/v1/health.
 func (p *Proxy) Metrics() HealthMetrics {
@@ -399,6 +477,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		route.SessionID = principal.SessionID
 		route.ParentSessionID = principal.ParentSessionID
 	}
+	var traceID string
+	if tpVals := r.Header.Values("traceparent"); len(tpVals) == 1 {
+		traceID = ParseTraceparent(tpVals[0])
+	}
+
+	killSessIDs := append([]string{route.SessionID, route.ParentSessionID}, route.Lineage...)
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, []string{route.AgentID}); killed {
+		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+		return
+	}
 
 	if route.Warning != "" {
 		p.logger.Printf("WARN route_warning=%q agent_id=%s session_id=%s kind=%s",
@@ -434,6 +522,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Resolve/create session in Taint DAG with sub-agent lineage inheritance & Turn-0 agent_id lock.
 	sess, sessWarn, sessErr := p.dag.GetOrCreateSession(r.Context(), route.SessionID, route.ParentSessionID, route.AgentID, curCfg.Preset)
 	if sessErr != nil {
+		if errors.Is(sessErr, taint.ErrSessionKilled) {
+			p.respondKilled(w, route, curEng.PolicyVersion(), traceID, "session/lineage", sessErr.Error())
+			return
+		}
 		if errors.Is(sessErr, taint.ErrAgentIDMismatch) {
 			writeJSONError(w, http.StatusForbidden, "AGENT_ID_MISMATCH", sessErr.Error())
 			return
@@ -447,6 +539,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if sessWarn != "" {
 		p.logger.Printf("WARN %s session_id=%s", sessWarn, route.SessionID)
+	}
+	postSessLineageIDs := append(killSessIDs, sess.Snapshot().ParentSessionID)
+	postAgentIDs := append([]string{route.AgentID, sess.ParentAgentID()}, sess.AncestorAgentIDs()...)
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
+		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+		return
 	}
 
 	var mcpPlan *mcp.RequestPlan
@@ -490,9 +588,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						snap := sess.Snapshot()
 						_ = p.auditRing.Enqueue(audit.DecisionRecord{
 							DecisionID:          decID,
+							SpecVersion:         "ifc-001@v0.3",
 							PolicyVersion:       curEng.PolicyVersion(),
 							SessionID:           route.SessionID,
 							AgentID:             route.AgentID,
+							TraceID:             traceID,
 							Turn:                snap.Turn,
 							SessionState:        snap.StateName,
 							EffectiveState:      snap.StateName,
@@ -519,11 +619,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if len(tailRes.UnmonitoredCallIDs) > 0 {
 					p.auditMetrics.IncBlockRule(policy.RuleF04Unmonitored)
 					snap := sess.Snapshot()
-					_ = p.auditRing.Enqueue(audit.DecisionRecord{
+					if err := p.auditRing.Enqueue(audit.DecisionRecord{
 						DecisionID:          audit.NewDecisionID(),
+						SpecVersion:         "ifc-001@v0.3",
 						PolicyVersion:       curEng.PolicyVersion(),
 						SessionID:           route.SessionID,
 						AgentID:             route.AgentID,
+						TraceID:             traceID,
 						Turn:                snap.Turn,
 						SessionState:        snap.StateName,
 						EffectiveState:      snap.StateName,
@@ -535,7 +637,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						InjectionPoint:      snap.InjectionPoint,
 						TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
 						TaintedAncestors:    snap.Ancestors,
-					})
+					}); errors.Is(err, audit.ErrAuditBackpressure) {
+						writeJSONError(w, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
+						return
+					}
 				}
 
 				// Dual Enforcement LLM tools[] splice from one atomic snapshot.
@@ -561,6 +666,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 								PolicyVersion:           curEng.PolicyVersion(),
 								SessionID:               route.SessionID,
 								AgentID:                 route.AgentID,
+								TraceID:                 traceID,
 								Turn:                    snap.Turn,
 								SessionState:            snap.StateName,
 								EffectiveState:          llmEffectiveState.String(),
@@ -597,6 +703,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							PolicyVersion:           curEng.PolicyVersion(),
 							SessionID:               route.SessionID,
 							AgentID:                 route.AgentID,
+							TraceID:                 traceID,
 							Turn:                    snap.Turn,
 							SessionState:            snap.StateName,
 							EffectiveState:          llmEffectiveState.String(),
@@ -646,10 +753,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				plan, inspErr := p.mcpInterceptor.InspectRequestWithContext(
 					r.Context(), route.SessionID, route.ParentSessionID, route.UpstreamName, bodyBytes,
 					mcp.CallContext{
-						Session:        sess,
-						AgentID:        route.AgentID,
-						ApprovalHeader: r.Header.Get("X-Taintwall-Approval-ID"),
-						ToolCallID:     r.Header.Get("X-Tool-Call-ID"),
+						Session:         sess,
+						AgentID:         route.AgentID,
+						TraceID:         traceID,
+						ApprovalHeader:  r.Header.Get("X-Taintwall-Approval-ID"),
+						ToolCallID:      r.Header.Get("X-Tool-Call-ID"),
+						McpMethodHeader: r.Header.Get("Mcp-Method"),
+						McpNameHeader:   r.Header.Get("Mcp-Name"),
+						McpMethodValues: r.Header.Values("Mcp-Method"),
+						McpNameValues:   r.Header.Values("Mcp-Name"),
 					},
 				)
 				if inspErr != nil {
@@ -685,9 +797,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.ContentLength = int64(len(bodyBytes))
 		r.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
 	} else {
+		if route.Kind == RouteMCP && curCfg.Mode == config.ModeEnforce &&
+			(len(r.Header.Values("Mcp-Method")) > 0 || len(r.Header.Values("Mcp-Name")) > 0) {
+			if p.auditMetrics != nil {
+				p.auditMetrics.RecordDenyForAgent(route.AgentID, "MCP_HEADER_MISMATCH")
+			}
+			writeJSONRPCErr(w, http.StatusBadRequest, -32600, "MCP_HEADER_MISMATCH",
+				"Mcp-Method/Mcp-Name headers are not permitted on empty-body MCP requests")
+			return
+		}
 		r.Body = http.NoBody
 		r.ContentLength = 0
 		r.Header.Del("Content-Length")
+	}
+
+	// Re-check Kill Switch immediately before Mode B credential brokering or upstream forwarding (closes Sync Hold / Source Barrier TOCTOU window).
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
+		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+		return
 	}
 
 	// Mode B (F11): Resolve upstream credential STRICTLY POST-ALLOW and zero []byte immediately post-write.
@@ -726,6 +853,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if hasInjectedCred && injectedCred.HeaderName != "" {
 				pr.Out.Header.Set(injectedCred.HeaderName, string(injectedCred.HeaderValue))
+			}
+			if route.Kind == RouteMCP {
+				pr.Out.Header.Del("Mcp-Method")
+				pr.Out.Header.Del("Mcp-Name")
+				if mcpPlan != nil {
+					if mcpPlan.UpstreamMethod != "" {
+						pr.Out.Header.Set("Mcp-Method", mcpPlan.UpstreamMethod)
+					}
+					if mcpPlan.UpstreamToolName != "" {
+						pr.Out.Header.Set("Mcp-Name", mcpPlan.UpstreamToolName)
+					}
+				}
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -1044,6 +1183,44 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 			"type":    "invalid_request_error",
 		},
 	})
+}
+
+func (p *Proxy) respondKilled(w http.ResponseWriter, route RouteInfo, policyVer, traceID, killKind, killReason string) {
+	msg := killReason
+	if !strings.HasPrefix(strings.ToLower(msg), "session killed") &&
+		!strings.HasPrefix(strings.ToLower(msg), "parent session killed") &&
+		!strings.HasPrefix(strings.ToLower(msg), "agent killed") &&
+		!strings.HasPrefix(strings.ToLower(msg), "parent agent killed") &&
+		!strings.HasPrefix(strings.ToLower(msg), "ancestor agent killed") {
+		msg = fmt.Sprintf("%s killed via emergency kill switch", killKind)
+		if killReason != "" {
+			msg += ": " + killReason
+		}
+	}
+	decID := audit.NewDecisionID()
+	if p.auditMetrics != nil {
+		p.auditMetrics.RecordDenyForAgent(route.AgentID, policy.RuleL0SessionKilled)
+	}
+	if p.auditRing != nil {
+		_ = p.auditRing.Enqueue(audit.DecisionRecord{
+			DecisionID:          decID,
+			SpecVersion:         "ifc-001@v0.3",
+			PolicyVersion:       policyVer,
+			SessionID:           route.SessionID,
+			AgentID:             route.AgentID,
+			TraceID:             traceID,
+			Action:              "DENY_AND_STRIP",
+			RuleLayer:           policy.LayerL0,
+			RuleID:              policy.RuleL0SessionKilled,
+			Detail:              msg,
+			TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+		})
+	}
+	if route.Kind == RouteMCP {
+		writeJSONRPCErr(w, http.StatusForbidden, mcp.ErrCodePolicyDenied, policy.RuleL0SessionKilled, msg)
+		return
+	}
+	writeJSONErrorWithDecision(w, http.StatusForbidden, "SESSION_KILLED", msg, decID)
 }
 
 func writeJSONRPCErr(w http.ResponseWriter, status, rpcCode int, reason, msg string) {

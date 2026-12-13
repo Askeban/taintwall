@@ -2,12 +2,33 @@ package audit
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/sec-company/taintwall/internal/taint"
 )
+
+var decisionGenesisHash = strings.Repeat("0", 64)
+
+// ChainVerifyResult reports cryptographic integrity verification over the SQLite decisions chain.
+type ChainVerifyResult struct {
+	TotalRows        int    `json:"total_rows"`
+	ChainedRows      int    `json:"chained_rows"`
+	LegacyRows       int    `json:"legacy_rows"`
+	Valid            bool   `json:"valid"`
+	BrokenSeq        int64  `json:"broken_seq,omitempty"`
+	BrokenDecisionID string `json:"broken_decision_id,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	HeadHash         string `json:"head_hash,omitempty"`
+}
+
+// KilledEntity aliases taint.PersistedKill so Store satisfies taint.KillPersister directly.
+type KilledEntity = taint.PersistedKill
 
 // LoadSessionState loads a persisted session state from SQLite `session_states` (cold fallback).
 func (s *Store) LoadSessionState(ctx context.Context, sessionID string) (parentID string, stateMask uint8, found bool, err error) {
@@ -202,12 +223,21 @@ FROM approvals WHERE approval_id = ?
 	return sessionID, server, tool, argsHash, status, expiresAtMs, consumedAtMs, true, nil
 }
 
-// InsertDecision writes a zero-migration RFC-001 v0.3 DecisionRecord to SQLite `decisions`.
+// InsertDecision writes an append-only hash-chained DecisionRecord to SQLite `decisions`.
 func (s *Store) InsertDecision(ctx context.Context, rec DecisionRecord) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	recJSON, err := json.Marshal(rec)
+	if len(rec.OWASPASI) == 0 && rec.RuleID != "" {
+		rec.OWASPASI = OWASPForRule(rec.RuleID)
+	}
+	// Keep chain fields zeroed inside record_json so hash verification is deterministic over stored bytes.
+	recForHash := rec
+	recForHash.Seq = 0
+	recForHash.PrevHash = ""
+	recForHash.EntryHash = ""
+
+	recJSON, err := json.Marshal(recForHash)
 	if err != nil {
 		return fmt.Errorf("marshal decision record: %w", err)
 	}
@@ -219,15 +249,54 @@ func (s *Store) InsertDecision(ctx context.Context, rec DecisionRecord) error {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err = s.db.ExecContext(ctx, `
-INSERT OR REPLACE INTO decisions (
-    decision_id, session_id, agent_id, ts_ms, turn, action, rule_layer, rule_id,
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite conn: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin immediate: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var lastSeq int64
+	var lastHash string
+	err = conn.QueryRowContext(ctx,
+		`SELECT seq, entry_hash FROM decisions WHERE seq > 0 ORDER BY seq DESC, rowid DESC LIMIT 1`,
+	).Scan(&lastSeq, &lastHash)
+	nextSeq := int64(1)
+	prevHash := decisionGenesisHash
+	if err == nil && lastSeq > 0 {
+		nextSeq = lastSeq + 1
+		prevHash = lastHash
+	} else if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("query last chained decision: %w", err)
+	}
+
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", nextSeq, prevHash, string(recJSON))))
+	entryHash := hex.EncodeToString(sum[:])
+
+	_, err = conn.ExecContext(ctx, `
+INSERT INTO decisions (
+    decision_id, session_id, agent_id, trace_id, seq, prev_hash, entry_hash,
+    ts_ms, turn, action, rule_layer, rule_id,
     trifecta_legs, prr_bps, target_arg_provenance, record_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		rec.DecisionID,
 		rec.SessionID,
 		rec.AgentID,
+		rec.TraceID,
+		nextSeq,
+		prevHash,
+		entryHash,
 		rec.TimestampMs,
 		rec.Turn,
 		rec.Action,
@@ -238,7 +307,14 @@ INSERT OR REPLACE INTO decisions (
 		provStatus,
 		string(recJSON),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit decision: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 // ListDecisions queries persisted DecisionRecords newest-first (optionally filtered by sessionID).
@@ -264,7 +340,7 @@ func (s *Store) ListDecisionsFiltered(ctx context.Context, sessionID, agentID st
 		where = append(where, "agent_id = ?")
 		args = append(args, agentID)
 	}
-	query := "SELECT record_json FROM decisions"
+	query := "SELECT record_json, trace_id, seq, prev_hash, entry_hash FROM decisions"
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -279,15 +355,418 @@ func (s *Store) ListDecisionsFiltered(ctx context.Context, sessionID, agentID st
 
 	var out []DecisionRecord
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var raw, traceID, prevHash, entryHash string
+		var seq int64
+		if err := rows.Scan(&raw, &traceID, &seq, &prevHash, &entryHash); err != nil {
 			return nil, err
 		}
 		var rec DecisionRecord
 		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 			continue
 		}
+		if rec.TraceID == "" && traceID != "" {
+			rec.TraceID = traceID
+		}
+		rec.Seq = seq
+		rec.PrevHash = prevHash
+		rec.EntryHash = entryHash
 		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// DataVersion returns SQLite PRAGMA data_version to detect cross-process / offline DB mutations.
+func (s *Store) DataVersion(ctx context.Context) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	var ver int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
+		return 0, err
+	}
+	return ver, nil
+}
+
+// SaveSessionFlow persists completed MCP tools and the latest completed tool across TTL eviction/restarts.
+func (s *Store) SaveSessionFlow(ctx context.Context, sessionID string, completedTools []string, lastSrv, lastTool string) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	toolsJSON := marshalStringSlice(completedTools)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, completed_tools_json, last_completed_server, last_completed_tool, state_mask, updated_at
+) VALUES (?, '', ?, ?, ?, 0, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    completed_tools_json = excluded.completed_tools_json,
+    last_completed_server = excluded.last_completed_server,
+    last_completed_tool = excluded.last_completed_tool,
+    updated_at = excluded.updated_at
+`, sessionID, toolsJSON, lastSrv, lastTool, time.Now().UnixMilli())
+	return err
+}
+
+// LoadSessionFlow restores completed MCP flow history from SQLite `session_states`.
+func (s *Store) LoadSessionFlow(ctx context.Context, sessionID string) ([]string, string, string, bool, error) {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil, "", "", false, nil
+	}
+	var toolsRaw, lastSrv, lastTool string
+	err := s.db.QueryRowContext(ctx, `
+SELECT completed_tools_json, last_completed_server, last_completed_tool
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&toolsRaw, &lastSrv, &lastTool)
+	if err == sql.ErrNoRows {
+		return nil, "", "", false, nil
+	}
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	return unmarshalStringSlice(toolsRaw), lastSrv, lastTool, true, nil
+}
+
+// CancelSessionApprovals marks all pending/unconsumed SQLite approvals for sessionID as denied.
+func (s *Store) CancelSessionApprovals(ctx context.Context, sessionID string) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+UPDATE approvals
+SET status = 'denied'
+WHERE session_id = ? AND status IN ('pending', 'approved') AND consumed_at = 0
+`, sessionID)
+	return err
+}
+
+// ListSessionsByAgent finds all persisted sessions belonging directly or transitively to agentID.
+func (s *Store) ListSessionsByAgent(ctx context.Context, agentID string) ([]string, error) {
+	if s == nil || s.db == nil || agentID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT session_id, agent_id, ancestor_agent_ids_json FROM session_states`)
+	if err != nil {
+		return nil, fmt.Errorf("query session_states for agent: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var sid, aid, ancRaw string
+		if err := rows.Scan(&sid, &aid, &ancRaw); err != nil {
+			return nil, err
+		}
+		if aid == agentID {
+			out = append(out, sid)
+			continue
+		}
+		for _, anc := range unmarshalStringSlice(ancRaw) {
+			if anc == agentID {
+				out = append(out, sid)
+				break
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// DecisionSummaryStats holds exact SQL-aggregated KPIs for HTML reporting (anti-flood).
+type DecisionSummaryStats struct {
+	TotalDecisions int
+	DenyCount      int
+	ApprovalCount  int
+	TrifectaCount  int
+	AuditGapCount  int
+	UniqueSessions int
+	OWASPHits      map[string]int
+}
+
+// DecisionStats computes exact SQL aggregate metrics across all decisions (not capped to recent N).
+func (s *Store) DecisionStats(ctx context.Context, sessionFilter string) (DecisionSummaryStats, error) {
+	stats := DecisionSummaryStats{OWASPHits: make(map[string]int)}
+	if s == nil || s.db == nil {
+		return stats, nil
+	}
+	var where string
+	var args []any
+	if sessionFilter != "" {
+		where = " WHERE session_id = ?"
+		args = append(args, sessionFilter)
+	}
+	err := s.db.QueryRowContext(ctx, `
+SELECT
+    COUNT(*),
+    COALESCE(SUM(CASE WHEN action LIKE '%DENY%' OR action = 'KILL_SWITCH' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN action = 'REQUIRE_APPROVAL' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN trifecta_legs >= 3 OR rule_id = 'L0_LETHAL_TRIFECTA' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN rule_id = 'AUDIT_GAP_DETECTED' THEN 1 ELSE 0 END), 0),
+    COUNT(DISTINCT CASE WHEN session_id != '' THEN session_id END)
+FROM decisions`+where, args...).Scan(
+		&stats.TotalDecisions,
+		&stats.DenyCount,
+		&stats.ApprovalCount,
+		&stats.TrifectaCount,
+		&stats.AuditGapCount,
+		&stats.UniqueSessions,
+	)
+	if err != nil {
+		return stats, fmt.Errorf("aggregate decisions: %w", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT rule_id, COUNT(*) FROM decisions`+where+` GROUP BY rule_id`, args...)
+	if err != nil {
+		return stats, fmt.Errorf("aggregate owasp hits: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ruleID string
+		var cnt int
+		if err := rows.Scan(&ruleID, &cnt); err != nil {
+			return stats, err
+		}
+		for _, code := range OWASPForRule(ruleID) {
+			stats.OWASPHits[code] += cnt
+		}
+	}
+	return stats, rows.Err()
+}
+
+// DistinctObservedToolCalls returns bounded distinct "server#tool" pairs from observed_events.
+func (s *Store) DistinctObservedToolCalls(ctx context.Context, sessionFilter string, limit int) (tools []string, sessions int, err error) {
+	if s == nil || s.db == nil {
+		return nil, 0, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	var where string
+	var args []any
+	if sessionFilter != "" {
+		where = " WHERE session_id = ?"
+		args = append(args, sessionFilter)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT CASE WHEN session_id != '' THEN session_id END) FROM observed_events`+where, args...).Scan(&sessions); err != nil {
+		return nil, 0, err
+	}
+
+	toolWhere := " WHERE event_type = 'mcp_tools_call' AND tool_name != ''"
+	if sessionFilter != "" {
+		toolWhere += " AND session_id = ?"
+	}
+	qArgs := append([]any(nil), args...)
+	qArgs = append(qArgs, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT server_name, tool_name FROM observed_events`+toolWhere+` LIMIT ?`, qArgs...)
+	if err != nil {
+		return nil, sessions, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var srv, tl string
+		if err := rows.Scan(&srv, &tl); err != nil {
+			return nil, sessions, err
+		}
+		tools = append(tools, srv+"#"+tl)
+	}
+	return tools, sessions, rows.Err()
+}
+
+// ToxicSinkLabels returns all distinct "server#tool" pairs that triggered DENY or trifecta>=3 across ALL history.
+func (s *Store) ToxicSinkLabels(ctx context.Context, sessionFilter string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if s == nil || s.db == nil {
+		return out, nil
+	}
+	query := `SELECT DISTINCT record_json FROM decisions WHERE (action LIKE '%DENY%' OR trifecta_legs >= 3)`
+	var args []any
+	if sessionFilter != "" {
+		query += ` AND session_id = ?`
+		args = append(args, sessionFilter)
+	}
+	query += ` LIMIT 200`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return out, err
+		}
+		var rec DecisionRecord
+		if json.Unmarshal([]byte(raw), &rec) == nil && rec.Tool != nil && rec.Tool.Name != "" {
+			out[rec.Tool.Server+"#"+rec.Tool.Name] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+// VerifyDecisionChain verifies the SHA-256 hash chain AND SQL column parity over all `decisions` rows.
+func (s *Store) VerifyDecisionChain(ctx context.Context) (ChainVerifyResult, error) {
+	res := ChainVerifyResult{Valid: true}
+	if s == nil || s.db == nil {
+		return res, nil
+	}
+
+	var negCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq < 0`).Scan(&negCount); err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("count negative seq decisions: %w", err)
+	}
+	if negCount > 0 {
+		res.Valid = false
+		res.Reason = fmt.Sprintf("found %d tampered row(s) with seq < 0", negCount)
+		return res, nil
+	}
+
+	var taintedLegacy int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq = 0 AND (entry_hash != '' OR prev_hash != '')`).Scan(&taintedLegacy); err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("check seq=0 hash fields: %w", err)
+	}
+	if taintedLegacy > 0 {
+		res.Valid = false
+		res.Reason = "found seq=0 row with non-empty hash metadata (demotion tamper)"
+		return res, nil
+	}
+
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq = 0`).Scan(&res.LegacyRows); err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("count legacy decisions: %w", err)
+	}
+
+	var minChainedRowID, maxLegacyRowID int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(rowid), 0) FROM decisions WHERE seq > 0`).Scan(&minChainedRowID)
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM decisions WHERE seq = 0`).Scan(&maxLegacyRowID)
+	if minChainedRowID > 0 && maxLegacyRowID > minChainedRowID {
+		res.Valid = false
+		res.Reason = "found seq=0 row inserted or demoted after chained rows"
+		res.TotalRows = res.LegacyRows
+		return res, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT decision_id, session_id, agent_id, trace_id, ts_ms, action, rule_layer, rule_id,
+       trifecta_legs, seq, prev_hash, entry_hash, record_json
+FROM decisions
+WHERE seq > 0
+ORDER BY seq ASC, rowid ASC`)
+	if err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("query decision chain: %w", err)
+	}
+	defer rows.Close()
+
+	expectedSeq := int64(1)
+	expectedPrev := decisionGenesisHash
+	for rows.Next() {
+		var decID, sessID, agentID, traceID, action, ruleLayer, ruleID, prevHash, entryHash, rawJSON string
+		var tsMs, seq int64
+		var trifectaLegs int
+		if err := rows.Scan(&decID, &sessID, &agentID, &traceID, &tsMs, &action, &ruleLayer, &ruleID,
+			&trifectaLegs, &seq, &prevHash, &entryHash, &rawJSON); err != nil {
+			return ChainVerifyResult{}, fmt.Errorf("scan decision chain: %w", err)
+		}
+		res.ChainedRows++
+		if seq != expectedSeq {
+			res.Valid = false
+			res.BrokenSeq = seq
+			res.BrokenDecisionID = decID
+			res.Reason = fmt.Sprintf("sequence gap or duplicate: expected seq %d, got %d", expectedSeq, seq)
+			res.TotalRows = res.ChainedRows + res.LegacyRows
+			return res, nil
+		}
+		if prevHash != expectedPrev {
+			res.Valid = false
+			res.BrokenSeq = seq
+			res.BrokenDecisionID = decID
+			res.Reason = "prev_hash mismatch (chain link broken)"
+			res.TotalRows = res.ChainedRows + res.LegacyRows
+			return res, nil
+		}
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", seq, prevHash, rawJSON)))
+		computed := hex.EncodeToString(sum[:])
+		if computed != entryHash {
+			res.Valid = false
+			res.BrokenSeq = seq
+			res.BrokenDecisionID = decID
+			res.Reason = "entry_hash mismatch (record_json modified)"
+			res.TotalRows = res.ChainedRows + res.LegacyRows
+			return res, nil
+		}
+		var parsed DecisionRecord
+		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+			res.Valid = false
+			res.BrokenSeq = seq
+			res.BrokenDecisionID = decID
+			res.Reason = "malformed record_json payload"
+			res.TotalRows = res.ChainedRows + res.LegacyRows
+			return res, nil
+		}
+		if parsed.DecisionID != decID ||
+			parsed.SessionID != sessID ||
+			parsed.AgentID != agentID ||
+			parsed.TraceID != traceID ||
+			parsed.TimestampMs != tsMs ||
+			parsed.Action != action ||
+			parsed.RuleLayer != ruleLayer ||
+			parsed.RuleID != ruleID ||
+			parsed.TrifectaLegs.Count != trifectaLegs {
+			res.Valid = false
+			res.BrokenSeq = seq
+			res.BrokenDecisionID = decID
+			res.Reason = "SQL index column mismatch vs record_json (column forgery detected)"
+			res.TotalRows = res.ChainedRows + res.LegacyRows
+			return res, nil
+		}
+		res.HeadHash = entryHash
+		expectedSeq++
+		expectedPrev = entryHash
+	}
+	if err := rows.Err(); err != nil {
+		return ChainVerifyResult{}, err
+	}
+	res.TotalRows = res.ChainedRows + res.LegacyRows
+	return res, nil
+}
+
+// SaveKill persists an emergency kill-switch entry to SQLite `killed_entities`.
+func (s *Store) SaveKill(ctx context.Context, entityType, entityID, reason string, killedAtMs int64) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if killedAtMs == 0 {
+		killedAtMs = time.Now().UnixMilli()
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO killed_entities (entity_type, entity_id, reason, killed_at_ms)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+    reason = excluded.reason,
+    killed_at_ms = excluded.killed_at_ms
+`, entityType, entityID, reason, killedAtMs)
+	return err
+}
+
+// LoadKills returns all persisted killed sessions/agents for cold-start hydration.
+func (s *Store) LoadKills(ctx context.Context) ([]KilledEntity, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT entity_type, entity_id, reason, killed_at_ms FROM killed_entities`)
+	if err != nil {
+		return nil, fmt.Errorf("query killed_entities: %w", err)
+	}
+	defer rows.Close()
+
+	var out []KilledEntity
+	for rows.Next() {
+		var k KilledEntity
+		if err := rows.Scan(&k.EntityType, &k.EntityID, &k.Reason, &k.KilledAtMs); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
 	}
 	return out, rows.Err()
 }

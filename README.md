@@ -56,8 +56,8 @@ Copy-paste recipes:
 
 ### Docker
 ```bash
-docker build -t taintwall:0.2.0 .
-docker run --rm -p 8080:8080 -p 127.0.0.1:8081:8081 taintwall:0.2.0
+docker build -t taintwall:0.3.0 .
+docker run --rm -p 8080:8080 -p 127.0.0.1:8081:8081 taintwall:0.3.0
 ```
 
 ---
@@ -68,9 +68,11 @@ docker run --rm -p 8080:8080 -p 127.0.0.1:8081:8081 taintwall:0.2.0
 |---|---|
 | `taintwall observe` | Passive proxy mode (`--config`, `--preset`, `--db`); pins hashes & records metadata-only traces |
 | `taintwall propose` | Generates least-privilege pinned `taintwall.yaml` + Easy/Medium/Hard Preset Impact Preview |
-| `taintwall serve` | Runs reverse proxy (`:8080`) + loopback JSON API (`127.0.0.1:8081/api/v1/{health,metrics,sessions,audit,policy}`) |
-| `taintwall policy import` | Atomically hot-reloads per-agent allowlists, budgets, pins, and CEL rules (`--mode merge\|replace`, or `SIGHUP`) |
-| `taintwall audit` | Prints causal Decision-Reason trees (`--last`, `--session`, `--agent`, `--json`) and handles `--approve <id>` |
+| `taintwall report` | Generates self-contained 15-min static HTML/SVG **Toxic-Flow & Compliance Report** (`--db`, `--out`, `--session`) |
+| `taintwall serve` | Runs reverse proxy (`:8080`) + loopback JSON API (`127.0.0.1:8081/api/v1/{health,metrics,sessions,audit,policy,kill}`) |
+| `taintwall policy import` | Atomically hot-reloads per-agent allowlists, flow transitions, budgets, pins, and CEL rules (`--mode merge\|replace`, or `SIGHUP`) |
+| `taintwall kill` | One-click emergency session/agent revocation (`--session`, `--agent`, `--reason`) clearing handles & pending HITL |
+| `taintwall audit` | Prints causal Decision-Reason trees (`--last`, `--session`, `--agent`, `--json`), handles `--approve <id>`, or verifies SHA-256 hash chains (`--verify`) |
 | `taintwall demo` | `<10s` offline Lethal Trifecta + opaque handle demo |
 | `taintwall version` | Prints binary version |
 

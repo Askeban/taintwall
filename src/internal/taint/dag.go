@@ -50,6 +50,7 @@ func (s State) String() string {
 var (
 	ErrUnknownParentSession = errors.New("UNKNOWN_PARENT_SESSION")
 	ErrAgentIDMismatch      = errors.New("AGENT_ID_MISMATCH")
+	ErrSessionKilled        = errors.New("SESSION_KILLED")
 )
 
 // AncestorNode records one causal taint transition in a session's DAG.
@@ -91,6 +92,36 @@ type AgentMetaPersister interface {
 	SaveSessionAgentMeta(ctx context.Context, sessionID, agentID string, ancestorAgents []string, totalCalls int, toolCounts map[string]int) error
 }
 
+// PersistedKill records a persisted session or agent kill-switch state.
+type PersistedKill struct {
+	EntityType string `json:"entity_type"` // "session" | "agent"
+	EntityID   string `json:"entity_id"`
+	Reason     string `json:"reason,omitempty"`
+	KilledAtMs int64  `json:"killed_at_ms"`
+}
+
+// KillPersister persists emergency kill-switch tombstones across proxy restarts.
+type KillPersister interface {
+	SaveKill(ctx context.Context, entityType, entityID, reason string, killedAtMs int64) error
+	LoadKills(ctx context.Context) ([]PersistedKill, error)
+}
+
+// KillSyncPersister detects out-of-process SQLite updates (e.g. offline CLI kill).
+type KillSyncPersister interface {
+	DataVersion(ctx context.Context) (int64, error)
+}
+
+// AgentSessionsPersister resolves cold-fallback sessions belonging directly or transitively to an agent.
+type AgentSessionsPersister interface {
+	ListSessionsByAgent(ctx context.Context, agentID string) ([]string, error)
+}
+
+// FlowPersister persists deterministic L0_FLOW_TRANSITION history across TTL eviction/restarts.
+type FlowPersister interface {
+	SaveSessionFlow(ctx context.Context, sessionID string, completed []string, lastSrv, lastTool string) error
+	LoadSessionFlow(ctx context.Context, sessionID string) ([]string, string, string, bool, error)
+}
+
 type inFlightSource struct {
 	id       uint64
 	server   string
@@ -124,6 +155,10 @@ type Session struct {
 	untrustedEntities   map[string]struct{}
 	totalToolCalls      int
 	toolCallCounts      map[string]int
+	completedTools      map[string]struct{}
+	lastCompletedServer string
+	lastCompletedTool   string
+	flowInFlight        bool
 	createdAt           time.Time
 	updatedAt           time.Time
 }
@@ -204,6 +239,68 @@ func (s *Session) RecordToolCall(server, tool string) {
 	s.totalToolCalls++
 	s.toolCallCounts[key]++
 	s.updatedAt = time.Now()
+}
+
+// RecordToolCompleted records an executed MCP tool for L0_FLOW_TRANSITION sequencing.
+// Scopes non-empty servers to "server__tool" to prevent cross-server tool name spoofing.
+func (s *Session) RecordToolCompleted(server, tool string) {
+	toolNorm := strings.ToLower(strings.TrimSpace(tool))
+	if s == nil || toolNorm == "" {
+		return
+	}
+	srvNorm := strings.ToLower(strings.TrimSpace(server))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.completedTools == nil {
+		s.completedTools = make(map[string]struct{})
+	}
+	if srvNorm != "" {
+		s.completedTools[srvNorm+"__"+toolNorm] = struct{}{}
+	} else {
+		s.completedTools[toolNorm] = struct{}{}
+	}
+	s.lastCompletedServer = srvNorm
+	s.lastCompletedTool = toolNorm
+	s.updatedAt = time.Now()
+}
+
+// TryAcquireFlowSlot atomically reserves the per-session flow transition slot so
+// concurrent requests cannot bypass sequential allowed_transitions rules.
+func (s *Session) TryAcquireFlowSlot() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flowInFlight {
+		return false
+	}
+	s.flowInFlight = true
+	return true
+}
+
+// ReleaseFlowSlot releases the per-session flow transition slot.
+func (s *Session) ReleaseFlowSlot() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.flowInFlight = false
+	s.mu.Unlock()
+}
+
+// FlowHistory returns a snapshot of completed tools and the most recent completed tool.
+func (s *Session) FlowHistory() (completed map[string]struct{}, lastServer string, lastTool string) {
+	if s == nil {
+		return nil, "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make(map[string]struct{}, len(s.completedTools))
+	for k := range s.completedTools {
+		cp[k] = struct{}{}
+	}
+	return cp, s.lastCompletedServer, s.lastCompletedTool
 }
 
 // AgentID returns the Turn-0 locked agent identifier for this session.
@@ -368,13 +465,17 @@ func (s *Session) SetTailScanState(count int, prefixHash [32]byte) {
 
 // DAG manages all active sessions, sub-agent inheritance, F06 barriers, and memory taint.
 type DAG struct {
-	mu             sync.RWMutex
-	sessions       map[string]*Session
-	memoryTaint    map[string]State
-	trustedTargets map[string]struct{}
-	ttl            time.Duration
-	barrierTimeout time.Duration
-	persister      Persister
+	mu              sync.RWMutex
+	killSyncMu      sync.Mutex
+	lastDataVersion int64
+	sessions        map[string]*Session
+	memoryTaint     map[string]State
+	trustedTargets  map[string]struct{}
+	killedSessions  map[string]PersistedKill
+	killedAgents    map[string]PersistedKill
+	ttl             time.Duration
+	barrierTimeout  time.Duration
+	persister       Persister
 }
 
 // SetTrustedTargets configures explicit taintwall.yaml trusted_targets for M1 entity extraction.
@@ -406,13 +507,275 @@ func NewDAG(ttl, barrierTimeout time.Duration, persister Persister) *DAG {
 	if barrierTimeout <= 0 {
 		barrierTimeout = config.DefaultSourceBarrierTimeout
 	}
-	return &DAG{
+	d := &DAG{
 		sessions:       make(map[string]*Session),
 		memoryTaint:    make(map[string]State),
+		killedSessions: make(map[string]PersistedKill),
+		killedAgents:   make(map[string]PersistedKill),
 		ttl:            ttl,
 		barrierTimeout: barrierTimeout,
 		persister:      persister,
 	}
+	_ = d.InitKills(context.Background())
+	return d
+}
+
+// InitKills hydrates persisted kill-switch tombstones from SQLite, returning any DB error
+// so startup fails closed instead of silently resurrecting killed sessions/agents.
+func (d *DAG) InitKills(ctx context.Context) error {
+	if d == nil || d.persister == nil {
+		return nil
+	}
+	kp, ok := d.persister.(KillPersister)
+	if !ok {
+		return nil
+	}
+	d.killSyncMu.Lock()
+	defer d.killSyncMu.Unlock()
+
+	kills, err := kp.LoadKills(ctx)
+	if err != nil {
+		return err
+	}
+	var dv int64
+	if sp, ok := d.persister.(KillSyncPersister); ok {
+		dv, _ = sp.DataVersion(ctx)
+	}
+	d.applyKillsLocked(kills, dv)
+	return nil
+}
+
+// SyncKills refreshes the kill cache if an external process modified SQLite (PRAGMA data_version).
+func (d *DAG) SyncKills(ctx context.Context) {
+	if d == nil || d.persister == nil {
+		return
+	}
+	kp, ok := d.persister.(KillPersister)
+	if !ok {
+		return
+	}
+	sp, ok := d.persister.(KillSyncPersister)
+	if !ok {
+		return
+	}
+	d.killSyncMu.Lock()
+	defer d.killSyncMu.Unlock()
+
+	dv, err := sp.DataVersion(ctx)
+	if err != nil || dv == d.lastDataVersion {
+		return
+	}
+	kills, err := kp.LoadKills(ctx)
+	if err != nil {
+		return
+	}
+	d.applyKillsLocked(kills, dv)
+}
+
+func (d *DAG) applyKillsLocked(kills []PersistedKill, dataVersion int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.killedSessions == nil {
+		d.killedSessions = make(map[string]PersistedKill)
+	}
+	if d.killedAgents == nil {
+		d.killedAgents = make(map[string]PersistedKill)
+	}
+	for _, k := range kills {
+		switch k.EntityType {
+		case "session":
+			d.killedSessions[k.EntityID] = k
+			delete(d.sessions, k.EntityID)
+		case "agent":
+			d.killedAgents[k.EntityID] = k
+			for sid, sess := range d.sessions {
+				if sessionBelongsToAgent(sess, k.EntityID) {
+					delete(d.sessions, sid)
+				}
+			}
+		}
+	}
+	if dataVersion != 0 {
+		d.lastDataVersion = dataVersion
+	}
+}
+
+func sessionBelongsToAgent(sess *Session, targetAgentID string) bool {
+	if sess == nil || targetAgentID == "" {
+		return false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.agentID == targetAgentID || sess.parentAgentID == targetAgentID {
+		return true
+	}
+	for _, anc := range sess.ancestorAgentIDs {
+		if anc == targetAgentID {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordToolCompleted records a genuinely succeeded MCP tool call in memory and SQLite.
+func (d *DAG) RecordToolCompleted(ctx context.Context, sess *Session, server, tool string) {
+	if sess == nil {
+		return
+	}
+	sess.RecordToolCompleted(server, tool)
+	if d == nil || d.persister == nil {
+		return
+	}
+	fp, ok := d.persister.(FlowPersister)
+	if !ok {
+		return
+	}
+	completed, lastSrv, lastTool := sess.FlowHistory()
+	list := make([]string, 0, len(completed))
+	for k := range completed {
+		list = append(list, k)
+	}
+	sess.mu.Lock()
+	sid := sess.id
+	sess.mu.Unlock()
+	_ = fp.SaveSessionFlow(ctx, sid, list, lastSrv, lastTool)
+}
+
+// KillSession revokes sessionID immediately, evicts it from RAM, and persists the kill tombstone.
+func (d *DAG) KillSession(ctx context.Context, sessionID, reason string) error {
+	if d == nil || sessionID == "" {
+		return fmt.Errorf("session_id is required")
+	}
+	nowMs := time.Now().UnixMilli()
+	rec := PersistedKill{
+		EntityType: "session",
+		EntityID:   sessionID,
+		Reason:     reason,
+		KilledAtMs: nowMs,
+	}
+	d.mu.Lock()
+	if d.killedSessions == nil {
+		d.killedSessions = make(map[string]PersistedKill)
+	}
+	d.killedSessions[sessionID] = rec
+	delete(d.sessions, sessionID)
+	d.mu.Unlock()
+
+	if kp, ok := d.persister.(KillPersister); ok && d.persister != nil {
+		return kp.SaveKill(ctx, "session", sessionID, reason, nowMs)
+	}
+	return nil
+}
+
+// KillAgent revokes agentID immediately, evicts all its active RAM sessions, and persists the kill tombstone.
+func (d *DAG) KillAgent(ctx context.Context, agentID, reason string) ([]string, error) {
+	if d == nil || agentID == "" {
+		return nil, fmt.Errorf("agent_id is required")
+	}
+	nowMs := time.Now().UnixMilli()
+	rec := PersistedKill{
+		EntityType: "agent",
+		EntityID:   agentID,
+		Reason:     reason,
+		KilledAtMs: nowMs,
+	}
+	var evictedSessionIDs []string
+	d.mu.Lock()
+	if d.killedAgents == nil {
+		d.killedAgents = make(map[string]PersistedKill)
+	}
+	d.killedAgents[agentID] = rec
+	for sid, sess := range d.sessions {
+		if sessionBelongsToAgent(sess, agentID) {
+			evictedSessionIDs = append(evictedSessionIDs, sid)
+			delete(d.sessions, sid)
+		}
+	}
+	d.mu.Unlock()
+
+	if ap, ok := d.persister.(AgentSessionsPersister); ok && d.persister != nil {
+		if coldSIDs, err := ap.ListSessionsByAgent(ctx, agentID); err == nil {
+			seen := make(map[string]struct{}, len(evictedSessionIDs))
+			for _, s := range evictedSessionIDs {
+				seen[s] = struct{}{}
+			}
+			for _, cs := range coldSIDs {
+				if _, ok := seen[cs]; !ok && cs != "" {
+					seen[cs] = struct{}{}
+					evictedSessionIDs = append(evictedSessionIDs, cs)
+				}
+			}
+		}
+	}
+
+	if kp, ok := d.persister.(KillPersister); ok && d.persister != nil {
+		if err := kp.SaveKill(ctx, "agent", agentID, reason, nowMs); err != nil {
+			return evictedSessionIDs, err
+		}
+	}
+	return evictedSessionIDs, nil
+}
+
+// IsKilled reports whether sessionID or agentID has been emergency-killed.
+func (d *DAG) IsKilled(sessionID, agentID string) (killed bool, kind string, reason string) {
+	return d.IsKilledLineage(context.Background(), []string{sessionID}, []string{agentID})
+}
+
+// IsKilledLineage syncs cross-process kill tombstones and checks every session ID and agent ID in lineage.
+func (d *DAG) IsKilledLineage(ctx context.Context, sessionIDs, agentIDs []string) (killed bool, kind string, reason string) {
+	if d == nil {
+		return false, "", ""
+	}
+	d.SyncKills(ctx)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, sid := range sessionIDs {
+		if sid == "" {
+			continue
+		}
+		if rec, ok := d.killedSessions[sid]; ok {
+			return true, "session", rec.Reason
+		}
+	}
+	for _, aid := range agentIDs {
+		if aid == "" {
+			continue
+		}
+		if rec, ok := d.killedAgents[aid]; ok {
+			return true, "agent", rec.Reason
+		}
+	}
+	return false, "", ""
+}
+
+func (d *DAG) isKilledLocked(sid, parentSID, agentID, parentAgentID string, ancestorAgents []string) (bool, string) {
+	if rec, ok := d.killedSessions[sid]; ok {
+		return true, "session killed: " + rec.Reason
+	}
+	if parentSID != "" {
+		if rec, ok := d.killedSessions[parentSID]; ok {
+			return true, "parent session killed: " + rec.Reason
+		}
+	}
+	if agentID != "" {
+		if rec, ok := d.killedAgents[agentID]; ok {
+			return true, "agent killed: " + rec.Reason
+		}
+	}
+	if parentAgentID != "" {
+		if rec, ok := d.killedAgents[parentAgentID]; ok {
+			return true, "parent agent killed: " + rec.Reason
+		}
+	}
+	for _, anc := range ancestorAgents {
+		if anc == "" {
+			continue
+		}
+		if rec, ok := d.killedAgents[anc]; ok {
+			return true, "ancestor agent killed: " + rec.Reason
+		}
+	}
+	return false, ""
 }
 
 // GetOrCreateSession resolves an existing session or initializes a new one with
@@ -420,7 +783,12 @@ func NewDAG(ttl, barrierTimeout time.Duration, persister Persister) *DAG {
 func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID string, preset config.Preset) (*Session, string, error) {
 	now := time.Now()
 
+	d.SyncKills(ctx)
 	d.mu.RLock()
+	if killed, kMsg := d.isKilledLocked(sid, parentSID, agentID, "", nil); killed {
+		d.mu.RUnlock()
+		return nil, "", fmt.Errorf("%w: %s", ErrSessionKilled, kMsg)
+	}
 	if existing, ok := d.sessions[sid]; ok {
 		d.mu.RUnlock()
 		existing.mu.Lock()
@@ -482,6 +850,9 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	var restoredAncAgents []string
 	var restoredTotalCalls int
 	var restoredToolCounts map[string]int
+	var restoredCompletedTools []string
+	var restoredLastSrv, restoredLastTool string
+	var restoredFlowFound bool
 	var restoredFromDB bool
 	if d.persister != nil {
 		pID, mask, found, err := d.persister.LoadSessionState(ctx, sid)
@@ -504,6 +875,15 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 				restoredAncAgents = rAnc
 				restoredTotalCalls = rCalls
 				restoredToolCounts = rCounts
+			}
+		}
+		if fp, ok := d.persister.(FlowPersister); ok {
+			fComp, fSrv, fTool, fFound, fErr := fp.LoadSessionFlow(ctx, sid)
+			if fErr == nil && fFound {
+				restoredCompletedTools = fComp
+				restoredLastSrv = fSrv
+				restoredLastTool = fTool
+				restoredFlowFound = len(fComp) > 0 || fTool != ""
 			}
 		}
 	}
@@ -612,8 +992,41 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	if restoredToolCounts == nil {
 		restoredToolCounts = make(map[string]int)
 	}
+	initCompleted := make(map[string]struct{}, len(restoredCompletedTools))
+	for _, ct := range restoredCompletedTools {
+		if ct != "" {
+			initCompleted[ct] = struct{}{}
+		}
+	}
+	initLastSrv := restoredLastSrv
+	initLastTool := restoredLastTool
+	if parentSID != "" && !restoredFlowFound {
+		d.mu.RLock()
+		parentSess, hasParentRAM := d.sessions[parentSID]
+		d.mu.RUnlock()
+		if hasParentRAM {
+			pComp, pSrv, pTool := parentSess.FlowHistory()
+			for ct := range pComp {
+				initCompleted[ct] = struct{}{}
+			}
+			initLastSrv = pSrv
+			initLastTool = pTool
+		} else if fp, ok := d.persister.(FlowPersister); ok && d.persister != nil {
+			if pComp, pSrv, pTool, pFound, pErr := fp.LoadSessionFlow(ctx, parentSID); pErr == nil && pFound {
+				for _, ct := range pComp {
+					initCompleted[ct] = struct{}{}
+				}
+				initLastSrv = pSrv
+				initLastTool = pTool
+			}
+		}
+	}
 
 	d.mu.Lock()
+	if killed, kMsg := d.isKilledLocked(sid, parentSID, agentID, initParentAgentID, initAncAgentIDs); killed {
+		d.mu.Unlock()
+		return nil, "", fmt.Errorf("%w: %s", ErrSessionKilled, kMsg)
+	}
 	if existing, ok := d.sessions[sid]; ok {
 		d.mu.Unlock()
 		existing.mu.Lock()
@@ -642,6 +1055,9 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		untrustedEntities:   initUntrustedEntities,
 		totalToolCalls:      restoredTotalCalls,
 		toolCallCounts:      restoredToolCounts,
+		completedTools:      initCompleted,
+		lastCompletedServer: initLastSrv,
+		lastCompletedTool:   initLastTool,
 		createdAt:           now,
 		updatedAt:           now,
 	}

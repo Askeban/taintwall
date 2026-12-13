@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -39,11 +40,17 @@ type PolicyController interface {
 	PolicySummary() httpproxy.PolicySummary
 }
 
-// NewHandler constructs the read-only v1 JSON API mux plus token-gated approval & policy endpoints.
+// KillController exposes immediate session/agent kill-switch revocation.
+type KillController interface {
+	Kill(ctx context.Context, entityType, entityID, reason string) error
+}
+
+// NewHandler constructs the read-only v1 JSON API mux plus token-gated approval, policy & kill endpoints.
 func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handler {
 	mux := http.NewServeMux()
 	s3, _ := src.(Slice3Source)
 	pc, _ := src.(PolicyController)
+	kc, _ := src.(KillController)
 
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		var m httpproxy.HealthMetrics
@@ -215,6 +222,56 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(tkt)
+	})
+
+	mux.HandleFunc("POST /api/v1/kill", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdminToken(cfg, w, r, "KILL_API_TOKEN_NOT_CONFIGURED") {
+			return
+		}
+		if kc == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "KILL_CONTROLLER_UNAVAILABLE", "kill controller not initialized")
+			return
+		}
+		var body struct {
+			SessionID string `json:"session_id"`
+			AgentID   string `json:"agent_id"`
+			Reason    string `json:"reason"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "INVALID_JSON", "expected JSON body with session_id or agent_id")
+			return
+		}
+		sid := strings.TrimSpace(body.SessionID)
+		aid := strings.TrimSpace(body.AgentID)
+		if sid == "" && aid == "" {
+			writeAPIError(w, http.StatusBadRequest, "MISSING_TARGET", "session_id or agent_id is required")
+			return
+		}
+		reason := strings.TrimSpace(body.Reason)
+		if reason == "" {
+			reason = "emergency operator kill switch"
+		} else if len(reason) > 512 {
+			reason = reason[:512]
+		}
+		if sid != "" {
+			if err := kc.Kill(r.Context(), "session", sid, reason); err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "KILL_FAILED", err.Error())
+				return
+			}
+		}
+		if aid != "" {
+			if err := kc.Kill(r.Context(), "agent", aid, reason); err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "KILL_FAILED", err.Error())
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":     "killed",
+			"session_id": sid,
+			"agent_id":   aid,
+			"reason":     reason,
+		})
 	})
 
 	return mux

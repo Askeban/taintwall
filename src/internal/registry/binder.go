@@ -58,20 +58,24 @@ type mcpToolSignature struct {
 //   - Tier 2: Suffix + normalized parameter-key structural match (ignores wrapper schema mutations)
 //   - Tier 3: Observed runtime binding persisted across observe -> propose
 type Binder struct {
-	mu           sync.RWMutex
-	aliases      map[string]BoundTool          // Tier 1 explicit config aliases: llmName -> (server, tool)
-	pinnedBySrv  map[string]map[string]bool    // server -> toolName -> true
-	mcpTools     map[string]mcpToolSignature   // "server\x00tool" -> signature
-	observed     map[string]BoundTool          // Tier 3 observed bindings: llmName -> (server, tool)
+	mu               sync.RWMutex
+	aliases          map[string]BoundTool        // Tier 1 explicit config aliases: llmName -> (server, tool)
+	pinnedBySrv      map[string]map[string]bool  // server -> toolName -> true (verified enforce tools)
+	mcpTools         map[string]mcpToolSignature // "server\x00tool" -> signature (verified enforce tools)
+	observedBySrv    map[string]map[string]bool  // isolated ModeObserve tools (never read by BindEnforce)
+	observedMCPTools map[string]mcpToolSignature // isolated ModeObserve signatures (never read by BindEnforce)
+	observed         map[string]BoundTool        // Tier 3 observed bindings: llmName -> (server, tool)
 }
 
 // NewBinder creates a thread-safe F08 3-tier tool binder.
 func NewBinder() *Binder {
 	return &Binder{
-		aliases:     make(map[string]BoundTool),
-		pinnedBySrv: make(map[string]map[string]bool),
-		mcpTools:    make(map[string]mcpToolSignature),
-		observed:    make(map[string]BoundTool),
+		aliases:          make(map[string]BoundTool),
+		pinnedBySrv:      make(map[string]map[string]bool),
+		mcpTools:         make(map[string]mcpToolSignature),
+		observedBySrv:    make(map[string]map[string]bool),
+		observedMCPTools: make(map[string]mcpToolSignature),
+		observed:         make(map[string]BoundTool),
 	}
 }
 
@@ -155,6 +159,36 @@ func (b *Binder) RegisterMCPTool(serverName string, tool ToolDefinition) {
 	b.mcpTools[serverName+"\x00"+toolName] = sig
 }
 
+// RegisterObservedMCPTool indexes a ModeObserve MCP tool in isolated maps so
+// enforce-mode BindEnforce is never poisoned or made Tier-2 ambiguous by observe traffic.
+func (b *Binder) RegisterObservedMCPTool(serverName string, tool ToolDefinition) {
+	toolName := strings.TrimSpace(tool.Name)
+	if serverName == "" || toolName == "" {
+		return
+	}
+	keys, hasSchema := ExtractNormalizedParamKeys(tool.InputSchema)
+	sig := mcpToolSignature{
+		serverName: serverName,
+		toolName:   toolName,
+		normName:   normalizeToolName(toolName),
+		paramKeys:  keys,
+		hasSchema:  hasSchema,
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.observedBySrv == nil {
+		b.observedBySrv = make(map[string]map[string]bool)
+	}
+	if b.observedBySrv[serverName] == nil {
+		b.observedBySrv[serverName] = make(map[string]bool)
+	}
+	key := serverName + "\x00" + toolName
+	if _, exists := b.observedMCPTools[key]; exists || len(b.observedMCPTools) < maxObservedServerEntries {
+		b.observedBySrv[serverName][toolName] = true
+		b.observedMCPTools[key] = sig
+	}
+}
+
 // RecordObservedBinding stores a Tier-3 runtime-observed LLM<->MCP mapping.
 func (b *Binder) RecordObservedBinding(llmName, serverName, mcpToolName string) {
 	llmName = strings.TrimSpace(llmName)
@@ -170,8 +204,23 @@ func (b *Binder) RecordObservedBinding(llmName, serverName, mcpToolName string) 
 	}
 }
 
-// Bind resolves an LLM tool declaration to an MCP (server, tool) using F08 Tiers 1-3.
+// Bind resolves an LLM tool declaration using verified tools (or isolated observe tools if none enforced yet).
 func (b *Binder) Bind(llmTool LLMToolSpec) (BoundTool, bool) {
+	return b.bindInternal(llmTool, true)
+}
+
+// BindEnforce resolves an LLM tool strictly against configured/verified enforce registrations.
+// Isolated ModeObserve registrations are NEVER consulted, blocking cross-agent Tier-2 ambiguity poisoning.
+func (b *Binder) BindEnforce(llmTool LLMToolSpec) (BoundTool, bool) {
+	return b.bindInternal(llmTool, false)
+}
+
+// BindObserve resolves an LLM tool during ModeObserve discovery against both verified and observed tools.
+func (b *Binder) BindObserve(llmTool LLMToolSpec) (BoundTool, bool) {
+	return b.bindInternal(llmTool, true)
+}
+
+func (b *Binder) bindInternal(llmTool LLMToolSpec, allowObservedFallback bool) (BoundTool, bool) {
 	name := strings.TrimSpace(llmTool.Name)
 	if name == "" {
 		return BoundTool{}, false
@@ -180,20 +229,26 @@ func (b *Binder) Bind(llmTool LLMToolSpec) (BoundTool, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
+	includeObserved := allowObservedFallback && (len(b.mcpTools) == 0 || allowObservedFallback)
+	// Never consult observed maps when enforce-only is requested.
+	if !allowObservedFallback {
+		includeObserved = false
+	}
+
 	// Tier 1a: Explicit configured alias map.
 	if bound, ok := b.aliases[name]; ok {
 		return bound, true
 	}
 
 	// Tier 1b: Canonical prefix conventions (<srv>__<tool>, <srv>:<tool>, <srv>.<tool>, mcp__<srv>__<tool>).
-	if bound, ok := b.matchCanonicalPrefixLocked(name); ok {
+	if bound, ok := b.matchCanonicalPrefixLocked(name, includeObserved); ok {
 		return bound, true
 	}
 
 	// Tier 2: Suffix + normalized parameter-key structural match (ignores wrapper schema mutations).
 	llmNorm := normalizeToolName(name)
 	llmKeys, llmHasSchema := ExtractNormalizedParamKeys(llmTool.Parameters)
-	if bound, ok := b.matchStructuralLocked(name, llmNorm, llmKeys, llmHasSchema); ok {
+	if bound, ok := b.matchStructuralLocked(name, llmNorm, llmKeys, llmHasSchema, includeObserved); ok {
 		return bound, true
 	}
 
@@ -205,7 +260,7 @@ func (b *Binder) Bind(llmTool LLMToolSpec) (BoundTool, bool) {
 	return BoundTool{}, false
 }
 
-func (b *Binder) matchCanonicalPrefixLocked(llmName string) (BoundTool, bool) {
+func (b *Binder) matchCanonicalPrefixLocked(llmName string, includeObserved bool) (BoundTool, bool) {
 	trimmed := strings.TrimPrefix(llmName, "mcp__")
 	seps := []string{"__", ":", ".", "/"}
 	for _, sep := range seps {
@@ -222,11 +277,20 @@ func (b *Binder) matchCanonicalPrefixLocked(llmName string) (BoundTool, bool) {
 				Tier:       Tier1Alias,
 			}, true
 		}
+		if includeObserved {
+			if tools, ok := b.observedBySrv[srv]; ok && tools[tool] {
+				return BoundTool{
+					ServerName: srv,
+					ToolName:   tool,
+					Tier:       Tier1Alias,
+				}, true
+			}
+		}
 	}
 	return BoundTool{}, false
 }
 
-func (b *Binder) matchStructuralLocked(llmRaw, llmNorm string, llmKeys []string, llmHasSchema bool) (BoundTool, bool) {
+func (b *Binder) matchStructuralLocked(llmRaw, llmNorm string, llmKeys []string, llmHasSchema bool, includeObserved bool) (BoundTool, bool) {
 	var matches []mcpToolSignature
 	for _, sig := range b.mcpTools {
 		if !hasToolNameSuffix(llmRaw, llmNorm, sig.toolName, sig.normName) {
@@ -237,10 +301,27 @@ func (b *Binder) matchStructuralLocked(llmRaw, llmNorm string, llmKeys []string,
 				continue
 			}
 		} else if len(llmKeys) > 0 || len(sig.paramKeys) > 0 {
-			// If one side declares parameter keys and the other does not, do not match structurally.
 			continue
 		}
 		matches = append(matches, sig)
+	}
+	if includeObserved {
+		for key, sig := range b.observedMCPTools {
+			if _, dup := b.mcpTools[key]; dup {
+				continue
+			}
+			if !hasToolNameSuffix(llmRaw, llmNorm, sig.toolName, sig.normName) {
+				continue
+			}
+			if llmHasSchema && sig.hasSchema {
+				if !stringSlicesEqual(llmKeys, sig.paramKeys) {
+					continue
+				}
+			} else if len(llmKeys) > 0 || len(sig.paramKeys) > 0 {
+				continue
+			}
+			matches = append(matches, sig)
+		}
 	}
 	// Ambiguous structural match (>1 candidate): fail-closed, fall through to Tier 3 / unbound.
 	if len(matches) == 1 {

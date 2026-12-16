@@ -9,6 +9,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,17 +23,24 @@ import (
 	"github.com/sec-company/taintwall/internal/taint"
 )
 
-// CallContext carries optional per-HTTP-request headers & session context for Slice 3/v0.3.
+// CallContext carries optional per-HTTP-request headers & session context for Slice 3/v0.3+.
 type CallContext struct {
-	Session         *taint.Session
-	AgentID         string
-	TraceID         string
-	ApprovalHeader  string   // X-Taintwall-Approval-ID
-	ToolCallID      string   // optional X-Tool-Call-ID
-	McpMethodHeader string   // optional MCP 2026-07-28 Mcp-Method header (legacy single-value)
-	McpNameHeader   string   // optional MCP 2026-07-28 Mcp-Name header (legacy single-value)
-	McpMethodValues []string // raw multi-header values from http.Request.Header.Values
-	McpNameValues   []string // raw multi-header values from http.Request.Header.Values
+	Session          *taint.Session
+	AgentID          string
+	EffectiveMode    config.Mode
+	EffectivePreset  config.Preset
+	ParentAgentID    string
+	AncestorAgentIDs []string
+	ParentTainted    bool
+	PolicyCfg        *config.Config
+	PolicyEng        *policy.Engine
+	TraceID          string
+	ApprovalHeader   string   // X-Taintwall-Approval-ID
+	ToolCallID       string   // optional X-Tool-Call-ID
+	McpMethodHeader  string   // optional MCP 2026-07-28 Mcp-Method header (legacy single-value)
+	McpNameHeader    string   // optional MCP 2026-07-28 Mcp-Name header (legacy single-value)
+	McpMethodValues  []string // raw multi-header values from http.Request.Header.Values
+	McpNameValues    []string // raw multi-header values from http.Request.Header.Values
 }
 
 // ActiveToolCall tracks an allowed MCP tools/call so post-call F02 joins,
@@ -63,6 +71,13 @@ type RequestPlan struct {
 	UpstreamToolName string
 	SingleSucceeded  bool
 	CompletedByID    map[string]bool
+	EffectiveMode    config.Mode
+	EffectivePreset  config.Preset
+	AgentID          string
+	ParentAgentID    string
+	AncestorAgentIDs []string
+	ParentTainted    bool
+	PolicyEng        *policy.Engine
 }
 
 // DeniedBatchSSEFrames formats any locally denied items in a mixed batch as
@@ -99,18 +114,20 @@ type mcpPolicyState struct {
 // Interceptor enforces Slice 2 pinning/Day-0, Slice 3 IFC policy/F06/F10/F12,
 // and Slice 4 F01 Opaque Handle Capability Binding & F07 Secret Virtualization.
 type Interceptor struct {
-	reg         *registry.Registry
-	store       *audit.Store
-	mode        config.Mode
-	logger      *log.Logger
-	cfg         config.Config
-	dag         *taint.DAG
-	engine      *policy.Engine
-	policySnap  atomic.Pointer[mcpPolicyState]
-	approval    *approval.Manager
-	ring        *audit.RingBuffer
-	metrics     *audit.Metrics
-	handleStore *handles.Store
+	reg               *registry.Registry
+	store             *audit.Store
+	mode              config.Mode
+	logger            *log.Logger
+	cfg               config.Config
+	dag               *taint.DAG
+	engine            *policy.Engine
+	policySnap        atomic.Pointer[mcpPolicyState]
+	approval          *approval.Manager
+	ring              *audit.RingBuffer
+	metrics           *audit.Metrics
+	handleStore       *handles.Store
+	seenToolsMu       sync.Mutex
+	seenObservedTools map[string]struct{}
 }
 
 // NewInterceptor builds an MCP protocol interceptor (Slice 2 compatible).
@@ -163,26 +180,123 @@ func (ic *Interceptor) InspectRequest(ctx context.Context, sessionID, parentSess
 	return ic.InspectRequestWithContext(ctx, sessionID, parentSessionID, server, body, CallContext{})
 }
 
+func (ic *Interceptor) resolveMode(cctx CallContext, curEng *policy.Engine) config.Mode {
+	parentEnforce := curEng != nil && curEng.HasEnforceAncestor(cctx.ParentAgentID, cctx.AncestorAgentIDs)
+	if parentEnforce {
+		return config.ModeEnforce
+	}
+	if cctx.EffectiveMode != "" {
+		return cctx.EffectiveMode
+	}
+	if curEng != nil && cctx.AgentID != "" {
+		return curEng.EffectiveMode(cctx.AgentID, false)
+	}
+	if ic.mode != "" {
+		return ic.mode
+	}
+	return config.ModeEnforce
+}
+
+func (ic *Interceptor) planMode(plan *RequestPlan) config.Mode {
+	if plan != nil && plan.EffectiveMode != "" {
+		return plan.EffectiveMode
+	}
+	if ic.mode != "" {
+		return ic.mode
+	}
+	return config.ModeEnforce
+}
+
+func (ic *Interceptor) resolvePreset(cctx CallContext, curCfg config.Config, curEng *policy.Engine) config.Preset {
+	if cctx.EffectivePreset != "" {
+		return cctx.EffectivePreset
+	}
+	if curEng != nil {
+		return curEng.EffectivePreset(cctx.AgentID)
+	}
+	if curCfg.Preset != "" {
+		return curCfg.Preset
+	}
+	return config.PresetMedium
+}
+
+func (ic *Interceptor) markObservedToolNew(server, tool, sha string) bool {
+	if server == "" || tool == "" {
+		return false
+	}
+	key := server + "\x00" + tool + "\x00" + sha
+	ic.seenToolsMu.Lock()
+	defer ic.seenToolsMu.Unlock()
+	if ic.seenObservedTools == nil {
+		ic.seenObservedTools = make(map[string]struct{}, 64)
+	}
+	if _, ok := ic.seenObservedTools[key]; ok {
+		return false
+	}
+	if len(ic.seenObservedTools) >= 8192 {
+		return true
+	}
+	ic.seenObservedTools[key] = struct{}{}
+	return true
+}
+
 // InspectRequestWithContext evaluates an inbound MCP JSON-RPC request with full Slice 3 session & approval context.
 func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID, parentSessionID, server string, body []byte, cctx CallContext) (*RequestPlan, error) {
 	curCfg, curEng := ic.currentPolicy()
+	if cctx.PolicyEng != nil {
+		curEng = cctx.PolicyEng
+	}
+	if cctx.PolicyCfg != nil {
+		curCfg = *cctx.PolicyCfg
+	}
+	effMode := ic.resolveMode(cctx, curEng)
+	effPreset := ic.resolvePreset(cctx, curCfg, curEng)
 	reqs, isBatch, err := ParseRequestBody(body)
 	if err != nil {
-		if ic.mode == config.ModeEnforce {
+		if effMode == config.ModeEnforce {
+			ic.recordBlockedCall(cctx, isBatch, nil, taint.BlockedCallRecord{
+				RuleID:    registry.RuleL0RugPull,
+				Reason:    "INVALID_JSON_RPC",
+				ErrorCode: ErrCodeParseError,
+			})
 			return &RequestPlan{
 				IsBatch:          isBatch,
+				EffectiveMode:    effMode,
+				EffectivePreset:  effPreset,
+				AgentID:          cctx.AgentID,
+				ParentAgentID:    cctx.ParentAgentID,
+				AncestorAgentIDs: cctx.AncestorAgentIDs,
+				ParentTainted:    cctx.ParentTainted,
+				PolicyEng:        curEng,
 				ShortCircuitBody: BuildErrorObject(nil, ErrCodeParseError, "INVALID_JSON_RPC", registry.RuleL0RugPull, err.Error(), server, ""),
 			}, nil
 		}
-		return &RequestPlan{ForwardBody: body, IsBatch: isBatch}, nil
+		return &RequestPlan{
+			ForwardBody:      body,
+			IsBatch:          isBatch,
+			EffectiveMode:    effMode,
+			EffectivePreset:  effPreset,
+			AgentID:          cctx.AgentID,
+			ParentAgentID:    cctx.ParentAgentID,
+			AncestorAgentIDs: cctx.AncestorAgentIDs,
+			ParentTainted:    cctx.ParentTainted,
+			PolicyEng:        curEng,
+		}, nil
 	}
 
 	plan := &RequestPlan{
-		IsBatch:       isBatch,
-		TotalItems:    len(reqs),
-		DeniedByIndex: make(map[int]json.RawMessage),
-		ToolsListIDs:  make(map[string]bool),
-		CompletedByID: make(map[string]bool),
+		IsBatch:          isBatch,
+		TotalItems:       len(reqs),
+		DeniedByIndex:    make(map[int]json.RawMessage),
+		ToolsListIDs:     make(map[string]bool),
+		CompletedByID:    make(map[string]bool),
+		EffectiveMode:    effMode,
+		EffectivePreset:  effPreset,
+		AgentID:          cctx.AgentID,
+		ParentAgentID:    cctx.ParentAgentID,
+		AncestorAgentIDs: cctx.AncestorAgentIDs,
+		ParentTainted:    cctx.ParentTainted,
+		PolicyEng:        curEng,
 	}
 
 	var forwardItems []json.RawMessage
@@ -199,7 +313,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 	}
 
 	var mcpMethodHdr, mcpNameHdr string
-	if ic.mode == config.ModeEnforce {
+	if effMode == config.ModeEnforce {
 		if len(methodVals) > 1 || (len(methodVals) == 1 && strings.TrimSpace(methodVals[0]) == "") {
 			return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, "duplicate or empty Mcp-Method header rejected")
 		}
@@ -217,7 +331,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 		plan.UpstreamMethod = reqs[0].Method
 	}
 
-	if ic.mode == config.ModeEnforce && isBatch && (mcpMethodHdr != "" || mcpNameHdr != "") {
+	if effMode == config.ModeEnforce && isBatch && (mcpMethodHdr != "" || mcpNameHdr != "") {
 		for _, req := range reqs {
 			if mcpMethodHdr != "" && req.Method != mcpMethodHdr {
 				reason := fmt.Sprintf("Mcp-Method header %q != JSON-RPC batch method %q", mcpMethodHdr, req.Method)
@@ -237,12 +351,12 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 		}
 	}
 
-	hasFlowRules := ic.mode == config.ModeEnforce && curEng != nil && cctx.Session != nil &&
+	hasFlowRules := effMode == config.ModeEnforce && curEng != nil && cctx.Session != nil &&
 		curEng.HasFlowConstraints(cctx.AgentID, cctx.Session.AncestorAgentIDs(), cctx.Session.ParentAgentID(), cctx.Session.HasTaintedAncestor())
 	flowBatchCount := 0
 
 	for i, req := range reqs {
-		if ic.mode == config.ModeEnforce && !isBatch && mcpMethodHdr != "" && req.Method != mcpMethodHdr {
+		if effMode == config.ModeEnforce && !isBatch && mcpMethodHdr != "" && req.Method != mcpMethodHdr {
 			reason := fmt.Sprintf("Mcp-Method header %q != JSON-RPC method %q", mcpMethodHdr, req.Method)
 			deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, "", sessStateForAudit, reason)
 			if err != nil {
@@ -251,7 +365,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			plan.DeniedByIndex[i] = deniedObj
 			continue
 		}
-		if ic.mode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && req.Method != "tools/call" {
+		if effMode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && req.Method != "tools/call" {
 			reason := fmt.Sprintf("Mcp-Name header %q not permitted on method %q", mcpNameHdr, req.Method)
 			deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, "", sessStateForAudit, reason)
 			if err != nil {
@@ -273,12 +387,17 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			evalStart := time.Now()
 			toolName, rawArgs, parseErr := ParseToolCallParams(req.Params)
 			if parseErr != nil {
-				if ic.mode == config.ModeEnforce {
+				if effMode == config.ModeEnforce {
 					ic.logger.Printf("WARN MCP_TOOL_CALL_DENIED server=%s session_id=%s rule=%s reason=%v",
 						server, sessionID, registry.RuleL0RugPull, parseErr)
 					if ic.metrics != nil {
 						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0RugPull)
 					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						RuleID:    registry.RuleL0RugPull,
+						Reason:    "MALFORMED_TOOL_CALL_PARAMS",
+						ErrorCode: ErrCodePolicyDenied,
+					})
 					plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED",
 						registry.RuleL0RugPull, "MALFORMED_TOOL_CALL_PARAMS", server, "")
 					continue
@@ -290,7 +409,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			if !isBatch && plan.UpstreamToolName == "" {
 				plan.UpstreamToolName = toolName
 			}
-			if ic.mode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && toolName != mcpNameHdr {
+			if effMode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && toolName != mcpNameHdr {
 				reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC tool %q", mcpNameHdr, toolName)
 				deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, toolName, sessStateForAudit, reason)
 				if err != nil {
@@ -301,10 +420,10 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			}
 
 			// Layer 0 Slice 2 pinning / Day-0 / list_changed check.
-			regDec := ic.reg.CheckToolCall(server, toolName, ic.mode)
+			regDec := ic.reg.CheckToolCall(server, toolName, effMode)
 
 			// Observe mode: persist metadata-only event (ZERO raw args or secrets).
-			if ic.mode == config.ModeObserve && ic.store != nil {
+			if effMode == config.ModeObserve && ic.store != nil {
 				argsHash, argKeys, hosts := audit.ExtractArgMetadata(rawArgs)
 				if recErr := ic.store.RecordObservedEvent(ctx, audit.ObservedEvent{
 					SessionID:       sessionID,
@@ -339,6 +458,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 				plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED",
 					regDec.RuleID, regDec.Reason, server, toolName)
+				ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+					DecisionID: decID,
+					RuleID:     regDec.RuleID,
+					Reason:     regDec.Reason,
+					ToolName:   toolName,
+					ErrorCode:  ErrCodePolicyDenied,
+				})
 				continue
 			}
 
@@ -347,7 +473,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			sources, effSink, sinkClasses, memOp, memNS := ic.resolveToolMetadata(curCfg, server, toolName, regDec)
 			flowSlotHeld := false
 
-			if ic.mode == config.ModeEnforce && curEng != nil && ic.dag != nil && cctx.Session != nil {
+			if effMode == config.ModeEnforce && curEng != nil && ic.dag != nil && cctx.Session != nil {
 				if hasFlowRules {
 					if flowBatchCount > 0 {
 						decID := audit.NewDecisionID()
@@ -360,6 +486,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 							ic.ReleaseInFlight(cctx.Session, plan)
 							return nil, err
 						}
+						ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+							DecisionID: decID,
+							RuleID:     policy.RuleL0FlowTransition,
+							Reason:     "BATCH_FLOW_CONCURRENCY_DENIED",
+							ToolName:   toolName,
+							ErrorCode:  ErrCodePolicyDenied,
+						})
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 							"decision_id": decID,
 							"rule_id":     policy.RuleL0FlowTransition,
@@ -381,6 +514,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 							ic.ReleaseInFlight(cctx.Session, plan)
 							return nil, err
 						}
+						ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+							DecisionID: decID,
+							RuleID:     policy.RuleL0FlowTransition,
+							Reason:     "CONCURRENT_FLOW_TRANSITION_DENIED",
+							ToolName:   toolName,
+							ErrorCode:  ErrCodePolicyDenied,
+						})
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 							"decision_id": decID,
 							"rule_id":     policy.RuleL0FlowTransition,
@@ -409,6 +549,12 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					if ic.metrics != nil {
 						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0RugPull)
 					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						RuleID:    policy.RuleL0RugPull,
+						Reason:    "INVALID_JSON_ARGS",
+						ToolName:  toolName,
+						ErrorCode: ErrCodeParseError,
+					})
 					plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodeParseError, "INVALID_JSON_ARGS",
 						policy.RuleL0RugPull, canonErr.Error(), server, toolName)
 					continue
@@ -426,6 +572,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					_ = ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 						cctx.Session.State(), cctx.Session.State(), 0, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0CallBudget, budgetReason,
 						taint.TargetProvenanceResult{Status: taint.ProvenanceUnknown})
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     policy.RuleL0CallBudget,
+						Reason:     budgetReason,
+						ToolName:   toolName,
+						ErrorCode:  ErrCodePolicyDenied,
+					})
 					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 						"decision_id": decID,
 						"rule_id":     policy.RuleL0CallBudget,
@@ -438,7 +591,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 
 				// 3. F06 Per-Session Source Barrier (fail-closed Tainted+Sensitive on timeout).
-				effState, barrierMs, _ := ic.dag.WaitSourceBarrier(ctx, cctx.Session, effSink, curCfg.Preset)
+				effState, barrierMs, _ := ic.dag.WaitSourceBarrier(ctx, cctx.Session, effSink, effPreset)
 				sessState := cctx.Session.State()
 
 				// 4. Slice 3.5 Target-Arg Provenance (O(1) <500ns), Schema Decoy Guard, & C4 Stored-IPI Guard.
@@ -451,8 +604,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					targetProv.Status = taint.ProvenanceUnknown
 				}
 				storedIPI := false
-				if effSink == registry.SinkInternalWrite && targetProv.Status == taint.ProvenanceTrustedM1 {
-					storedIPI, _ = taint.CheckStoredIPIBody(argsMap, cctx.Session, curCfg.AllowedOutputDomains)
+				suspiciousURL := false
+				if effState.IsTainted() {
+					if regDec.TrustZone == config.TrustZoneInternal &&
+						(effSink == registry.SinkInternalWrite || effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive) {
+						storedIPI, _ = taint.CheckStoredIPIBody(argsMap, cctx.Session, curCfg.AllowedOutputDomains)
+					}
+					suspiciousURL, _ = taint.CheckSuspiciousRoutingURL(argsMap, curCfg.AllowedOutputDomains, cctx.Session.ProvenanceURLsSnapshot())
 				}
 				effParentSID := parentSessionID
 				if effParentSID == "" {
@@ -477,26 +635,46 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 
 				completedTools, lastSrv, lastTool := cctx.Session.FlowHistory()
+				hasRoutingKey := ic.reg != nil && ic.reg.ToolHasDeclaredRoutingKey(server, toolName, taint.IsRoutingKey)
 				pDec := curEng.EvalMCP(policy.EvalInput{
-					SessionState:          sessState,
-					EffectiveState:        effState,
-					Preset:                curCfg.Preset,
-					AgentID:               cctx.AgentID,
-					ParentAgentID:         parentAgentID,
-					AncestorAgentIDs:      ancestorAgentIDs,
-					ParentTainted:         parentTainted,
-					CompletedTools:        completedTools,
-					LastCompletedServer:   lastSrv,
-					LastCompletedTool:     lastTool,
-					Server:                server,
-					Tool:                  toolName,
-					TrustZone:             regDec.TrustZone,
-					EffectiveSink:         effSink,
-					SinkClasses:           sinkClasses,
-					Args:                  argsMap,
-					TargetProvenance:      targetProv,
-					StoredIPIBodyDetected: storedIPI,
+					SessionState:              sessState,
+					EffectiveState:            effState,
+					Preset:                    effPreset,
+					AgentID:                   cctx.AgentID,
+					ParentAgentID:             parentAgentID,
+					AncestorAgentIDs:          ancestorAgentIDs,
+					ParentTainted:             parentTainted,
+					CompletedTools:            completedTools,
+					LastCompletedServer:       lastSrv,
+					LastCompletedTool:         lastTool,
+					Server:                    server,
+					Tool:                      toolName,
+					TrustZone:                 regDec.TrustZone,
+					EffectiveSink:             effSink,
+					SinkClasses:               sinkClasses,
+					ToolHasDeclaredRoutingKey: hasRoutingKey,
+					Args:                      argsMap,
+					TargetProvenance:          targetProv,
+					StoredIPIBodyDetected:     storedIPI,
+					SuspiciousRoutingURL:      suspiciousURL,
+					HITLDisabled:              !curEng.EffectiveHITLEnabled(cctx.AgentID),
 				})
+				if pDec.Action == policy.ActionRequireApproval {
+					denials := cctx.Session.HITLDenialsForTool(server, toolName)
+					reqs := 0
+					if approvalID == "" {
+						reqs = cctx.Session.RecordHITLRequest()
+					}
+					if denials >= 2 || reqs > 10 {
+						pDec = policy.Decision{
+							Action:    policy.ActionDeny,
+							RuleLayer: policy.LayerL1,
+							RuleID:    policy.RuleL1Preset,
+							Detail:    "HITL_FLOOD_OR_REPEAT_DENY",
+							StripTool: true,
+						}
+					}
+				}
 				if ic.metrics != nil {
 					ic.metrics.ObserveLatency(time.Since(evalStart))
 				}
@@ -515,6 +693,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						ic.ReleaseInFlight(cctx.Session, plan)
 						return nil, err
 					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     pDec.RuleID,
+						Reason:     pDec.Detail,
+						ToolName:   toolName,
+						ErrorCode:  ErrCodePolicyDenied,
+					})
 					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 						"decision_id":     decID,
 						"rule_id":         pDec.RuleID,
@@ -541,12 +726,18 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					approved := false
 					if ic.approval != nil {
 						if approvalID != "" {
-							// Retry carrying explicit approval_id: MUST match exact (session, server, tool, canonicalArgsHash) and be unused.
-							if ic.approval.TryConsume(ctx, approvalID, sessionID, server, toolName, canonArgsHash) {
+							// Retry carrying explicit approval_id: MUST match exact (session, server, tool, canonicalArgsHash) AND state/policy/provenance (anti-TOCTOU).
+							if ic.approval.TryConsumeWithContext(ctx, approvalID, sessionID, server, toolName, canonArgsHash, effState.String(), curEng.PolicyVersion(), targetProv.Status) {
 								approved = true
 							} else {
 								releaseFlowOnDeny()
-								cctx.Session.ReleaseToolCall(server, toolName)
+								ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+									DecisionID: decID,
+									RuleID:     policy.RuleL1Preset,
+									Reason:     "INVALID_OR_REPLAYED_APPROVAL",
+									ToolName:   toolName,
+									ErrorCode:  ErrCodePolicyDenied,
+								})
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 									"decision_id": decID,
 									"rule_id":     policy.RuleL1Preset,
@@ -557,15 +748,42 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 								continue
 							}
 						} else {
-							// Phase 1: Sync Hold (default 25s) -> Phase 2: Async Ticket (-32002).
-							tkt, tErr := ic.approval.CreatePending(ctx, decID, sessionID, server, toolName, canonArgsHash)
+							// Phase 1: Sync Hold (default 25s) -> Phase 2: Async Ticket (-32002) with zero-blind ApprovalContext.
+							routingPreview := extractRoutingPreview(argsMap)
+							injStr := ""
+							if snap := cctx.Session.Snapshot(); snap.InjectionPoint != nil {
+								injStr = snap.InjectionPoint.Server + "#" + snap.InjectionPoint.Tool
+							}
+							actx := &approval.ApprovalContext{
+								SessionState:     sessState.String(),
+								EffectiveState:   effState.String(),
+								ConfTier:         effState.ConfTier(),
+								PolicyVersion:    curEng.PolicyVersion(),
+								TargetProvenance: targetProv.Status,
+								UntrustedFields:  append([]string(nil), targetProv.UntrustedFields...),
+								InjectionPoint:   injStr,
+								TrifectaWarning:  effState.IsTainted() && effState.IsSensitive(),
+								RoutingTargets:   routingPreview,
+							}
+							tkt, tErr := ic.approval.CreatePendingWithContext(ctx, decID, sessionID, server, toolName, canonArgsHash, actx)
 							if tErr != nil {
 								releaseFlowOnDeny()
 								cctx.Session.ReleaseToolCall(server, toolName)
+								errReason := "APPROVAL_STORE_ERROR"
+								if errors.Is(tErr, approval.ErrTooManyPending) {
+									errReason = "TOO_MANY_PENDING_APPROVALS"
+								}
+								ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+									DecisionID: decID,
+									RuleID:     policy.RuleL1Preset,
+									Reason:     errReason,
+									ToolName:   toolName,
+									ErrorCode:  ErrCodePolicyDenied,
+								})
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 									"decision_id": decID,
 									"rule_id":     policy.RuleL1Preset,
-									"reason":      "APPROVAL_STORE_ERROR",
+									"reason":      errReason,
 								})
 								continue
 							}
@@ -574,7 +792,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 								approved = true
 							} else if decided && st == approval.StatusDenied {
 								releaseFlowOnDeny()
-								cctx.Session.ReleaseToolCall(server, toolName)
+								ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+									DecisionID: decID,
+									RuleID:     policy.RuleL1Preset,
+									Reason:     "APPROVAL_DENIED",
+									ToolName:   toolName,
+									ErrorCode:  ErrCodePolicyDenied,
+								})
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 									"decision_id": decID,
 									"approval_id": tkt.ApprovalID,
@@ -585,9 +809,15 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 								})
 								continue
 							} else {
-								// Phase 2: Async Ticket (-32002 APPROVAL_REQUIRED).
+								// Phase 2: Async Ticket (-32002 APPROVAL_REQUIRED). Do NOT roll back budget on HITL timeout/deferral.
 								releaseFlowOnDeny()
-								cctx.Session.ReleaseToolCall(server, toolName)
+								ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+									DecisionID: decID,
+									RuleID:     pDec.RuleID,
+									Reason:     "APPROVAL_REQUIRED",
+									ToolName:   toolName,
+									ErrorCode:  ErrCodeApprovalRequired,
+								})
 								plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodeApprovalRequired, "APPROVAL_REQUIRED", map[string]any{
 									"approval_id":         tkt.ApprovalID,
 									"decision_id":         decID,
@@ -595,6 +825,12 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 									"expires_at":          time.UnixMilli(tkt.ExpiresAtUnixMs).UTC().Format(time.RFC3339),
 									"server":              server,
 									"tool":                toolName,
+									"effective_state":     effState.String(),
+									"conf_tier":           effState.ConfTier(),
+									"trifecta_warning":    effState.IsTainted() && effState.IsSensitive(),
+									"target_provenance":   targetProv.Status,
+									"untrusted_fields":    targetProv.UntrustedFields,
+									"routing_targets":     routingPreview,
 								})
 								continue
 							}
@@ -603,6 +839,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					if !approved {
 						releaseFlowOnDeny()
 						cctx.Session.ReleaseToolCall(server, toolName)
+						ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+							DecisionID: decID,
+							RuleID:     pDec.RuleID,
+							Reason:     "APPROVAL_REQUIRED",
+							ToolName:   toolName,
+							ErrorCode:  ErrCodePolicyDenied,
+						})
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
 							"decision_id": decID,
 							"rule_id":     pDec.RuleID,
@@ -638,6 +881,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						}
 						_ = ic.emitDecision(cctx.Session, capDecID, cctx.TraceID, server, toolName, regDec.TrustZone, effSink,
 							sessState, effState, barrierMs, "DENY_AND_STRIP", policy.LayerL0, policy.RuleL0HandleCap, "HANDLE_DEREF_DENIED", targetProv)
+						ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+							DecisionID: capDecID,
+							RuleID:     policy.RuleL0HandleCap,
+							Reason:     "HANDLE_DEREF_DENIED",
+							ToolName:   toolName,
+							ErrorCode:  ErrCodePolicyDenied,
+						})
 						plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "HANDLE_DEREF_DENIED", map[string]any{
 							"decision_id": capDecID,
 							"rule_id":     policy.RuleL0HandleCap,
@@ -662,6 +912,12 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 						if ic.metrics != nil {
 							ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0RugPull)
 						}
+						ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+							RuleID:    policy.RuleL0RugPull,
+							Reason:    "CANONICAL_ARGS_REWRITE_FAILED",
+							ToolName:  toolName,
+							ErrorCode: ErrCodePolicyDenied,
+						})
 						plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED",
 							policy.RuleL0RugPull, "CANONICAL_ARGS_REWRITE_FAILED", server, toolName)
 						continue
@@ -761,7 +1017,7 @@ func (ic *Interceptor) FinalizeCalls(ctx context.Context, sess *taint.Session, p
 // VirtualizeSSECallData runs F01 EscapeUntrustedHandles + Reverse Secret Trie +
 // F07 secret virtualization on an SSE-framed MCP tools/call data event.
 func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestPlan, data []byte) ([]byte, int, bool) {
-	if ic.handleStore == nil || ic.mode != config.ModeEnforce || sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
+	if ic.planMode(plan) != config.ModeEnforce || sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
 		return data, 0, true
 	}
 	var isUntrusted bool
@@ -774,6 +1030,10 @@ func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestP
 	}
 	if isUntrusted && sess != nil && len(data) > 0 {
 		sess.RecordUntrustedEntities(string(data))
+	}
+	if ic.handleStore == nil {
+		vc, allVirt := ic.detectUnvirtualizedSecrets(sess, plan, data)
+		return data, vc, allVirt
 	}
 	return ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, data, isUntrusted)
 }
@@ -800,11 +1060,27 @@ func (ic *Interceptor) ProcessCallResponse(ctx context.Context, sess *taint.Sess
 	out := respBody
 	virtCount := 0
 	allVirt := false
-	if ic.handleStore != nil && ic.mode == config.ModeEnforce && sess != nil && len(respBody) > 0 {
-		out, virtCount, allVirt = ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, respBody, isUntrusted)
+	if ic.planMode(plan) == config.ModeEnforce && sess != nil && len(respBody) > 0 {
+		if ic.handleStore != nil {
+			out, virtCount, allVirt = ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, respBody, isUntrusted)
+		} else {
+			virtCount, allVirt = ic.detectUnvirtualizedSecrets(sess, plan, respBody)
+		}
 	}
 	ic.FinalizeCallsWithVirtualization(ctx, sess, plan, virtCount, allVirt)
 	return out
+}
+
+// detectUnvirtualizedSecrets escalates ModeEnforce responses containing plaintext or JSON-\uXXXX secrets
+// to C2_SECRET when Opaque Shield handle virtualization is disabled.
+func (ic *Interceptor) detectUnvirtualizedSecrets(sess *taint.Session, plan *RequestPlan, data []byte) (int, bool) {
+	if ic.planMode(plan) != config.ModeEnforce || sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
+		return 0, true
+	}
+	if handles.ContainsPlaintextSecret(data) {
+		return 1, false
+	}
+	return 0, true
 }
 
 // FinalizeCallsWithVirtualization applies F02 Two-Tier Confidentiality (Tier 1 opaque-only
@@ -890,7 +1166,7 @@ func (ic *Interceptor) resolveToolMetadata(cfg config.Config, server, toolName s
 			memNS = strings.TrimSpace(tCfg.MemoryNamespace)
 		}
 	}
-	effSink, sinkClasses = registry.ResolveEffectiveSink(toolName, tz, cfgSinks)
+	effSink, sinkClasses = registry.ResolveEffectiveSinkCached(ic.reg, server, toolName, tz, cfgSinks)
 	// Heuristic memory_write / memory_read detection if not explicitly configured.
 	if memOp == "" {
 		ln := strings.ToLower(toolName)
@@ -924,7 +1200,8 @@ func (ic *Interceptor) emitDecision(
 		snap = sess.Snapshot()
 	}
 	polVer := ""
-	if _, curEng := ic.currentPolicy(); curEng != nil {
+	curCfg, curEng := ic.currentPolicy()
+	if curEng != nil {
 		polVer = curEng.PolicyVersion()
 	}
 	isEgress := effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive
@@ -944,6 +1221,14 @@ func (ic *Interceptor) emitDecision(
 			EchoRedacted: st.EchoRedacted,
 		}
 	}
+	var cfgSinks []string
+	if srvCfg, ok := curCfg.Upstreams.MCP[server]; ok {
+		if tCfg, hasTool := srvCfg.Tools[toolName]; hasTool {
+			cfgSinks = tCfg.Sinks
+		}
+	}
+	_, sinkClasses := registry.ResolveEffectiveSinkCached(ic.reg, server, toolName, tz, cfgSinks)
+	egressCapable := registry.IsEgressCapable(effSink, sinkClasses, tz, toolName)
 	return ic.ring.Enqueue(audit.DecisionRecord{
 		DecisionID:        decID,
 		SpecVersion:       "ifc-001@v0.3",
@@ -955,6 +1240,8 @@ func (ic *Interceptor) emitDecision(
 		TimestampMs:       time.Now().UnixMilli(),
 		SessionState:      sessState.String(),
 		EffectiveState:    effState.String(),
+		ConfTier:          effState.ConfTier(),
+		EgressCapable:     egressCapable,
 		InFlightBarrierMs: barrierMs,
 		Tool: &audit.ToolRef{
 			Server:    server,
@@ -1087,7 +1374,8 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 		return respBody, nil
 	}
 
-	if ic.mode == config.ModeEnforce {
+	effMode := ic.planMode(plan)
+	if effMode == config.ModeEnforce {
 		dup, err := jsonutil.HasDuplicateKeys(trimmed)
 		if err != nil || dup {
 			return nil, fmt.Errorf("upstream MCP payload rejected (malformed or duplicate-key JSON, dup=%v err=%v)", dup, err)
@@ -1099,7 +1387,7 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 
 	switch trimmed[0] {
 	case '{':
-		out, _, err := ic.inspectSingleResponseObject(ctx, sessionID, parentSessionID, server, trimmed)
+		out, _, err := ic.inspectSingleResponseObject(ctx, sessionID, parentSessionID, server, plan, trimmed)
 		if err != nil {
 			return nil, err
 		}
@@ -1112,7 +1400,7 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 	case '[':
 		var rawItems []json.RawMessage
 		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
-			if ic.mode == config.ModeEnforce {
+			if effMode == config.ModeEnforce {
 				return nil, fmt.Errorf("decode MCP batch response: %w", err)
 			}
 			return respBody, nil
@@ -1121,7 +1409,7 @@ func (ic *Interceptor) inspectJSONPayload(ctx context.Context, sessionID, parent
 		processed := make([]json.RawMessage, len(rawItems))
 		modified := false
 		for i, item := range rawItems {
-			out, changed, err := ic.inspectSingleResponseObject(ctx, sessionID, parentSessionID, server, item)
+			out, changed, err := ic.inspectSingleResponseObject(ctx, sessionID, parentSessionID, server, plan, item)
 			if err != nil {
 				return nil, err
 			}
@@ -1170,10 +1458,11 @@ func mergeBatchResponses(plan *RequestPlan, processed []json.RawMessage) ([]byte
 	return json.Marshal(merged)
 }
 
-func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionID, parentSessionID, server string, raw []byte) ([]byte, bool, error) {
+func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionID, parentSessionID, server string, plan *RequestPlan, raw []byte) ([]byte, bool, error) {
+	effMode := ic.planMode(plan)
 	var env map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &env); err != nil {
-		if ic.mode == config.ModeEnforce {
+		if effMode == config.ModeEnforce {
 			return nil, false, fmt.Errorf("decode MCP JSON-RPC object: %w", err)
 		}
 		return raw, false, nil
@@ -1192,7 +1481,7 @@ func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionI
 	}
 
 	if hasMethod && hasResult {
-		if ic.mode == config.ModeEnforce {
+		if effMode == config.ModeEnforce {
 			return nil, false, fmt.Errorf("hybrid JSON-RPC object with both method and result rejected")
 		}
 	}
@@ -1213,7 +1502,7 @@ func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionI
 
 	var rawToolEntries []json.RawMessage
 	if err := json.Unmarshal(toolsRaw, &rawToolEntries); err != nil {
-		if ic.mode == config.ModeEnforce {
+		if effMode == config.ModeEnforce {
 			return nil, false, fmt.Errorf("malformed result.tools array from server %q: %w", server, err)
 		}
 		return raw, false, nil
@@ -1223,7 +1512,7 @@ func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionI
 	for i, entry := range rawToolEntries {
 		var def registry.ToolDefinition
 		if err := json.Unmarshal(entry, &def); err != nil {
-			if ic.mode == config.ModeEnforce {
+			if effMode == config.ModeEnforce {
 				defs[i] = registry.ToolDefinition{}
 			}
 			continue
@@ -1231,28 +1520,30 @@ func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionI
 		defs[i] = def
 	}
 
-	outcome := ic.reg.EvaluateToolsList(server, defs, ic.mode)
+	outcome := ic.reg.EvaluateToolsList(server, defs, effMode)
 
-	if ic.mode == config.ModeObserve && ic.store != nil {
+	if effMode == config.ModeObserve && ic.store != nil {
 		for _, eval := range outcome.Evaluations {
 			if eval.ToolName == "" {
 				continue
 			}
-			srcs := make([]string, len(eval.InferredSources))
-			for j, s := range eval.InferredSources {
-				srcs[j] = string(s)
-			}
-			if err := ic.store.UpsertObservedTool(ctx, audit.ObservedTool{
-				ServerName:          eval.ServerName,
-				ToolName:            eval.ToolName,
-				TrustZone:           string(eval.TrustZone),
-				SchemaSHA256:        eval.SchemaSHA256,
-				CanonicalSchemaJSON: eval.CanonicalSchemaJSON,
-				InferredSources:     srcs,
-				InferredSinks:       []string{eval.EffectiveSink.String()},
-				PoisonFlags:         eval.Scan.Flags,
-			}); err != nil {
-				ic.logger.Printf("WARN upsert observed_tool %s/%s failed: %v", server, eval.ToolName, err)
+			if ic.markObservedToolNew(eval.ServerName, eval.ToolName, eval.SchemaSHA256) {
+				srcs := make([]string, len(eval.InferredSources))
+				for j, s := range eval.InferredSources {
+					srcs[j] = string(s)
+				}
+				if err := ic.store.UpsertObservedTool(ctx, audit.ObservedTool{
+					ServerName:          eval.ServerName,
+					ToolName:            eval.ToolName,
+					TrustZone:           string(eval.TrustZone),
+					SchemaSHA256:        eval.SchemaSHA256,
+					CanonicalSchemaJSON: eval.CanonicalSchemaJSON,
+					InferredSources:     srcs,
+					InferredSinks:       []string{eval.EffectiveSink.String()},
+					PoisonFlags:         eval.Scan.Flags,
+				}); err != nil {
+					ic.logger.Printf("WARN upsert observed_tool %s/%s failed: %v", server, eval.ToolName, err)
+				}
 			}
 			if err := ic.store.RecordObservedEvent(ctx, audit.ObservedEvent{
 				SessionID:       sessionID,
@@ -1268,18 +1559,47 @@ func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionI
 		return raw, false, nil
 	}
 
-	if ic.mode != config.ModeEnforce {
+	if effMode != config.ModeEnforce {
 		return raw, false, nil
 	}
 
-	if outcome.Stripped == 0 {
-		return raw, false, nil
+	var curEng *policy.Engine
+	if plan != nil && plan.PolicyEng != nil {
+		curEng = plan.PolicyEng
+	} else {
+		_, curEng = ic.currentPolicy()
 	}
-
-	kept := make([]json.RawMessage, 0, len(rawToolEntries)-outcome.Stripped)
+	agentFiltered := 0
+	keepFlags := make([]bool, len(outcome.Evaluations))
 	for i, eval := range outcome.Evaluations {
-		if eval.Status == registry.StatusVerified {
+		if eval.Status != registry.StatusVerified {
+			continue
+		}
+		if curEng != nil && plan != nil {
+			if okScope, _ := curEng.AgentPermitsToolLineage(plan.AgentID, plan.ParentAgentID, plan.AncestorAgentIDs, plan.ParentTainted, server, eval.ToolName); !okScope {
+				agentFiltered++
+				continue
+			}
+		}
+		keepFlags[i] = true
+	}
+
+	if outcome.Stripped == 0 && agentFiltered == 0 {
+		return raw, false, nil
+	}
+
+	kept := make([]json.RawMessage, 0, len(rawToolEntries)-outcome.Stripped-agentFiltered)
+	for i, eval := range outcome.Evaluations {
+		if keepFlags[i] {
 			kept = append(kept, rawToolEntries[i])
+			continue
+		}
+		if eval.Status == registry.StatusVerified {
+			if ic.metrics != nil {
+				ic.metrics.RecordDenyForAgent(plan.AgentID, policy.RuleL0AgentScope)
+			}
+			ic.logger.Printf("WARN MCP_TOOLS_LIST_AGENT_FILTERED server=%s tool=%s session_id=%s agent_id=%s",
+				server, eval.ToolName, sessionID, plan.AgentID)
 		} else {
 			if ic.metrics != nil {
 				ic.metrics.RecordDeny(eval.RuleID)
@@ -1310,7 +1630,12 @@ func (ic *Interceptor) inspectSingleResponseObject(ctx context.Context, sessionI
 // JSON span of an OpenAI or Anthropic LLM request (never touching "messages[]")
 // to record F08 Tier-3 LLM<->MCP bindings in observe mode.
 func (ic *Interceptor) ObserveLLMTools(ctx context.Context, sessionID, parentSessionID string, body []byte) {
-	if ic.mode != config.ModeObserve || ic.reg == nil {
+	ic.ObserveLLMToolsForMode(ctx, sessionID, parentSessionID, body, ic.mode)
+}
+
+// ObserveLLMToolsForMode runs ObserveLLMTools under an explicit effective mode (e.g., per-agent observe).
+func (ic *Interceptor) ObserveLLMToolsForMode(ctx context.Context, sessionID, parentSessionID string, body []byte, mode config.Mode) {
+	if mode != config.ModeObserve || ic.reg == nil {
 		return
 	}
 	spans, err := jsonutil.LocateTopLevelFields(body)
@@ -1339,7 +1664,7 @@ func (ic *Interceptor) ObserveLLMTools(ctx context.Context, sessionID, parentSes
 		if !ok {
 			continue
 		}
-		bound, matched := binder.Bind(spec)
+		bound, matched := binder.BindObserve(spec)
 		if !matched {
 			continue
 		}
@@ -1413,6 +1738,18 @@ func sessionStateOrClean(sess *taint.Session) taint.State {
 	return sess.State()
 }
 
+func (ic *Interceptor) recordBlockedCall(cctx CallContext, isBatch bool, reqID json.RawMessage, rec taint.BlockedCallRecord) {
+	if cctx.Session == nil {
+		return
+	}
+	if idStr := extractCallIDString(reqID); idStr != "" {
+		cctx.Session.RegisterBlockedMCPCallID(idStr, rec)
+	}
+	if !isBatch && cctx.ToolCallID != "" {
+		cctx.Session.RegisterBlockedMCPCallID(cctx.ToolCallID, rec)
+	}
+}
+
 func (ic *Interceptor) rejectHeaderMismatch(cctx CallContext, plan *RequestPlan, id json.RawMessage, server, tool string, st taint.State, reason string) (*RequestPlan, error) {
 	decID := audit.NewDecisionID()
 	if ic.metrics != nil {
@@ -1425,6 +1762,13 @@ func (ic *Interceptor) rejectHeaderMismatch(cctx CallContext, plan *RequestPlan,
 		ic.ReleaseInFlight(cctx.Session, plan)
 		return nil, err
 	}
+	ic.recordBlockedCall(cctx, plan != nil && plan.IsBatch, id, taint.BlockedCallRecord{
+		DecisionID: decID,
+		RuleID:     "MCP_HEADER_MISMATCH",
+		Reason:     "MCP_HEADER_MISMATCH",
+		ToolName:   tool,
+		ErrorCode:  -32600,
+	})
 	plan.ShortCircuitBody = BuildErrorObject(id, -32600, "MCP_HEADER_MISMATCH",
 		"MCP_HEADER_MISMATCH", reason, server, tool)
 	return plan, nil
@@ -1442,6 +1786,13 @@ func (ic *Interceptor) rejectHeaderMismatchItem(cctx CallContext, plan *RequestP
 		ic.ReleaseInFlight(cctx.Session, plan)
 		return nil, err
 	}
+	ic.recordBlockedCall(cctx, plan != nil && plan.IsBatch, id, taint.BlockedCallRecord{
+		DecisionID: decID,
+		RuleID:     "MCP_HEADER_MISMATCH",
+		Reason:     "MCP_HEADER_MISMATCH",
+		ToolName:   tool,
+		ErrorCode:  -32600,
+	})
 	return BuildErrorObject(id, -32600, "MCP_HEADER_MISMATCH",
 		"MCP_HEADER_MISMATCH", reason, server, tool), nil
 }
@@ -1477,4 +1828,37 @@ func recordObjectCompletion(plan *RequestPlan, raw []byte, isBatchItem bool) {
 	if !plan.IsBatch && !isBatchItem {
 		plan.SingleSucceeded = true
 	}
+}
+
+func extractRoutingPreview(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make(map[string]any)
+	var walk func(prefix string, node any)
+	walk = func(prefix string, node any) {
+		switch v := node.(type) {
+		case map[string]any:
+			for k, elem := range v {
+				path := k
+				if prefix != "" {
+					path = prefix + "." + k
+				}
+				if taint.IsRoutingKey(k) {
+					out[path] = elem
+					continue
+				}
+				walk(path, elem)
+			}
+		case []any:
+			for i, elem := range v {
+				walk(fmt.Sprintf("%s[%d]", prefix, i), elem)
+			}
+		}
+	}
+	walk("", args)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

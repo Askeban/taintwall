@@ -5,32 +5,61 @@ package taint
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/registry"
 )
 
-// State is the 2-bit monotonic product lattice L_session (IFC-001 v0.2 §1).
-// Bit 0 (0b01) = Sensitive; Bit 1 (0b10) = Tainted(untrusted).
+// State is the 3-bit monotonic product lattice L_session (IFC-001 v0.4).
+// Bit 0 (0b001) = Sensitive (C1 context); Bit 1 (0b010) = Tainted (untrusted);
+// Bit 2 (0b100) = Secret (C2 raw secret / credential, implies Bit 0).
 type State uint8
 
 const (
-	StateClean            State = 0b00
-	StateSensitive        State = 0b01
-	StateTainted          State = 0b10
-	StateTaintedSensitive State = 0b11
+	StateClean            State = 0b000
+	StateSensitive        State = 0b001
+	StateTainted          State = 0b010
+	StateTaintedSensitive State = 0b011
+	StateSecretBit        State = 0b100
+	StateSecret           State = StateSensitive | StateSecretBit
+	StateTaintedSecret    State = StateTaintedSensitive | StateSecretBit
+	StateMaskAll          State = StateTaintedSecret
 )
 
 // Join computes the monotonic lattice least upper bound (a ⊔ b).
 func (s State) Join(other State) State { return s | other }
 
 func (s State) IsTainted() bool   { return (s & StateTainted) != 0 }
-func (s State) IsSensitive() bool { return (s & StateSensitive) != 0 }
+func (s State) IsSensitive() bool { return (s & (StateSensitive | StateSecretBit)) != 0 }
+func (s State) IsSecret() bool    { return (s & StateSecretBit) != 0 }
+
+// Base2Bit projects a 3-bit lattice value onto the 2-bit preset matrix axis.
+func (s State) Base2Bit() State {
+	base := s & StateTaintedSensitive
+	if s.IsSecret() {
+		base |= StateSensitive
+	}
+	return base
+}
+
+// ConfTier returns the 3-tier confidentiality classification ("C0_NONE", "C1_CONTEXT", "C2_SECRET").
+func (s State) ConfTier() string {
+	if s.IsSecret() {
+		return "C2_SECRET"
+	}
+	if s.IsSensitive() {
+		return "C1_CONTEXT"
+	}
+	return "C0_NONE"
+}
 
 func (s State) String() string {
 	switch s {
@@ -38,12 +67,25 @@ func (s State) String() string {
 		return "Clean"
 	case StateSensitive:
 		return "Sensitive"
+	case StateSecret:
+		return "Sensitive+Secret"
 	case StateTainted:
 		return "Tainted(untrusted)"
 	case StateTaintedSensitive:
 		return "Tainted+Sensitive"
+	case StateTaintedSecret:
+		return "Tainted+Secret"
 	default:
-		return "Tainted+Sensitive"
+		if s.IsTainted() && s.IsSecret() {
+			return "Tainted+Secret"
+		}
+		if s.IsTainted() && s.IsSensitive() {
+			return "Tainted+Sensitive"
+		}
+		if s.IsSecret() {
+			return "Sensitive+Secret"
+		}
+		return "Tainted+Secret"
 	}
 }
 
@@ -130,6 +172,23 @@ type inFlightSource struct {
 	done     chan struct{}
 }
 
+const (
+	MaxBlockedMCPCallIDs      = 256
+	MaxBlockedToolResultBytes = 1024
+)
+
+// BlockedCallRecord binds a locally denied/approval-gated MCP tool call ID to
+// Taintwall's decision metadata for anti-spoof F04 verification.
+type BlockedCallRecord struct {
+	DecisionID  string
+	RuleID      string
+	Reason      string
+	ToolName    string
+	ErrorCode   int
+	Consumed    bool
+	ContentHash [32]byte
+}
+
 // Session holds the per-session taint DAG state, F04/F05/F08 tracking maps, and F06 barrier state.
 type Session struct {
 	mu                  sync.Mutex
@@ -147,14 +206,21 @@ type Session struct {
 	inFlight            map[uint64]*inFlightSource
 	nextInFlight        uint64
 	knownMCPCallIDs     map[string]struct{}
+	blockedMCPCallIDs   map[string]*BlockedCallRecord
 	historicalToolNames map[string]struct{}
 	lastMsgCount        int
 	msgPrefixHash       [32]byte
 	provenanceURLs      map[string]struct{}
 	provenanceEntities  map[string]struct{}
+	provenanceCleanText string
 	untrustedEntities   map[string]struct{}
+	untrustedText       string
+	hasM1               atomic.Bool
+	hasM1Phrase         atomic.Bool
 	totalToolCalls      int
 	toolCallCounts      map[string]int
+	hitlDenialsByTool   map[string]int
+	hitlTotalCount      int
 	completedTools      map[string]struct{}
 	lastCompletedServer string
 	lastCompletedTool   string
@@ -367,6 +433,43 @@ func (s *Session) TryReserveToolCall(server, tool string, maxCalls, maxRepeat in
 	return true, ""
 }
 
+// RecordHITLDenial increments the per-(server, tool) explicit HITL denial counter and returns the new total.
+func (s *Session) RecordHITLDenial(server, tool string) int {
+	if s == nil {
+		return 0
+	}
+	key := server + "\x00" + tool
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hitlDenialsByTool == nil {
+		s.hitlDenialsByTool = make(map[string]int)
+	}
+	s.hitlDenialsByTool[key]++
+	return s.hitlDenialsByTool[key]
+}
+
+// HITLDenialsForTool returns the number of explicit HITL denials for (server, tool) in this session.
+func (s *Session) HITLDenialsForTool(server, tool string) int {
+	if s == nil {
+		return 0
+	}
+	key := server + "\x00" + tool
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hitlDenialsByTool[key]
+}
+
+// RecordHITLRequest increments the total HITL escalations in this session and returns the new count.
+func (s *Session) RecordHITLRequest() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hitlTotalCount++
+	return s.hitlTotalCount
+}
+
 // ReleaseToolCall rolls back a reservation when a later policy/approval/handle gate blocks execution.
 func (s *Session) ReleaseToolCall(server, tool string) {
 	if s == nil {
@@ -406,6 +509,113 @@ func (s *Session) IsKnownMCPCallID(callID string) bool {
 	return ok
 }
 
+// RegisterBlockedMCPCallID records a locally blocked/approval-gated MCP tool call ID
+// in a strictly separate map (never knownMCPCallIDs) for anti-spoof F04 verification.
+func (s *Session) RegisterBlockedMCPCallID(callID string, rec BlockedCallRecord) {
+	if s == nil || callID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, known := s.knownMCPCallIDs[callID]; known {
+		return
+	}
+	if s.blockedMCPCallIDs != nil {
+		if _, exists := s.blockedMCPCallIDs[callID]; exists {
+			return
+		}
+		if len(s.blockedMCPCallIDs) >= MaxBlockedMCPCallIDs {
+			return
+		}
+	} else {
+		s.blockedMCPCallIDs = make(map[string]*BlockedCallRecord, 8)
+	}
+	cp := rec
+	s.blockedMCPCallIDs[callID] = &cp
+}
+
+var canonicalBlockedMessages = []string{
+	"POLICY_DENIED",
+	"APPROVAL_REQUIRED",
+	"HANDLE_DEREF_DENIED",
+	"MCP_HEADER_MISMATCH",
+	"INVALID_JSON_ARGS",
+	"INVALID_JSON_RPC",
+	"UNPINNED_TOOL",
+}
+
+// VerifyAndConsumeBlockedMCPCallID validates a client-supplied tool result against
+// a locally blocked MCP call record using 4 zero-trust gates:
+//   A) Non-empty and <= MaxBlockedToolResultBytes (1024 B)
+//   B) Single-use content pinning (rescan allowed ONLY if sha256(text) matches)
+//   C) Taintwall decision/error fingerprint bound to rec
+//   D) Zero secrets, stealth Unicode, IPI directives, or untrusted URLs/domains
+func (s *Session) VerifyAndConsumeBlockedMCPCallID(callID, text string, preset config.Preset) bool {
+	if s == nil || callID == "" || text == "" || len(text) > MaxBlockedToolResultBytes {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.blockedMCPCallIDs == nil {
+		return false
+	}
+	rec, ok := s.blockedMCPCallIDs[callID]
+	if !ok || rec == nil {
+		return false
+	}
+	sum := sha256.Sum256([]byte(text))
+	if rec.Consumed {
+		return sum == rec.ContentHash
+	}
+
+	hasDec := rec.DecisionID != "" && strings.Contains(text, rec.DecisionID)
+	hasRule := rec.RuleID != "" && strings.Contains(text, rec.RuleID)
+	hasCode := rec.ErrorCode != 0 && strings.Contains(text, strconv.Itoa(rec.ErrorCode))
+	hasCanon := false
+	for _, msg := range canonicalBlockedMessages {
+		if strings.Contains(text, msg) {
+			hasCanon = true
+			break
+		}
+	}
+
+	fingerprintOK := false
+	switch preset {
+	case config.PresetHard:
+		fingerprintOK = hasDec || hasRule || (hasCode && hasCanon)
+	default:
+		lowerText := strings.ToLower(text)
+		fingerprintOK = hasDec || hasRule || (hasCode && hasCanon) ||
+			(hasCanon && (strings.Contains(lowerText, "taintwall") || (rec.ToolName != "" && strings.Contains(text, rec.ToolName))))
+	}
+	if !fingerprintOK {
+		return false
+	}
+	if isUnsafeBlockedPayload(text, s.provenanceURLs, s.provenanceEntities) {
+		return false
+	}
+	rec.Consumed = true
+	rec.ContentHash = sum
+	return true
+}
+
+// HasM1Provenance reports whether Clean Turn-0 provenance entities or clean prompt text
+// were captured for M1 target verification.
+func (s *Session) HasM1Provenance() bool {
+	if s == nil {
+		return false
+	}
+	return s.hasM1.Load()
+}
+
+// HasM1PhraseText reports whether clean prompt text was captured for multi-word venue/org phrase keys.
+func (s *Session) HasM1PhraseText() bool {
+	if s == nil {
+		return false
+	}
+	return s.hasM1Phrase.Load()
+}
+
 // RecordHistoricalToolName tracks tool names seen in messages[] for the F08 Anthropic guard.
 func (s *Session) RecordHistoricalToolName(name string) {
 	if name == "" {
@@ -435,8 +645,11 @@ func (s *Session) AddProvenanceURL(u string) {
 	if s.state != StateClean {
 		return
 	}
-	if len(s.provenanceURLs) < 256 {
+	if len(s.provenanceURLs) < MaxProvenanceEntities {
 		s.provenanceURLs[u] = struct{}{}
+	}
+	if norm, _, ok := normalizeURL(u); ok && len(s.provenanceURLs) < MaxProvenanceEntities {
+		s.provenanceURLs[norm] = struct{}{}
 	}
 }
 
@@ -858,10 +1071,10 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		pID, mask, found, err := d.persister.LoadSessionState(ctx, sid)
 		if err != nil {
 			// Fail closed on cold-fallback DB read error rather than resetting to Clean.
-			restoredState = StateTaintedSensitive
+			restoredState = StateTaintedSecret
 			restoredFromDB = true
 		} else if found {
-			restoredState = State(mask) & StateTaintedSensitive
+			restoredState = State(mask) & StateMaskAll
 			restoredParent = pID
 			restoredFromDB = true
 		}
@@ -962,7 +1175,11 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 
 	initProvURLs := make(map[string]struct{})
 	initProvEntities := make(map[string]struct{})
+	initProvCleanText := ""
 	initUntrustedEntities := make(map[string]struct{})
+	initUntrustedText := ""
+	initHasM1 := false
+	initHasM1Phrase := false
 	if parentSID != "" && !restoredFromDB {
 		d.mu.RLock()
 		parentSess, hasParentRAM := d.sessions[parentSID]
@@ -982,9 +1199,13 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 			for e := range parentSess.provenanceEntities {
 				initProvEntities[e] = struct{}{}
 			}
+			initProvCleanText = parentSess.provenanceCleanText
 			for e := range parentSess.untrustedEntities {
 				initUntrustedEntities[e] = struct{}{}
 			}
+			initUntrustedText = parentSess.untrustedText
+			initHasM1 = parentSess.hasM1.Load()
+			initHasM1Phrase = parentSess.hasM1Phrase.Load()
 			parentSess.mu.Unlock()
 		}
 	}
@@ -1052,7 +1273,9 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		historicalToolNames: make(map[string]struct{}),
 		provenanceURLs:      initProvURLs,
 		provenanceEntities:  initProvEntities,
+		provenanceCleanText: initProvCleanText,
 		untrustedEntities:   initUntrustedEntities,
+		untrustedText:       initUntrustedText,
 		totalToolCalls:      restoredTotalCalls,
 		toolCallCounts:      restoredToolCounts,
 		completedTools:      initCompleted,
@@ -1060,6 +1283,12 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		lastCompletedTool:   initLastTool,
 		createdAt:           now,
 		updatedAt:           now,
+	}
+	if initHasM1 {
+		sess.hasM1.Store(true)
+	}
+	if initHasM1Phrase {
+		sess.hasM1Phrase.Store(true)
 	}
 	d.sessions[sid] = sess
 	d.mu.Unlock()
@@ -1093,6 +1322,44 @@ func mergeUniqueAgents(base []string, extra string, more []string) []string {
 	return out
 }
 
+// InheritLineageAncestors walks ancestorSessionIDs (excluding child sid itself) from
+// nearest parent down to root so an unseen intermediate lineage segment (/s/gp~unseen~child)
+// cannot drop an ancestor's taint or ModeEnforce agent identity.
+func (d *DAG) InheritLineageAncestors(ctx context.Context, sess *Session, ancestorSessionIDs []string) {
+	if d == nil || sess == nil || len(ancestorSessionIDs) == 0 {
+		return
+	}
+	for i := len(ancestorSessionIDs) - 1; i >= 0; i-- {
+		ancSID := ancestorSessionIDs[i]
+		if ancSID == "" || ancSID == sess.id {
+			continue
+		}
+		ancState, ancInj, found := d.lookupParentState(ctx, ancSID)
+		ancAID, ancAnc, _, _ := d.LookupSessionAncestors(ctx, ancSID)
+		if !found && ancAID == "" && len(ancAnc) == 0 {
+			continue
+		}
+		sess.mu.Lock()
+		if sess.parentAgentID == "" && ancAID != "" {
+			sess.parentAgentID = ancAID
+		}
+		sess.ancestorAgentIDs = mergeUniqueAgents(sess.ancestorAgentIDs, ancAID, ancAnc)
+		if ancState != StateClean {
+			sess.parentTainted = true
+		}
+		needJoin := ancState != StateClean && (sess.state|ancState) != sess.state
+		if sess.injectionPoint == nil && ancInj != nil {
+			cp := *ancInj
+			sess.injectionPoint = &cp
+		}
+		sess.mu.Unlock()
+		if needJoin {
+			d.JoinState(ctx, sess, ancState, "subagent_parent", "lineage", ancSID, "")
+		}
+		d.PersistSessionMeta(ctx, sess)
+	}
+}
+
 // PersistSessionMeta saves Turn-0 agent_id, transitive ancestors, and call budgets to SQLite if supported.
 func (d *DAG) PersistSessionMeta(ctx context.Context, s *Session) {
 	if d == nil || d.persister == nil || s == nil {
@@ -1120,16 +1387,17 @@ func (d *DAG) lookupParentState(ctx context.Context, parentSID string) (State, *
 	p, ok := d.sessions[parentSID]
 	d.mu.RUnlock()
 	if ok {
+		eff := p.EffectiveState()
 		snap := p.Snapshot()
-		return snap.State, snap.InjectionPoint, true
+		return eff, snap.InjectionPoint, true
 	}
 	if d.persister != nil {
 		_, mask, found, err := d.persister.LoadSessionState(ctx, parentSID)
 		if err != nil {
-			return StateTaintedSensitive, nil, true
+			return StateTaintedSecret, nil, true
 		}
 		if found {
-			return State(mask) & StateTaintedSensitive, nil, true
+			return State(mask) & StateMaskAll, nil, true
 		}
 	}
 	return StateClean, nil, false
@@ -1262,9 +1530,10 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 	return newState
 }
 
-// RecordMCPToolReturn applies the F02 Two-Tier Confidentiality rule on an MCP tool return:
-//   - Tier 1 (Opaque-Only Exemption): !sourceSensitive && allSecretsVirtualized && !plaintextSecret -> no Sensitive join.
-//   - Tier 2 (Plaintext Sensitive Join): sourceSensitive || plaintextSecret -> mandatory Sensitive join.
+// RecordMCPToolReturn applies the F02 Two-Tier + C0/C1/C2 Confidentiality rule on an MCP tool return:
+//   - Tier 1 (Opaque-Only Exemption): !sourceSensitive && allSecretsVirtualized && !plaintextSecret -> C0 (no Sensitive join).
+//   - C1 Context: sourceSensitive (without raw plaintext secret) -> StateSensitive (C1_CONTEXT).
+//   - C2 Secret: plaintextSecret -> StateSecret (C2_SECRET, unbreakable L0).
 //   - Untrusted source: mandatory Tainted join (records causal injection_point if first untrusted node).
 func (d *DAG) RecordMCPToolReturn(ctx context.Context, sess *Session, server, tool string, sourceUntrusted, sourceSensitive, allSecretsVirtualized, plaintextSecret bool) State {
 	var add State
@@ -1272,7 +1541,10 @@ func (d *DAG) RecordMCPToolReturn(ctx context.Context, sess *Session, server, to
 	if sourceUntrusted {
 		add |= StateTainted
 	}
-	if sourceSensitive || plaintextSecret {
+	if plaintextSecret {
+		add |= StateSecret
+		tier = "tier2_secret"
+	} else if sourceSensitive {
 		add |= StateSensitive
 		tier = "tier2_plaintext"
 	} else if allSecretsVirtualized {
@@ -1359,9 +1631,9 @@ func (d *DAG) WaitSourceBarrier(ctx context.Context, sess *Session, sink registr
 		select {
 		case <-ch:
 		case <-timer.C:
-			return StateTaintedSensitive, time.Since(start).Milliseconds(), true
+			return StateTaintedSecret, time.Since(start).Milliseconds(), true
 		case <-ctx.Done():
-			return StateTaintedSensitive, time.Since(start).Milliseconds(), true
+			return StateTaintedSecret, time.Since(start).Milliseconds(), true
 		}
 	}
 
@@ -1384,7 +1656,7 @@ func (d *DAG) RecordMemoryWrite(ctx context.Context, sess *Session, server, name
 	cur := d.memoryTaint[key]
 	if cur == StateClean && d.persister != nil {
 		if mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace); err == nil && found {
-			cur = State(mask) & StateTaintedSensitive
+			cur = State(mask) & StateMaskAll
 		}
 	}
 	next := cur.Join(sessState)
@@ -1411,9 +1683,9 @@ func (d *DAG) RecordMemoryRead(ctx context.Context, sess *Session, server, names
 		mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace)
 		if err != nil {
 			// Fail closed on DB read error so tainted memory is never treated as Clean.
-			nsState = StateTaintedSensitive
+			nsState = StateTaintedSecret
 		} else if found {
-			nsState = State(mask) & StateTaintedSensitive
+			nsState = State(mask) & StateMaskAll
 			d.mu.Lock()
 			d.memoryTaint[key] |= nsState
 			nsState = d.memoryTaint[key]

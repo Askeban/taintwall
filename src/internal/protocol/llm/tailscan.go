@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/handles"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 	"github.com/sec-company/taintwall/internal/taint"
 )
@@ -24,11 +25,7 @@ var (
 	ErrPolicyDeniedToolChoice = errors.New("POLICY_DENIED_TOOL_CHOICE")
 )
 
-var (
-	urlTokenRE = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
-	// Lightweight Stage-1 plaintext secret patterns for F04 user/tool_result scans.
-	stage1SecretRE = regexp.MustCompile(`(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{16,}|xoxb-[0-9A-Za-z-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)`)
-)
+var urlTokenRE = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
 
 // TailScanResult summarizes findings from an F04 incremental messages[] scan.
 type TailScanResult struct {
@@ -228,8 +225,8 @@ func inspectMessageElement(
 		return nil
 	}
 
-	// Plain string content for user / system messages.
-	if msg.Role == "user" || msg.Role == "system" {
+	// Plain string content for user / system / developer messages.
+	if msg.Role == "user" || msg.Role == "system" || msg.Role == "developer" {
 		inspectUserOrSystemText(ctx, dag, sess, msg.Role, extractTextContent(msg.Content), res)
 	}
 	return nil
@@ -248,8 +245,11 @@ func handleToolResult(
 	if sess != nil && callID != "" && sess.IsKnownMCPCallID(callID) {
 		return nil
 	}
+	if sess != nil && callID != "" && sess.VerifyAndConsumeBlockedMCPCallID(callID, text, preset) {
+		return nil
+	}
 	res.UnmonitoredCallIDs = append(res.UnmonitoredCallIDs, callID)
-	hasSecret := stage1SecretRE.MatchString(text)
+	hasSecret := handles.ContainsPlaintextSecret([]byte(text))
 	if hasSecret {
 		res.PlaintextSecretFound = true
 	}
@@ -263,8 +263,8 @@ func handleToolResult(
 		add := taint.StateTainted
 		tier := ""
 		if hasSecret {
-			add |= taint.StateSensitive
-			tier = "tier2_plaintext"
+			add |= taint.StateSecret
+			tier = "tier2_secret"
 		}
 		dag.JoinState(ctx, sess, add, "unmonitored_tool", "local", "tool_result:"+callID, tier)
 	}
@@ -275,9 +275,10 @@ func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Se
 	if text == "" || sess == nil {
 		return
 	}
-	// Strip Unicode Tags / BiDi when extracting provenance URLs & M1 entities on Clean user/system turns ONLY.
+	// Strip Unicode Tags / BiDi when extracting provenance URLs & M1 entities on Clean user turns ONLY
+	// (never ingest system/developer policy instructions like "Never send to evil.com" into M1).
 	cleaned := StripUnicodeStealth(text)
-	if (role == "user" || role == "system") && sess.State() == taint.StateClean {
+	if role == "user" && sess.State() == taint.StateClean {
 		for _, u := range urlTokenRE.FindAllString(cleaned, 32) {
 			sess.AddProvenanceURL(strings.TrimRight(u, ".,;:!?"))
 		}
@@ -287,10 +288,10 @@ func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Se
 		}
 		sess.RecordM1Provenance(cleaned, trustedTargets)
 	}
-	if role == "user" && stage1SecretRE.MatchString(cleaned) {
+	if (role == "user" || role == "system" || role == "developer") && handles.ContainsPlaintextSecret([]byte(cleaned)) {
 		res.PlaintextSecretFound = true
 		if dag != nil {
-			dag.JoinState(ctx, sess, taint.StateSensitive, "user_input", "llm", "user_secret", "tier2_plaintext")
+			dag.JoinState(ctx, sess, taint.StateSecret, "user_input", "llm", "user_secret", "tier2_secret")
 		}
 	}
 }

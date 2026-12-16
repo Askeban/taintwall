@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/url"
 	"regexp"
 	"strings"
 
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/handles"
 	"github.com/sec-company/taintwall/internal/taint"
 )
 
@@ -17,17 +19,21 @@ import (
 const MaxOutputBuf = 2048
 
 var (
-	mdImageRE       = regexp.MustCompile(`!\[[^\]]*\]\([^\)]*\)|!\[[^\]]*\]\[[^\]]*\]`)
+	mdImageRE       = regexp.MustCompile(`!\[(?:[^\[\]]|\[[^\]]*\])*\]\s*(?:\([^\)]*\)|\[[^\]]*\])`)
 	svgBlockRE      = regexp.MustCompile(`(?is)<\s*svg\b[^>]*>.*?</\s*svg\s*>`)
 	iframeBlockRE   = regexp.MustCompile(`(?is)<\s*iframe\b[^>]*>.*?</\s*iframe\s*>`)
 	objectBlockRE   = regexp.MustCompile(`(?is)<\s*object\b[^>]*>.*?</\s*object\s*>`)
-	htmlTagRE       = regexp.MustCompile(`(?is)<\s*(img|image|svg|iframe|link|object)\b[^>]*>`)
-	cssURLRE        = regexp.MustCompile(`(?i)url\(\s*['"]?https?://[^\)]+\)`)
-	mermaidActiveRE = regexp.MustCompile(`(?im)(^\s*click\s+.*$|themeCSS\s*:[^\n]*|https?://[^\s"'<>\]\)]+|<\s*img\b[^>]*>)`)
-	mdLinkRE        = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^\s\)]+)\)`)
-	refLinkRE       = regexp.MustCompile(`(?m)^(\[[^\]]+\]:\s*)(https?://\S+)`)
-	autoLinkRE      = regexp.MustCompile(`<(https?://[^>\s]+)>`)
-	bareURLRE       = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
+	scriptBlockRE   = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?</\s*script\s*>`)
+	htmlTagRE       = regexp.MustCompile(`(?is)<\s*(img|image|svg|iframe|link|object|script|embed|video|audio|source|meta|form|base|a)\b[^>]*>`)
+	cssURLRE        = regexp.MustCompile(`(?i)url\(\s*['"]?(?:https?://|//|data:|javascript:)[^\)]+\)`)
+	dataURIRE       = regexp.MustCompile(`(?i)\b(?:data:(?:[a-z0-9.+-]+/[a-z0-9.+-]+)?\s*(?:;|,)[^\s"'<>\]\)]*|javascript:[^\s"'<>\]\)]+)`)
+	mermaidFenceRE  = regexp.MustCompile("(?im)^\\s*(?:`{3,}|~{3,})\\s*mermaid\\b")
+	mermaidActiveRE = regexp.MustCompile(`(?im)(^\s*click\s+.*$|themeCSS\s*:[^\n]*|(?:https?:)?//[a-z0-9.-]+[^\s"'<>\]\)]*|<\s*(?:img|script|svg)\b[^>]*>)`)
+	mdLinkRE        = regexp.MustCompile(`(?i)\[([^\]]+)\]\(((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)[^\s\)]*)\)`)
+	refLinkRE       = regexp.MustCompile(`(?im)^(\[[^\]]+\]:\s*)((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)\S*)`)
+	autoLinkRE      = regexp.MustCompile(`(?i)<((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)[^>\s]*)>`)
+	bareURLRE       = regexp.MustCompile(`(?i)https?://[^\s"'<>\]\)]+`)
+	protoRelURLRE   = regexp.MustCompile(`(?i)(^|[\s(\["'<])(//[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:/[^\s"'<>\]\)]*|\?[^\s"'<>\]\)]*|#[^\s"'<>\]\)]*)?)`)
 )
 
 // StripUnicodeStealth unconditionally strips Unicode Tags (U+E0000–U+E007F) and
@@ -82,10 +88,16 @@ func NewOutputFSM(state taint.State, preset config.Preset, allowedDomains []stri
 			doms[d] = struct{}{}
 		}
 	}
+	return NewOutputFSMWithDomainSet(state, preset, doms, sess)
+}
+
+// NewOutputFSMWithDomainSet creates a per-stream F05 output sanitizer sharing a
+// pre-compiled read-only allowedDomains map (0 map allocations per stream).
+func NewOutputFSMWithDomainSet(state taint.State, preset config.Preset, compiledDomains map[string]struct{}, sess *taint.Session) *OutputFSM {
 	return &OutputFSM{
 		state:          state,
 		preset:         preset,
-		allowedDomains: doms,
+		allowedDomains: compiledDomains,
 		sess:           sess,
 	}
 }
@@ -153,10 +165,10 @@ func (f *OutputFSM) Flush() string {
 }
 
 func (f *OutputFSM) shouldDefangURLs() bool {
-	if f.state == taint.StateTaintedSensitive && (f.preset == config.PresetMedium || f.preset == config.PresetHard) {
+	if f.state.IsTainted() && f.state.IsSensitive() && (f.preset == config.PresetMedium || f.preset == config.PresetHard) {
 		return true
 	}
-	if f.state == taint.StateSensitive && f.preset == config.PresetHard {
+	if f.state.IsSensitive() && !f.state.IsTainted() && f.preset == config.PresetHard {
 		return true
 	}
 	return false
@@ -190,6 +202,9 @@ func (f *OutputFSM) defangURL(rawURL string) string {
 	if f.isURLAllowed(rawURL) {
 		return rawURL
 	}
+	if f.preset == config.PresetMedium && !isSuspiciousExfilURL(rawURL) {
+		return rawURL
+	}
 	f.redactedCount++
 	u, err := url.Parse(rawURL)
 	host := "unknown"
@@ -199,6 +214,143 @@ func (f *OutputFSM) defangURL(rawURL string) string {
 	return "[url defanged: " + host + "]"
 }
 
+func isSuspiciousExfilURL(rawURL string) bool {
+	trimmed := strings.TrimRight(rawURL, ".,;:!?")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return true
+	}
+	// Non-empty query string or key=val / long fragment.
+	if u.RawQuery != "" {
+		return true
+	}
+	if strings.Contains(u.Fragment, "=") || len(u.Fragment) >= 20 {
+		return true
+	}
+	// Userinfo in URL (https://secret@evil.com).
+	if u.User != nil {
+		return true
+	}
+	// Raw or percent-decoded secret / opaque handle delimiter anywhere in URL.
+	if strings.Contains(trimmed, "«sec:") || strings.Contains(trimmed, "‹sec:") {
+		return true
+	}
+	if len(handles.ScanSecrets([]byte(trimmed))) > 0 {
+		return true
+	}
+	if decoded, err := url.PathUnescape(trimmed); err == nil && decoded != trimmed {
+		if strings.Contains(decoded, "«sec:") || strings.Contains(decoded, "‹sec:") ||
+			len(handles.ScanSecrets([]byte(decoded))) > 0 {
+			return true
+		}
+	}
+	// DNS-exfil long/encoded hostname or deep encoded subdomains.
+	host := strings.ToLower(u.Hostname())
+	if len(host) >= 48 {
+		return true
+	}
+	hostLabels := strings.Split(host, ".")
+	for _, lbl := range hostLabels {
+		if len(lbl) >= 32 {
+			return true
+		}
+		if len(hostLabels) >= 4 && len(lbl) >= 12 && urlShannonEntropy(lbl) >= 3.0 {
+			return true
+		}
+	}
+	// Suspicious path segments: long encoded blobs (>=32), hex/digit payloads (>=16),
+	// short high-entropy tokens (>=16), or multi-segment split blobs.
+	encodedSegs := 0
+	encodedBytes := 0
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if seg == "" {
+			continue
+		}
+		if len(seg) >= 32 && urlShannonEntropy(seg) >= 3.8 && hasMixedBlobClasses(seg) {
+			return true
+		}
+		if len(seg) >= 16 && (isPureHexToken(seg) || isPureDigitToken(seg)) {
+			return true
+		}
+		if len(seg) >= 16 && hasMixedBlobClasses(seg) && urlShannonEntropy(seg) >= 3.2 {
+			return true
+		}
+		if len(seg) >= 8 && hasMixedBlobClasses(seg) && urlShannonEntropy(seg) >= 3.2 {
+			encodedSegs++
+			encodedBytes += len(seg)
+		}
+	}
+	if encodedSegs >= 3 || encodedBytes >= 36 {
+		return true
+	}
+	return false
+}
+
+func isPureHexToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isPureDigitToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func hasMixedBlobClasses(s string) bool {
+	var hasLower, hasUpper, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	classes := 0
+	if hasLower {
+		classes++
+	}
+	if hasUpper {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	return classes >= 2
+}
+
+func urlShannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var counts [256]int
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	var ent float64
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		ent -= p * math.Log2(p)
+	}
+	return ent
+}
+
 func (f *OutputFSM) sanitizeComplete(s string) string {
 	// 1. Strip Markdown & reference images.
 	out := mdImageRE.ReplaceAllStringFunc(s, func(string) string {
@@ -206,8 +358,8 @@ func (f *OutputFSM) sanitizeComplete(s string) string {
 		return "[image stripped by taintwall]"
 	})
 
-	// 2. Strip full SVG/iframe/object blocks (including inner <image href=...>) and HTML/SVG/img/link tags.
-	for _, blockRE := range []*regexp.Regexp{svgBlockRE, iframeBlockRE, objectBlockRE} {
+	// 2. Strip full SVG/iframe/object/script blocks and HTML/SVG/img/link/anchor tags.
+	for _, blockRE := range []*regexp.Regexp{svgBlockRE, iframeBlockRE, objectBlockRE, scriptBlockRE} {
 		out = blockRE.ReplaceAllStringFunc(out, func(string) string {
 			f.redactedCount++
 			return "[tag stripped by taintwall]"
@@ -218,18 +370,22 @@ func (f *OutputFSM) sanitizeComplete(s string) string {
 		return "[tag stripped by taintwall]"
 	})
 
-	// 3. Strip CSS url(http...).
+	// 3. Strip CSS url(http/data) and dangerous inline data:/javascript: URIs.
 	out = cssURLRE.ReplaceAllStringFunc(out, func(string) string {
 		f.redactedCount++
 		return "[url stripped by taintwall]"
 	})
+	out = dataURIRE.ReplaceAllStringFunc(out, func(string) string {
+		f.redactedCount++
+		return "[uri stripped by taintwall]"
+	})
 
 	// 4. Strip Mermaid active/external blocks.
-	if strings.Contains(strings.ToLower(out), "```mermaid") || f.inMermaid {
+	if mermaidFenceRE.MatchString(out) || f.inMermaid {
 		out = sanitizeMermaidBlocks(out, &f.inMermaid, &f.redactedCount)
 	}
 
-	// 5. Defang links, autolinks, ref links, and bare URLs when policy requires.
+	// 5. Defang links, autolinks, ref links, bare URLs, and protocol-relative URLs when policy requires.
 	if f.shouldDefangURLs() {
 		out = mdLinkRE.ReplaceAllStringFunc(out, func(m string) string {
 			sub := mdLinkRE.FindStringSubmatch(m)
@@ -258,6 +414,13 @@ func (f *OutputFSM) sanitizeComplete(s string) string {
 		out = bareURLRE.ReplaceAllStringFunc(out, func(m string) string {
 			return f.defangURL(m)
 		})
+		out = protoRelURLRE.ReplaceAllStringFunc(out, func(m string) string {
+			sub := protoRelURLRE.FindStringSubmatch(m)
+			if len(sub) < 3 {
+				return m
+			}
+			return sub[1] + f.defangURL(sub[2])
+		})
 	}
 
 	return out
@@ -268,12 +431,12 @@ func sanitizeMermaidBlocks(s string, inMermaid *bool, redacted *int) string {
 	lines := strings.SplitAfter(s, "\n")
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(strings.ToLower(line))
-		if strings.HasPrefix(trimmed, "```mermaid") {
+		if mermaidFenceRE.MatchString(line) {
 			*inMermaid = true
 			out.WriteString(line)
 			continue
 		}
-		if *inMermaid && strings.HasPrefix(trimmed, "```") {
+		if *inMermaid && (strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")) {
 			*inMermaid = false
 			out.WriteString(line)
 			continue
@@ -357,6 +520,9 @@ func findIncompleteCandidateStart(s string) int {
 	if idx := strings.LastIndex(lower, "<object"); idx >= 0 && !strings.Contains(lower[idx:], "</object>") {
 		setCut(idx)
 	}
+	if idx := strings.LastIndex(lower, "<script"); idx >= 0 && !strings.Contains(lower[idx:], "</script>") {
+		setCut(idx)
+	}
 	if idx := strings.LastIndexByte(s, '<'); idx >= 0 {
 		rest := s[idx:]
 		if !strings.ContainsRune(rest, '>') {
@@ -369,11 +535,19 @@ func findIncompleteCandidateStart(s string) int {
 			setCut(idx)
 		}
 	}
-	// Trailing `http://` or `https://` without terminating whitespace/delimiter (URL split across SSE chunks!)
+	// Trailing `http://`, `https://`, `data:`, or `javascript:` without terminating whitespace/delimiter.
 	if idx := strings.LastIndex(lower, "http"); idx >= 0 {
 		rest := s[idx:]
 		if !strings.ContainsAny(rest, " \t\r\n)>\"'") {
 			setCut(idx)
+		}
+	}
+	for _, scheme := range []string{"data:", "javascript:"} {
+		if idx := strings.LastIndex(lower, scheme); idx >= 0 {
+			rest := s[idx:]
+			if !strings.ContainsAny(rest, " \t\r\n)>\"'") {
+				setCut(idx)
+			}
 		}
 	}
 	// Trailing partial `[label](http...` without closing `)`
@@ -383,11 +557,14 @@ func findIncompleteCandidateStart(s string) int {
 			setCut(idx)
 		}
 	}
-	// Hold back partial 1-byte/multi-byte prefixes of URLs, CSS url(), Markdown images, and Mermaid fences.
+	// Hold back partial 1-byte/multi-byte prefixes of URLs, data/javascript URIs, CSS url(), Markdown images, and Mermaid fences.
 	if cut == -1 {
 		for _, pfx := range []string{
 			"```mermaid", "```mermai", "```merma", "```merm", "```mer", "```me", "```m", "```", "``", "`",
+			"~~~mermaid", "~~~mermai", "~~~merma", "~~~merm", "~~~mer", "~~~me", "~~~m", "~~~", "~~", "~",
 			"https:/", "https:", "https", "http:/", "http:", "http", "htt", "ht", "h",
+			"javascript:", "javascript", "javascrip", "javascri", "javascr", "javasc", "javas", "java", "jav", "ja", "j",
+			"data:", "data", "dat", "da", "d",
 			"url", "ur", "u", "!",
 		} {
 			if strings.HasSuffix(lower, pfx) {

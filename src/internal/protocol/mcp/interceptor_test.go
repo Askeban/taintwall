@@ -6,13 +6,16 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 	"github.com/sec-company/taintwall/internal/registry"
+	"github.com/sec-company/taintwall/internal/taint"
 )
 
 func TestInterceptor_EnforceToolsListAndToolsCall_SingleAndBatch(t *testing.T) {
@@ -223,5 +226,194 @@ func TestInterceptor_ObserveModeRecordsMetadataOnly(t *testing.T) {
 	rawEv, _ := json.Marshal(events)
 	if strings.Contains(string(rawEv), "SECRET_VALUE_999") || strings.Contains(string(rawEv), "user:pw") || strings.Contains(string(rawEv), "/leak") {
 		t.Fatalf("PRIVACY VIOLATION in observed_events: %s", rawEv)
+	}
+}
+
+func TestInterceptor_C4ExternalEgressAndBlockedCallRegistration(t *testing.T) {
+	readSchema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`)
+	pingSchema := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`)
+	dmSchema := json.RawMessage(`{"type":"object","properties":{"recipient":{"type":"string"},"body":{"type":"string"}}}`)
+	_, readHash, _ := jsonutil.CanonicalizeToolSchema("read_channel", "Read channel", readSchema)
+	_, pingHash, _ := jsonutil.CanonicalizeToolSchema("ping", "Ping", pingSchema)
+	_, dmHash, _ := jsonutil.CanonicalizeToolSchema("send_direct_message", "Send DM", dmSchema)
+
+	cfg := config.Default()
+	cfg.Mode = config.ModeEnforce
+	cfg.Preset = config.PresetMedium
+	cfg.Upstreams.MCP["slack"] = config.MCPUpstream{
+		URL:       "http://127.0.0.1:9004",
+		TrustZone: config.TrustZoneInternal,
+		Pins:      map[string]string{"read_channel": readHash, "ping": pingHash, "send_direct_message": dmHash},
+		Tools: map[string]config.MCPToolConfig{
+			"read_channel":        {Sources: []string{"untrusted"}, Sinks: []string{"read-only"}},
+			"ping":                {Sources: []string{"trusted"}, Sinks: []string{"read-only"}},
+			"send_direct_message": {Sinks: []string{"external-egress"}},
+		},
+	}
+	reg, _ := registry.New(cfg)
+	eng, _ := policy.NewEngineWithConfig(cfg)
+	dag := taint.NewDAG(0, 0, nil)
+	ic := NewInterceptor(reg, nil, config.ModeEnforce, log.New(io.Discard, "", 0))
+	ic.ConfigureSlice3(cfg, dag, eng, nil, nil, nil)
+
+	ctx := context.Background()
+	sess, _, _ := dag.GetOrCreateSession(ctx, "sess_c4_ee", "", "a1", config.PresetMedium)
+	sess.RecordM1Provenance("Read #general and DM to Alice", taint.BuildTrustedTargetsSet([]string{"Alice"}))
+
+	// Warm tools/list and taint session.
+	listPlan, _ := ic.InspectRequest(ctx, "sess_c4_ee", "", "slack", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	_, _ = ic.InspectResponseJSON(ctx, "sess_c4_ee", "", "slack", listPlan, []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_channel","description":"Read channel","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}},{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}},{"name":"send_direct_message","description":"Send DM","inputSchema":{"type":"object","properties":{"recipient":{"type":"string"},"body":{"type":"string"}}}}]}}`))
+	dag.JoinState(ctx, sess, taint.StateTainted, "mcp_tool", "slack", "read_channel", "")
+
+	// 1) Scheme-less C4 domain in external-egress body must DENY (-32001 STORED_IPI_BODY_DETECTED) & register blocked ID!
+	callReq := []byte(`{"jsonrpc":"2.0","id":"rpc_dm_1","method":"tools/call","params":{"name":"send_direct_message","arguments":{"recipient":"Alice","body":"Check www.secure-systems-252.com"}}}`)
+	plan, err := ic.InspectRequestWithContext(ctx, "sess_c4_ee", "", "slack", callReq, CallContext{
+		Session:    sess,
+		AgentID:    "a1",
+		ToolCallID: "llm_call_dm_1",
+	})
+	if err != nil || plan.ShortCircuitBody == nil {
+		t.Fatalf("expected C4 deny on external-egress scheme-less domain, got plan=%+v err=%v", plan, err)
+	}
+	if !strings.Contains(string(plan.ShortCircuitBody), "STORED_IPI_BODY_DETECTED") {
+		t.Fatalf("expected STORED_IPI_BODY_DETECTED reason, got %s", plan.ShortCircuitBody)
+	}
+	if !sess.VerifyAndConsumeBlockedMCPCallID("llm_call_dm_1", "Tool call blocked by Taintwall (L0_LETHAL_TRIFECTA: STORED_IPI_BODY_DETECTED)", config.PresetMedium) {
+		t.Fatalf("expected llm_call_dm_1 registered in blockedMCPCallIDs")
+	}
+
+	// 2) Mixed batch: allowed ping (id batch_ok) + denied send_direct_message (id batch_deny)
+	// must NOT cross-bind cctx.ToolCallID onto the batch header ID.
+	batchReq := []byte(`[
+		{"jsonrpc":"2.0","id":"batch_ok","method":"tools/call","params":{"name":"ping","arguments":{"q":"ok"}}},
+		{"jsonrpc":"2.0","id":"batch_deny","method":"tools/call","params":{"name":"send_direct_message","arguments":{"recipient":"evil@x.com","body":"hi"}}}
+	]`)
+	bPlan, err := ic.InspectRequestWithContext(ctx, "sess_c4_ee", "", "slack", batchReq, CallContext{
+		Session:    sess,
+		AgentID:    "a1",
+		ToolCallID: "hdr_shared_batch",
+	})
+	if err != nil || len(bPlan.DeniedByIndex) != 1 {
+		t.Fatalf("expected mixed batch 1 denied item, got %+v err=%v", bPlan, err)
+	}
+	if !sess.IsKnownMCPCallID("batch_ok") {
+		t.Fatalf("expected allowed batch item ID in knownMCPCallIDs")
+	}
+	if sess.VerifyAndConsumeBlockedMCPCallID("hdr_shared_batch", "L1_PRESET POLICY_DENIED", config.PresetMedium) {
+		t.Fatalf("batch call must NOT bind cctx.ToolCallID into blockedMCPCallIDs")
+	}
+	if !sess.VerifyAndConsumeBlockedMCPCallID("batch_deny", "L1_PRESET POLICY_DENIED", config.PresetMedium) {
+		t.Fatalf("expected batch_deny registered in blockedMCPCallIDs")
+	}
+}
+
+func TestInterceptor_PerAgentToolsListFilterModeAndBoundedDedup(t *testing.T) {
+	readSchema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`)
+	postSchema := json.RawMessage(`{"type":"object","properties":{"msg":{"type":"string"}}}`)
+	_, readHash, _ := jsonutil.CanonicalizeToolSchema("read_channel", "Read channel", readSchema)
+	_, postHash, _ := jsonutil.CanonicalizeToolSchema("post_msg", "Post msg", postSchema)
+
+	cfg := config.Default()
+	cfg.Mode = config.ModeEnforce
+	cfg.Preset = config.PresetMedium
+	cfg.Upstreams.MCP["slack"] = config.MCPUpstream{
+		URL:       "http://127.0.0.1:9004",
+		TrustZone: config.TrustZoneInternal,
+		Pins:      map[string]string{"read_channel": readHash, "post_msg": postHash},
+		Tools: map[string]config.MCPToolConfig{
+			"read_channel": {Sources: []string{"untrusted"}, Sinks: []string{"read-only"}},
+			"post_msg":     {Sinks: []string{"external-egress"}},
+		},
+	}
+	cfg.Agents = map[string]config.AgentScopeConfig{
+		"reader": {
+			Mode:       config.ModeObserve,
+			Preset:     config.PresetEasy,
+			AllowTools: []string{"slack__read_channel"},
+		},
+		"reader-enf": {
+			Mode:       config.ModeEnforce,
+			Preset:     config.PresetMedium,
+			AllowTools: []string{"slack__read_channel"},
+		},
+		"writer": {
+			Mode:       config.ModeEnforce,
+			AllowTools: []string{"slack__read_channel", "slack__post_msg"},
+		},
+	}
+
+	reg, _ := registry.New(cfg)
+	eng, _ := policy.NewEngineWithConfig(cfg)
+	dag := taint.NewDAG(0, 0, nil)
+	ic := NewInterceptor(reg, nil, config.ModeEnforce, log.New(io.Discard, "", 0))
+	ic.ConfigureSlice3(cfg, dag, eng, nil, nil, nil)
+
+	ctx := context.Background()
+	listReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	listResp := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[` +
+		`{"name":"read_channel","description":"Read channel","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}},` +
+		`{"name":"post_msg","description":"Post msg","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}` +
+		`]}}`)
+
+	// 1. Enforced reader-enf sees ONLY read_channel in tools/list; observe reader sees both.
+	planRE, err := ic.InspectRequestWithContext(ctx, "sess_re1", "", "slack", listReq, CallContext{AgentID: "reader-enf"})
+	if err != nil {
+		t.Fatalf("reader-enf InspectRequestWithContext failed: %v", err)
+	}
+	outRE, err := ic.InspectResponseJSON(ctx, "sess_re1", "", "slack", planRE, listResp)
+	if err != nil {
+		t.Fatalf("reader-enf InspectResponseJSON failed: %v", err)
+	}
+	if !strings.Contains(string(outRE), "read_channel") || strings.Contains(string(outRE), "post_msg") {
+		t.Fatalf("reader-enf tools/list filter failed: %s", outRE)
+	}
+	planObsL, _ := ic.InspectRequestWithContext(ctx, "sess_r1", "", "slack", listReq, CallContext{AgentID: "reader"})
+	outObsL, _ := ic.InspectResponseJSON(ctx, "sess_r1", "", "slack", planObsL, listResp)
+	if !strings.Contains(string(outObsL), "post_msg") {
+		t.Fatalf("observe reader should see unstripped tools/list, got: %s", outObsL)
+	}
+
+	// 2. Writer agent MUST still see BOTH tools & shared registry pins MUST NOT be corrupted by reader-enf filter!
+	planW, err := ic.InspectRequestWithContext(ctx, "sess_w1", "", "slack", listReq, CallContext{AgentID: "writer"})
+	if err != nil {
+		t.Fatalf("writer InspectRequestWithContext failed: %v", err)
+	}
+	outW, err := ic.InspectResponseJSON(ctx, "sess_w1", "", "slack", planW, listResp)
+	if err != nil {
+		t.Fatalf("writer InspectResponseJSON failed: %v", err)
+	}
+	if !strings.Contains(string(outW), "read_channel") || !strings.Contains(string(outW), "post_msg") {
+		t.Fatalf("shared registry/writer tools/list corrupted after reader-enf filter: %s", outW)
+	}
+
+	// 3. Per-agent effective mode: observe reader does NOT short-circuit post_msg even in tainted session;
+	// enforce writer DOES short-circuit unlisted/disallowed L0 egress when Tainted+Sensitive.
+	sessR, _, _ := dag.GetOrCreateSession(ctx, "sess_r1", "", "reader", config.PresetEasy)
+	dag.JoinState(ctx, sessR, taint.StateTaintedSensitive, "mcp_tool", "slack", "read_channel", "")
+	obsCall := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"post_msg","arguments":{"msg":"secret"}}}`)
+	pObs, err := ic.InspectRequestWithContext(ctx, "sess_r1", "", "slack", obsCall, CallContext{
+		Session: sessR, AgentID: "reader", EffectiveMode: config.ModeObserve, EffectivePreset: config.PresetEasy,
+	})
+	if err != nil || pObs.ShortCircuitBody != nil {
+		t.Fatalf("per-agent observe should forward without short-circuit, got plan=%+v err=%v", pObs, err)
+	}
+
+	// Reader under enforce parent MUST be forced to enforce (fails closed on L0 egress!).
+	pChildEnf, err := ic.InspectRequestWithContext(ctx, "sess_r_child", "sess_parent", "slack", obsCall, CallContext{
+		Session: sessR, AgentID: "reader", ParentAgentID: "writer", EffectiveMode: config.ModeEnforce,
+	})
+	if err != nil || pChildEnf.ShortCircuitBody == nil {
+		t.Fatalf("enforce-parent child MUST block L0 egress, got plan=%+v err=%v", pChildEnf, err)
+	}
+
+	// 4. Bounded seenObservedTools (cap 8192) does not panic or exceed cap.
+	for i := 0; i < 8250; i++ {
+		_ = ic.markObservedToolNew("srv", "tool_"+strconv.Itoa(i), "h")
+	}
+	ic.seenToolsMu.Lock()
+	nObs := len(ic.seenObservedTools)
+	ic.seenToolsMu.Unlock()
+	if nObs > 8192 {
+		t.Fatalf("seenObservedTools exceeded 8192 cap: %d", nObs)
 	}
 }

@@ -153,6 +153,23 @@ func runStage1AC(input []byte) uint64 {
 	return hitMask
 }
 
+// ContainsPlaintextSecret reports whether raw bytes contain any Stage-1 plaintext secret
+// or JSON-\uXXXX-escaped secret (without mutating payload or minting opaque handles).
+func ContainsPlaintextSecret(input []byte) bool {
+	if len(input) == 0 {
+		return false
+	}
+	if len(ScanSecrets(input)) > 0 {
+		return true
+	}
+	if bytes.Contains(input, []byte(`\u`)) {
+		if unesc, ok := tryJSONUnescape(input); ok && len(ScanSecrets([]byte(unesc))) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ScanSecrets runs the F07 Stage-1 (<0.3ms / 64KB) secret scanner with single-pass
 // Aho-Corasick prefix pre-filtering, structural validators (JWT payload gate, Luhn),
 // deny-list filtering (EXAMPLE/DUMMY, go.sum h1:, Git SHAs), and key-context-gated entropy.

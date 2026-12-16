@@ -20,7 +20,7 @@ A self-hosted, single-binary **Cross-Cloud Runtime Execution-Flow & Information-
 | **Tech Stack (v1)** | **Go** (single static binary, stdlib `net/http` ReverseProxy + SSE streaming, official `cel-go`, SQLite/Postgres audit store). |
 
 ## 3. Hard Security Invariants
-1. **Lethal Trifecta Block:** `Tainted + Sensitive → external-egress | destructive` is **always `DENY + STRIP`** across all presets (Easy, Medium, Hard).
+1. **Lethal Trifecta Block (3-Tier `C0/C1/C2`):** Confirmable secret/credential flows (`C2_SECRET`), all `Tainted + Sensitive` `third-party` MCP tools, `Hard` preset, and `C4`/SSRF vectors are **always `DENY + STRIP`**. For context-prose (`C1_CONTEXT`) internal tools, strictness scales across **Hard** (`DENY+STRIP`), **Medium** (Step-Up HITL for `TRUSTED_M1` / non-egress `destructive`; `DENY+STRIP` for untrusted targets), and **Easy** (warned Step-Up HITL for verbatim `M1`/`D_k` targets; `DENY+STRIP` for synthesized `UNKNOWN` targets). Headless agents with `hitl_enabled: false` fail closed to `DENY + STRIP`.
 2. **Zero LLM in Graph Construction:** Nodes, edges, and fingerprints are built 100% deterministically (no LLM context summarization → zero taint laundering).
 3. **Fail-Closed on Security Paths:** Parse errors, unknown tool hashes, or missing policy snapshots never silently `ALLOW` in `enforce` mode.
 4. **Out-of-Band Approvals Only:** Single-use, canonical-args-hashed, expiring approvals that never reset session taint to `Clean`.

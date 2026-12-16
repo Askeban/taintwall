@@ -205,6 +205,36 @@ WHERE approval_id = ? AND status = 'approved' AND consumed_at = 0
 	return n == 1, nil
 }
 
+// InsertApprovalContext persists structured ApprovalContext JSON on an existing approval ticket.
+func (s *Store) InsertApprovalContext(ctx context.Context, approvalID, contextJSON string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if strings.TrimSpace(contextJSON) == "" {
+		contextJSON = "{}"
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `UPDATE approvals SET context_json = ? WHERE approval_id = ?`, contextJSON, approvalID)
+	return err
+}
+
+// GetApprovalContext loads persisted ApprovalContext JSON for an approval ticket.
+func (s *Store) GetApprovalContext(ctx context.Context, approvalID string) (string, bool, error) {
+	if s == nil || s.db == nil {
+		return "", false, nil
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT context_json FROM approvals WHERE approval_id = ?`, approvalID).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return raw, true, nil
+}
+
 // GetApproval retrieves a single approval ticket by ID.
 func (s *Store) GetApproval(ctx context.Context, approvalID string) (sessionID, server, tool, argsHash, status string, expiresAtMs, consumedAtMs int64, found bool, err error) {
 	if s == nil || s.db == nil {

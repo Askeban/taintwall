@@ -115,7 +115,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     canonical_args_hash TEXT NOT NULL,
     status              TEXT NOT NULL,
     expires_at          INTEGER NOT NULL,
-    consumed_at         INTEGER NOT NULL DEFAULT 0
+    consumed_at         INTEGER NOT NULL DEFAULT 0,
+    context_json        TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS killed_entities (
@@ -225,6 +226,7 @@ func Open(dbPath string) (*Store, error) {
 		{"session_states", "completed_tools_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"session_states", "last_completed_server", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "last_completed_tool", "TEXT NOT NULL DEFAULT ''"},
+		{"approvals", "context_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {
 			_ = db.Close()

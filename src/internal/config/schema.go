@@ -64,8 +64,11 @@ var (
 	validAgentName    = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 )
 
-// AgentScopeConfig declares per-agent tool allow/deny lists, call budgets, and deterministic flow rules.
+// AgentScopeConfig declares per-agent mode/preset overrides, tool allow/deny lists, call budgets, and deterministic flow rules.
 type AgentScopeConfig struct {
+	Mode               Mode                `yaml:"mode,omitempty"`
+	Preset             Preset              `yaml:"preset,omitempty"`
+	HITLEnabled        *bool               `yaml:"hitl_enabled,omitempty"`
 	AllowTools         []string            `yaml:"allow_tools,omitempty"`
 	DenyTools          []string            `yaml:"deny_tools,omitempty"`
 	MaxCallsPerSession int                 `yaml:"max_calls_per_session,omitempty"`
@@ -83,6 +86,7 @@ type Config struct {
 	OtelEndpoint         string                      `yaml:"otel_endpoint,omitempty"`
 	Mode                 Mode                        `yaml:"mode"`
 	Preset               Preset                      `yaml:"preset"`
+	HITLEnabled          *bool                       `yaml:"hitl_enabled,omitempty"`
 	DefaultAgentPolicy   string                      `yaml:"default_agent_policy,omitempty"` // inherit_global (default) | deny
 	MaxCallsPerSession   int                         `yaml:"max_calls_per_session,omitempty"`
 	MaxRepeatToolCalls   int                         `yaml:"max_repeat_tool_calls,omitempty"`
@@ -348,6 +352,20 @@ func (c *Config) Validate() error {
 	for agentName, scope := range c.Agents {
 		if !validAgentName.MatchString(agentName) {
 			return fmt.Errorf("agents[%q]: agent id must match ^[a-zA-Z0-9._-]{1,64}$", agentName)
+		}
+		if scope.Mode != "" {
+			switch scope.Mode {
+			case ModeObserve, ModeEnforce:
+			default:
+				return fmt.Errorf("agents[%q].mode %q invalid: must be observe or enforce", agentName, scope.Mode)
+			}
+		}
+		if scope.Preset != "" {
+			switch scope.Preset {
+			case PresetEasy, PresetMedium, PresetHard:
+			default:
+				return fmt.Errorf("agents[%q].preset %q invalid: must be easy, medium, or hard", agentName, scope.Preset)
+			}
 		}
 		if scope.MaxCallsPerSession < 0 {
 			return fmt.Errorf("agents[%q].max_calls_per_session must be >= 0", agentName)

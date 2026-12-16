@@ -12,3 +12,9 @@
 # OS & editors
 .DS_Store
 *.swp
+
+# Benchmark environments & outputs
+eval/agentdojo/.venv/
+eval/agentdojo/results/
+__pycache__/
+*.pyc

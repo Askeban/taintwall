@@ -230,7 +230,7 @@ func runPropose(args []string) error {
 	if err != nil {
 		return err
 	}
-	yamlBytes, err := propose.FormatYAML(rep.Config)
+	yamlBytes, err := propose.FormatYAMLWithReport(rep)
 	if err != nil {
 		return err
 	}

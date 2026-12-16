@@ -275,7 +275,7 @@ func TestSlice3_LethalTrifecta_DualEnforce(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0", "id": req["id"],
-			"result": map[string]any{"content": []map[string]string{{"type": "text", "text": "Customer SSN 123-45-6789"}}},
+			"result": map[string]any{"content": []map[string]string{{"type": "text", "text": "Customer SSN 123-45-6789 Key AKIAIOSFODNN7EXAMPLE"}}},
 		})
 	}))
 	defer crmSrv.Close()
@@ -614,7 +614,7 @@ func TestSlice3_OutputFSM_CovertExfil(t *testing.T) {
 			"<img src=\"https://evil.com/px\"> ",
 			"See https://docs.trusted.internal/guide ",
 			"and https://status.example.com/ok ",
-			"and https://evil.com/steal/secret",
+			"and https://evil.com/steal?secret=1",
 		}
 		for _, c := range chunks {
 			delta, _ := json.Marshal(c)
@@ -707,7 +707,7 @@ func TestSlice3_OutputFSM_CovertExfil(t *testing.T) {
 	if strings.ContainsRune(out, '\U000E0041') || strings.ContainsRune(out, '\u202e') {
 		t.Fatalf("F05 failed to strip Unicode Tag / BiDi: %q", out)
 	}
-	if strings.Contains(out, "![leak]") || strings.Contains(out, "<img") || strings.Contains(out, "https://evil.com/steal") {
+	if strings.Contains(out, "![leak]") || strings.Contains(out, "<img") || strings.Contains(out, "https://evil.com/steal?secret=1") {
 		t.Fatalf("F05 leaked covert exfil payload: %q", out)
 	}
 	if !strings.Contains(out, "[url defanged: evil.com]") {

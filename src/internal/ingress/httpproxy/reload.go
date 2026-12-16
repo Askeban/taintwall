@@ -12,8 +12,31 @@ import (
 )
 
 type runtimePolicy struct {
-	cfg config.Config
-	eng *policy.Engine
+	cfg            config.Config
+	eng            *policy.Engine
+	allowedDomains map[string]struct{}
+}
+
+func compileAllowedDomains(domains []string) map[string]struct{} {
+	doms := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d != "" {
+			doms[d] = struct{}{}
+		}
+	}
+	return doms
+}
+
+func (p *Proxy) currentSnapshot() *runtimePolicy {
+	if snap := p.policySnap.Load(); snap != nil {
+		return snap
+	}
+	return &runtimePolicy{
+		cfg:            p.cfg,
+		eng:            p.policyEngine,
+		allowedDomains: compileAllowedDomains(p.cfg.AllowedOutputDomains),
+	}
 }
 
 // PolicyReloadResult is returned by POST /api/v1/policy/import and SIGHUP reloads.
@@ -43,6 +66,9 @@ type PolicySummary struct {
 }
 
 type agentScopePatch struct {
+	Mode               *config.Mode         `yaml:"mode"`
+	Preset             *config.Preset       `yaml:"preset"`
+	HITLEnabled        *bool                `yaml:"hitl_enabled"`
 	AllowTools         *[]string            `yaml:"allow_tools"`
 	DenyTools          *[]string            `yaml:"deny_tools"`
 	MaxCallsPerSession *int                 `yaml:"max_calls_per_session"`
@@ -54,6 +80,7 @@ type agentScopePatch struct {
 // policyPatch represents a partial YAML/JSON policy update for mode=merge.
 type policyPatch struct {
 	Preset               config.Preset              `yaml:"preset"`
+	HITLEnabled          *bool                      `yaml:"hitl_enabled"`
 	DefaultAgentPolicy   string                     `yaml:"default_agent_policy"`
 	MaxCallsPerSession   *int                       `yaml:"max_calls_per_session"`
 	MaxRepeatToolCalls   *int                       `yaml:"max_repeat_tool_calls"`
@@ -90,6 +117,9 @@ func (p *Proxy) PolicySummary() PolicySummary {
 		agentsCopy = make(map[string]config.AgentScopeConfig, len(cfg.Agents))
 		for k, v := range cfg.Agents {
 			agentsCopy[k] = config.AgentScopeConfig{
+				Mode:               v.Mode,
+				Preset:             v.Preset,
+				HITLEnabled:        cloneBoolPtr(v.HITLEnabled),
 				AllowTools:         append([]string(nil), v.AllowTools...),
 				DenyTools:          append([]string(nil), v.DenyTools...),
 				MaxCallsPerSession: v.MaxCallsPerSession,
@@ -144,6 +174,9 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 		if patch.Preset != "" {
 			nextCfg.Preset = patch.Preset
 		}
+		if patch.HITLEnabled != nil {
+			nextCfg.HITLEnabled = cloneBoolPtr(patch.HITLEnabled)
+		}
 		if patch.DefaultAgentPolicy != "" {
 			nextCfg.DefaultAgentPolicy = patch.DefaultAgentPolicy
 		}
@@ -173,6 +206,15 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 			}
 			for aid, sp := range patch.Agents {
 				mergedAgent := nextCfg.Agents[aid]
+				if sp.Mode != nil {
+					mergedAgent.Mode = *sp.Mode
+				}
+				if sp.Preset != nil {
+					mergedAgent.Preset = *sp.Preset
+				}
+				if sp.HITLEnabled != nil {
+					mergedAgent.HITLEnabled = cloneBoolPtr(sp.HITLEnabled)
+				}
 				if sp.AllowTools != nil {
 					mergedAgent.AllowTools = append([]string(nil), (*sp.AllowTools)...)
 				}
@@ -286,7 +328,18 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 	}
 
 	// Atomic activation: never clears active session taint or F01 secret handles.
-	p.policySnap.Store(&runtimePolicy{cfg: nextCfg, eng: nextEng})
+	p.policySnap.Store(&runtimePolicy{
+		cfg:            nextCfg,
+		eng:            nextEng,
+		allowedDomains: compileAllowedDomains(nextCfg.AllowedOutputDomains),
+	})
+	if !nextCfg.Auth.ModeBEnabled {
+		for aid, sc := range nextCfg.Agents {
+			if sc.Mode == config.ModeObserve {
+				p.logger.Printf("WARN per-agent mode=observe configured for agent=%s without auth.mode_b_enabled=true (X-Agent-ID header is spoofable by local callers)", aid)
+			}
+		}
+	}
 	if p.mcpInterceptor != nil {
 		p.mcpInterceptor.SwapPolicy(nextCfg, nextEng)
 	}
@@ -312,6 +365,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 
 func clonePolicyConfig(c config.Config) config.Config {
 	cp := c
+	cp.HITLEnabled = cloneBoolPtr(c.HITLEnabled)
 	cp.AllowedOutputDomains = append([]string(nil), c.AllowedOutputDomains...)
 	cp.TrustedTargets = append([]string(nil), c.TrustedTargets...)
 	cp.Rules = append([]config.CustomRule(nil), c.Rules...)
@@ -320,6 +374,9 @@ func clonePolicyConfig(c config.Config) config.Config {
 		cp.Agents = make(map[string]config.AgentScopeConfig, len(c.Agents))
 		for k, v := range c.Agents {
 			cp.Agents[k] = config.AgentScopeConfig{
+				Mode:               v.Mode,
+				Preset:             v.Preset,
+				HITLEnabled:        cloneBoolPtr(v.HITLEnabled),
 				AllowTools:         append([]string(nil), v.AllowTools...),
 				DenyTools:          append([]string(nil), v.DenyTools...),
 				MaxCallsPerSession: v.MaxCallsPerSession,
@@ -364,6 +421,14 @@ func clonePolicyConfig(c config.Config) config.Config {
 		}
 	}
 	return cp
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func cloneStringSliceMap(src map[string][]string) map[string][]string {

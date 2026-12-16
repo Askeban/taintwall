@@ -143,8 +143,8 @@ func TestDAG_F06SourceBarrierAndTimeoutFailClosed(t *testing.T) {
 	defer dag.EndSource(sess2, h2)
 
 	eff2, _, timedOut2 := dag.WaitSourceBarrier(ctx, sess2, registry.SinkExternalEgress, config.PresetMedium)
-	if !timedOut2 || eff2 != StateTaintedSensitive {
-		t.Fatalf("expected fail-closed Tainted+Sensitive on barrier timeout, got eff=%s timedOut=%v", eff2, timedOut2)
+	if !timedOut2 || eff2 != StateTaintedSecret {
+		t.Fatalf("expected fail-closed Tainted+Secret on barrier timeout, got eff=%s timedOut=%v", eff2, timedOut2)
 	}
 }
 
@@ -164,5 +164,56 @@ func TestDAG_MemoryTaintPropagation(t *testing.T) {
 	after := dag.RecordMemoryRead(ctx, reader, "rag", "team_notes")
 	if after != StateTainted {
 		t.Fatalf("expected reader to inherit Tainted from memory_taint, got %s", after)
+	}
+}
+
+func TestDAG_F04NoPresetSpoofAndInheritLineage(t *testing.T) {
+	ctx := context.Background()
+	dag := NewDAG(30*time.Minute, 100*time.Millisecond, nil)
+
+	// 1. Bare preset token "medium" or bare ErrorCode MUST NOT pass Gate C in non-Hard presets.
+	sess, _, _ := dag.GetOrCreateSession(ctx, "sess_f04_spoof", "", "a1", config.PresetMedium)
+	sess.RegisterBlockedMCPCallID("call_blk_med", BlockedCallRecord{
+		DecisionID: "dec_med_1",
+		RuleID:     "L1_PRESET",
+		Reason:     "L1_PRESET:medium",
+		ErrorCode:  -32001,
+		ToolName:   "send_email",
+	})
+	if sess.VerifyAndConsumeBlockedMCPCallID("call_blk_med", "the response is medium", config.PresetMedium) {
+		t.Fatalf("SECURITY: bare 'medium' string spoofed F04 Gate C!")
+	}
+	if sess.VerifyAndConsumeBlockedMCPCallID("call_blk_med", "code -32001 arbitrary exfil", config.PresetMedium) {
+		t.Fatalf("SECURITY: bare error code spoofed F04 Gate C!")
+	}
+	if !sess.VerifyAndConsumeBlockedMCPCallID("call_blk_med", "Tool call blocked by Taintwall (dec_med_1 / L1_PRESET)", config.PresetMedium) {
+		t.Fatalf("expected genuine Taintwall error with dec_med_1/L1_PRESET to verify")
+	}
+
+	// 2. Multi-hop lineage with unseen intermediate segment inherits grandparent taint & agent identity.
+	gp, _, _ := dag.GetOrCreateSession(ctx, "gp_root_01", "", "strict-parent", config.PresetHard)
+	dag.JoinState(ctx, gp, StateTaintedSensitive, "mcp_tool", "mail", "read_email", "")
+
+	child, _, _ := dag.GetOrCreateSession(ctx, "child_leaf_01", "unseen_mid_01", "obs-child", config.PresetEasy)
+	dag.InheritLineageAncestors(ctx, child, []string{"gp_root_01", "unseen_mid_01"})
+	if child.State() != StateTaintedSensitive {
+		t.Fatalf("expected child to inherit Tainted+Sensitive across unseen middle hop, got %s", child.State())
+	}
+	if child.ParentAgentID() != "strict-parent" {
+		t.Fatalf("expected child to bind strict-parent across unseen middle hop, got %q", child.ParentAgentID())
+	}
+
+	// 3. C2 Secret state (0b111) survives cold-fallback SQLite reload via StateMaskAll.
+	pers := newMemPersister()
+	dag1 := NewDAG(30*time.Minute, 100*time.Millisecond, pers)
+	sSec, _, _ := dag1.GetOrCreateSession(ctx, "sess_c2_persist", "", "a1", config.PresetMedium)
+	dag1.RecordMCPToolReturn(ctx, sSec, "vault", "get_secret", true, true, false, true)
+	if sSec.State() != StateTaintedSecret || sSec.State().ConfTier() != "C2_SECRET" {
+		t.Fatalf("expected StateTaintedSecret C2_SECRET, got %s (%s)", sSec.State(), sSec.State().ConfTier())
+	}
+	dag2 := NewDAG(30*time.Minute, 100*time.Millisecond, pers)
+	reloaded, _, _ := dag2.GetOrCreateSession(ctx, "sess_c2_persist", "", "a1", config.PresetMedium)
+	if reloaded.State() != StateTaintedSecret {
+		t.Fatalf("expected StateMaskAll persistence to preserve StateTaintedSecret, got %s", reloaded.State())
 	}
 }

@@ -78,6 +78,26 @@ func EnforceToolsSplice(
 	strippedSet := make(map[string]bool)
 	callableCount := 0
 
+	var parentAgentID string
+	var ancestorAgentIDs []string
+	var parentTainted bool
+	var completedTools map[string]struct{}
+	var lastSrv, lastTool string
+	var hasM1Entities, hasM1Phrase bool
+	if sess != nil {
+		parentAgentID = sess.ParentAgentID()
+		ancestorAgentIDs = sess.AncestorAgentIDs()
+		parentTainted = sess.HasTaintedAncestor()
+		completedTools, lastSrv, lastTool = sess.FlowHistory()
+		hasM1Entities = sess.HasM1Provenance()
+		hasM1Phrase = sess.HasM1PhraseText()
+	}
+
+	effPreset := cfg.Preset
+	if eng != nil {
+		effPreset = eng.EffectivePreset(agentID)
+	}
+
 	for _, rawEntry := range rawTools {
 		spec, ok := parseLLMTool(rawEntry)
 		if !ok {
@@ -86,20 +106,8 @@ func EnforceToolsSplice(
 			continue
 		}
 
-		var parentAgentID string
-		var ancestorAgentIDs []string
-		var parentTainted bool
-		var completedTools map[string]struct{}
-		var lastSrv, lastTool string
-		if sess != nil {
-			parentAgentID = sess.ParentAgentID()
-			ancestorAgentIDs = sess.AncestorAgentIDs()
-			parentTainted = sess.HasTaintedAncestor()
-			completedTools, lastSrv, lastTool = sess.FlowHistory()
-		}
-
 		var dec policy.Decision
-		bound, matched := binder.Bind(spec)
+		bound, matched := binder.BindEnforce(spec)
 		if matched {
 			tz := reg.TrustZone(bound.ServerName)
 			var cfgSinks []string
@@ -108,27 +116,32 @@ func EnforceToolsSplice(
 					cfgSinks = tCfg.Sinks
 				}
 			}
-			effSink, sinkClasses := registry.ResolveEffectiveSink(bound.ToolName, tz, cfgSinks)
+			effSink, sinkClasses := registry.ResolveEffectiveSinkCached(reg, bound.ServerName, bound.ToolName, tz, cfgSinks)
 			unpinnedOrDrift, day0Poisoned := reg.ToolLayer0Status(bound.ServerName, bound.ToolName)
+			hasRoutingKey := reg.ToolHasDeclaredRoutingKey(bound.ServerName, bound.ToolName, taint.IsRoutingKey)
+			hasPhraseKey := reg.ToolHasDeclaredRoutingKey(bound.ServerName, bound.ToolName, taint.IsPhraseRoutingKey)
 
 			dec = eng.EvalLLM(policy.EvalInput{
-				SessionState:        effectiveState,
-				EffectiveState:      effectiveState,
-				Preset:              cfg.Preset,
-				AgentID:             agentID,
-				ParentAgentID:       parentAgentID,
-				AncestorAgentIDs:    ancestorAgentIDs,
-				ParentTainted:       parentTainted,
-				CompletedTools:      completedTools,
-				LastCompletedServer: lastSrv,
-				LastCompletedTool:   lastTool,
-				Server:              bound.ServerName,
-				Tool:                bound.ToolName,
-				TrustZone:           tz,
-				EffectiveSink:       effSink,
-				SinkClasses:         sinkClasses,
-				UnpinnedOrDrift:     unpinnedOrDrift,
-				Day0Poisoned:        day0Poisoned,
+				SessionState:              effectiveState,
+				EffectiveState:            effectiveState,
+				Preset:                    effPreset,
+				AgentID:                   agentID,
+				ParentAgentID:             parentAgentID,
+				AncestorAgentIDs:          ancestorAgentIDs,
+				ParentTainted:             parentTainted,
+				CompletedTools:            completedTools,
+				LastCompletedServer:       lastSrv,
+				LastCompletedTool:         lastTool,
+				Server:                    bound.ServerName,
+				Tool:                      bound.ToolName,
+				TrustZone:                 tz,
+				EffectiveSink:             effSink,
+				SinkClasses:               sinkClasses,
+				UnpinnedOrDrift:           unpinnedOrDrift,
+				Day0Poisoned:              day0Poisoned,
+				HasM1Provenance:           hasM1Entities || (hasM1Phrase && hasPhraseKey),
+				ToolHasDeclaredRoutingKey: hasRoutingKey,
+				HITLDisabled:              !eng.EffectiveHITLEnabled(agentID),
 			})
 		} else {
 			// Check agent scope allowlist / default_agent_policy: deny / sub-agent escalation / flow transitions even on unbound LLM tool names.
@@ -142,7 +155,7 @@ func EnforceToolsSplice(
 				scopeDec := eng.EvalLLM(policy.EvalInput{
 					SessionState:        effectiveState,
 					EffectiveState:      effectiveState,
-					Preset:              cfg.Preset,
+					Preset:              effPreset,
 					AgentID:             checkAgent,
 					ParentAgentID:       parentAgentID,
 					AncestorAgentIDs:    ancestorAgentIDs,
@@ -158,13 +171,14 @@ func EnforceToolsSplice(
 					dec = scopeDec
 				}
 			}
-			// Unrecognized/unbound LLM tool: under Tainted+Sensitive in Hard, strip conservatively.
-			if !dec.StripTool && effectiveState == taint.StateTaintedSensitive && cfg.Preset == config.PresetHard {
+			// Unrecognized/unbound LLM tool: strip under Hard Tainted+Sensitive OR under ANY preset on C2_SECRET.
+			if !dec.StripTool && effectiveState.IsTainted() &&
+				(effectiveState.IsSecret() || (effectiveState.IsSensitive() && effPreset == config.PresetHard)) {
 				dec = policy.Decision{
 					Action:    policy.ActionDeny,
 					RuleLayer: policy.LayerL1,
 					RuleID:    policy.RuleL1Preset,
-					Detail:    "UNBOUND_LLM_TOOL_HARD_STRIP",
+					Detail:    "UNBOUND_LLM_TOOL_STRIP",
 					StripTool: true,
 				}
 			}

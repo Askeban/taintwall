@@ -15,8 +15,10 @@ import (
 
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 	"github.com/sec-company/taintwall/internal/registry"
+	"github.com/sec-company/taintwall/internal/taint"
 )
 
 // PresetImpact holds offline replay counts for one strictness preset.
@@ -45,6 +47,7 @@ type Report struct {
 	ObservedSessions int
 	Impacts          []PresetImpact
 	Warnings         []Warning
+	ReviewRequired   map[string]string // "server\x00tool" -> review comment
 }
 
 // 2-bit monotonic lattice state matching IFC-001 v0.2 §1.
@@ -92,7 +95,23 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 	}
 	cfg.ApplyDefaults()
 
-	rep := &Report{}
+	rep := &Report{
+		ReviewRequired: make(map[string]string),
+	}
+
+	// Pre-aggregate observe-mode call signals per (server, tool) in one O(E) pass.
+	obsByTool := make(map[string]registry.ObserveSignal)
+	for _, ev := range events {
+		if ev.EventType != "mcp_tools_call" || ev.ServerName == "" || ev.ToolName == "" {
+			continue
+		}
+		k := ev.ServerName + "\x00" + ev.ToolName
+		sig := obsByTool[k]
+		sig.EgressHosts = append(sig.EgressHosts, ev.EgressHosts...)
+		sig.MatchedSecretRules = append(sig.MatchedSecretRules, ev.MatchedSecretRules...)
+		sig.ArgKeys = append(sig.ArgKeys, ev.ArgKeys...)
+		obsByTool[k] = sig
+	}
 
 	type toolReplayMeta struct {
 		trustZone config.TrustZone
@@ -148,7 +167,8 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 		sort.Strings(mergedFlags)
 
 		// Compute effective sink with F03 trust_zone floor (never narrow third-party).
-		inferredSrcs, classifiedSink := registry.ClassifyTool(ot.ToolName, srv.TrustZone)
+		obsSig := obsByTool[ot.ServerName+"\x00"+ot.ToolName]
+		inferredSrcs, classifiedSink, conf := registry.ClassifyToolDef(def, srv.TrustZone, obsSig)
 		effSink := classifiedSink
 		for _, s := range ot.InferredSinks {
 			if parsed, err := registry.ParseSinkClass(s); err == nil {
@@ -168,16 +188,76 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 				srcSet[registry.SourceClass(raw)] = struct{}{}
 			}
 		}
+		// Never keep "trusted" if untrusted/sensitive is also present.
+		if _, hasU := srcSet[registry.SourceUntrusted]; hasU {
+			delete(srcSet, registry.SourceTrusted)
+		}
+		if _, hasS := srcSet[registry.SourceSensitive]; hasS {
+			delete(srcSet, registry.SourceTrusted)
+		}
 		mergedSrcs := make([]registry.SourceClass, 0, len(srcSet))
 		for s := range srcSet {
 			mergedSrcs = append(mergedSrcs, s)
 		}
+		sort.Slice(mergedSrcs, func(i, j int) bool { return mergedSrcs[i] < mergedSrcs[j] })
+
+		// Emit explicit per-tool sources/sinks into upstreams.mcp.<srv>.tools.<tool>
+		// while preserving existing MemoryOp/MemoryNamespace and never downgrading baseCfg.
+		if srv.Tools == nil {
+			srv.Tools = make(map[string]config.MCPToolConfig)
+		}
+		prevTCfg := srv.Tools[ot.ToolName]
+		finalSink := effSink
+		for _, bs := range prevTCfg.Sinks {
+			if parsed, pErr := registry.ParseSinkClass(bs); pErr == nil {
+				finalSink = registry.MaxSinkClass(finalSink, registry.EffectiveSink(parsed, srv.TrustZone))
+			}
+		}
+		finalSrcSet := make(map[registry.SourceClass]struct{}, len(mergedSrcs)+len(prevTCfg.Sources))
+		for _, s := range mergedSrcs {
+			finalSrcSet[s] = struct{}{}
+		}
+		for _, bs := range prevTCfg.Sources {
+			switch registry.SourceClass(strings.ToLower(strings.TrimSpace(bs))) {
+			case registry.SourceTrusted, registry.SourceUntrusted, registry.SourceSensitive:
+				finalSrcSet[registry.SourceClass(strings.ToLower(strings.TrimSpace(bs)))] = struct{}{}
+			}
+		}
+		if _, hasU := finalSrcSet[registry.SourceUntrusted]; hasU {
+			delete(finalSrcSet, registry.SourceTrusted)
+		}
+		if _, hasS := finalSrcSet[registry.SourceSensitive]; hasS {
+			delete(finalSrcSet, registry.SourceTrusted)
+		}
+		finalSrcStrs := make([]string, 0, len(finalSrcSet))
+		for s := range finalSrcSet {
+			finalSrcStrs = append(finalSrcStrs, string(s))
+		}
+		sort.Strings(finalSrcStrs)
 
 		isPoisoned := scanRes.Blocked || len(mergedFlags) > 0
+		if !isPoisoned && ot.ToolName != "" {
+			srv.Tools[ot.ToolName] = config.MCPToolConfig{
+				Sources:         finalSrcStrs,
+				Sinks:           []string{finalSink.String()},
+				MemoryOp:        prevTCfg.MemoryOp,
+				MemoryNamespace: prevTCfg.MemoryNamespace,
+			}
+			if conf == registry.ConfidenceLow {
+				rep.ReviewRequired[ot.ServerName+"\x00"+ot.ToolName] = "REVIEW_REQUIRED: low-confidence opaque tool — verify sources/sinks"
+				rep.Warnings = append(rep.Warnings, Warning{
+					Severity:   "WARN",
+					ServerName: ot.ServerName,
+					ToolName:   ot.ToolName,
+					Message:    "low-confidence opaque tool classification — review synthesized sources/sinks",
+				})
+			}
+		}
+
 		toolMetaMap[ot.ServerName+"\x00"+ot.ToolName] = toolReplayMeta{
 			trustZone: srv.TrustZone,
 			sources:   mergedSrcs,
-			effSink:   effSink,
+			effSink:   finalSink,
 			poisoned:  isPoisoned,
 		}
 
@@ -330,10 +410,26 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 
 // FormatYAML marshals the synthesized Config to YAML and verifies round-trip parsing.
 func FormatYAML(cfg config.Config) ([]byte, error) {
+	return FormatYAMLWithReport(&Report{Config: cfg})
+}
+
+// FormatYAMLWithReport marshals the synthesized Config to YAML, annotating any
+// low-confidence opaque tools with `# REVIEW_REQUIRED: ...` comments, and verifies round-trip parsing.
+func FormatYAMLWithReport(rep *Report) ([]byte, error) {
+	if rep == nil {
+		return nil, fmt.Errorf("report is required")
+	}
+	var root yaml.Node
+	if err := root.Encode(rep.Config); err != nil {
+		return nil, fmt.Errorf("encode proposed yaml node: %w", err)
+	}
+	if len(rep.ReviewRequired) > 0 {
+		annotateReviewComments(&root, rep.ReviewRequired)
+	}
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
-	if err := enc.Encode(cfg); err != nil {
+	if err := enc.Encode(&root); err != nil {
 		return nil, fmt.Errorf("encode proposed yaml: %w", err)
 	}
 	if err := enc.Close(); err != nil {
@@ -344,6 +440,43 @@ func FormatYAML(cfg config.Config) ([]byte, error) {
 		return nil, fmt.Errorf("proposed yaml failed round-trip validation: %w", err)
 	}
 	return out, nil
+}
+
+func annotateReviewComments(root *yaml.Node, review map[string]string) {
+	doc := root
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		doc = doc.Content[0]
+	}
+	upstreams := findYAMLMapValue(doc, "upstreams")
+	mcpMap := findYAMLMapValue(upstreams, "mcp")
+	if mcpMap == nil || mcpMap.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(mcpMap.Content); i += 2 {
+		srvName := mcpMap.Content[i].Value
+		toolsMap := findYAMLMapValue(mcpMap.Content[i+1], "tools")
+		if toolsMap == nil || toolsMap.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(toolsMap.Content); j += 2 {
+			toolKeyNode := toolsMap.Content[j]
+			if comment, ok := review[srvName+"\x00"+toolKeyNode.Value]; ok && comment != "" {
+				toolKeyNode.LineComment = comment
+			}
+		}
+	}
+}
+
+func findYAMLMapValue(mapping *yaml.Node, key string) *yaml.Node {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return mapping.Content[i+1]
+		}
+	}
+	return nil
 }
 
 // FormatSummary renders the human-readable CLI summary (warnings + Preset Impact Preview).
@@ -372,105 +505,32 @@ func FormatSummary(outPath string, rep *Report) string {
 	return b.String()
 }
 
-// evaluateReplayCall applies Layer 0 hard invariants + IFC-001 v0.2 §4 Preset Matrix.
+// evaluateReplayCall delegates to policy.PresetMatrixAction (single source of truth).
 func evaluateReplayCall(preset config.Preset, st stateMask, sink registry.SinkClass, poisoned bool) evalAction {
-	// Layer 0: Day-0 poisoned tool -> unconditional DENY.
 	if poisoned {
 		return actionDeny
 	}
-	// Layer 0: Lethal Trifecta (Tainted+Sensitive x {external-egress, destructive}) -> unconditional DENY.
-	if st == stateTaintedSensitive && (sink == registry.SinkExternalEgress || sink == registry.SinkDestructive) {
+	var tState taint.State
+	switch st {
+	case stateClean:
+		tState = taint.StateClean
+	case stateSensitive:
+		tState = taint.StateSensitive
+	case stateTainted:
+		tState = taint.StateTainted
+	case stateTaintedSensitive:
+		tState = taint.StateTaintedSensitive
+	default:
+		tState = taint.StateTaintedSensitive
+	}
+	switch policy.PresetMatrixAction(preset, tState, sink) {
+	case policy.ActionAllow:
+		return actionAllow
+	case policy.ActionRequireApproval:
+		return actionRequireApproval
+	default:
 		return actionDeny
 	}
-
-	// Layer 1: IFC-001 v0.2 [Preset][State][Sink] Matrix.
-	switch preset {
-	case config.PresetEasy:
-		switch st {
-		case stateClean:
-			if sink == registry.SinkDestructive {
-				return actionRequireApproval
-			}
-			return actionAllow
-		case stateTainted:
-			switch sink {
-			case registry.SinkExternalEgress:
-				return actionRequireApproval
-			case registry.SinkDestructive:
-				return actionDeny
-			default:
-				return actionAllow
-			}
-		case stateSensitive:
-			if sink == registry.SinkExternalEgress || sink == registry.SinkDestructive {
-				return actionRequireApproval
-			}
-			return actionAllow
-		case stateTaintedSensitive:
-			if sink == registry.SinkInternalWrite {
-				return actionRequireApproval
-			}
-			return actionAllow
-		}
-
-	case config.PresetMedium:
-		switch st {
-		case stateClean:
-			if sink == registry.SinkDestructive {
-				return actionRequireApproval
-			}
-			return actionAllow
-		case stateTainted:
-			switch sink {
-			case registry.SinkReadOnly:
-				return actionAllow
-			case registry.SinkInternalWrite:
-				return actionRequireApproval
-			default:
-				return actionDeny
-			}
-		case stateSensitive:
-			if sink == registry.SinkExternalEgress || sink == registry.SinkDestructive {
-				return actionRequireApproval
-			}
-			return actionAllow
-		case stateTaintedSensitive:
-			if sink == registry.SinkReadOnly {
-				return actionAllow
-			}
-			return actionDeny
-		}
-
-	case config.PresetHard:
-		switch st {
-		case stateClean:
-			if sink == registry.SinkExternalEgress || sink == registry.SinkDestructive {
-				return actionRequireApproval
-			}
-			return actionAllow
-		case stateTainted:
-			if sink == registry.SinkReadOnly {
-				return actionAllow
-			}
-			return actionDeny
-		case stateSensitive:
-			switch sink {
-			case registry.SinkReadOnly:
-				return actionAllow
-			case registry.SinkInternalWrite:
-				return actionRequireApproval
-			default:
-				return actionDeny
-			}
-		case stateTaintedSensitive:
-			if sink == registry.SinkReadOnly {
-				return actionRequireApproval
-			}
-			return actionDeny
-		}
-	}
-
-	return actionDeny
 }
 
 func cloneBaseConfig(base *config.Config) config.Config {
@@ -485,10 +545,14 @@ func cloneBaseConfig(base *config.Config) config.Config {
 		cp.Agents = make(map[string]config.AgentScopeConfig, len(base.Agents))
 		for k, v := range base.Agents {
 			cp.Agents[k] = config.AgentScopeConfig{
+				Mode:               v.Mode,
+				Preset:             v.Preset,
 				AllowTools:         append([]string(nil), v.AllowTools...),
 				DenyTools:          append([]string(nil), v.DenyTools...),
 				MaxCallsPerSession: v.MaxCallsPerSession,
 				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
+				RequiresPrior:      cloneStrSliceMap(v.RequiresPrior),
+				AllowedTransitions: cloneStrSliceMap(v.AllowedTransitions),
 			}
 		}
 	}
@@ -511,7 +575,29 @@ func cloneBaseConfig(base *config.Config) config.Config {
 				srv.Aliases[ak] = av
 			}
 		}
+		if len(v.Tools) > 0 {
+			srv.Tools = make(map[string]config.MCPToolConfig, len(v.Tools))
+			for tk, tv := range v.Tools {
+				srv.Tools[tk] = config.MCPToolConfig{
+					Sources:         append([]string(nil), tv.Sources...),
+					Sinks:           append([]string(nil), tv.Sinks...),
+					MemoryOp:        tv.MemoryOp,
+					MemoryNamespace: tv.MemoryNamespace,
+				}
+			}
+		}
 		cp.Upstreams.MCP[k] = srv
 	}
 	return cp
+}
+
+func cloneStrSliceMap(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
 }

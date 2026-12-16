@@ -9,8 +9,10 @@ import (
 
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 	"github.com/sec-company/taintwall/internal/registry"
+	"github.com/sec-company/taintwall/internal/taint"
 )
 
 func TestGenerate_PinsCleanToolsQuarantinesPoisonAndNeverNarrowsThirdParty(t *testing.T) {
@@ -157,5 +159,91 @@ func TestGenerate_PinsCleanToolsQuarantinesPoisonAndNeverNarrowsThirdParty(t *te
 	summary := FormatSummary("taintwall.pinned.yaml", rep)
 	if !strings.Contains(summary, "CRITICAL") || !strings.Contains(summary, "QUARANTINED") || !strings.Contains(summary, "sidenote") || !strings.Contains(summary, "Preset Impact Preview") {
 		t.Fatalf("summary missing expected sections:\n%s", summary)
+	}
+}
+
+func TestGenerate_SynthesizesToolsReviewCommentsAndCloneIsolation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "propose_phase1.db")
+	st, err := audit.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Add known tool + opaque low-confidence tool.
+	gmCanon, gmHash, _ := jsonutil.CanonicalizeToolSchema("get_channels", "List channels", json.RawMessage(`{"type":"object","properties":{}}`))
+	_ = st.UpsertObservedTool(ctx, audit.ObservedTool{
+		ServerName: "slack", ToolName: "get_channels", TrustZone: "internal", SchemaSHA256: gmHash, CanonicalSchemaJSON: string(gmCanon),
+	})
+	opqCanon, opqHash, _ := jsonutil.CanonicalizeToolSchema("opaque_fn_7", "Does op", json.RawMessage(`{"type":"object","properties":{}}`))
+	_ = st.UpsertObservedTool(ctx, audit.ObservedTool{
+		ServerName: "slack", ToolName: "opaque_fn_7", TrustZone: "internal", SchemaSHA256: opqHash, CanonicalSchemaJSON: string(opqCanon),
+	})
+
+	base := config.Default()
+	base.Upstreams.MCP["slack"] = config.MCPUpstream{URL: "http://127.0.0.1:9001", TrustZone: config.TrustZoneInternal}
+	base.Agents = map[string]config.AgentScopeConfig{
+		"worker": {AllowTools: []string{"slack__get_channels"}},
+	}
+
+	rep, err := Generate(ctx, st, &base)
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if _, hasTools := rep.Config.Upstreams.MCP["slack"].Tools["get_channels"]; !hasTools {
+		t.Fatalf("expected synthesized Upstreams.MCP[slack].Tools[get_channels], got %+v", rep.Config.Upstreams.MCP["slack"].Tools)
+	}
+	if _, hasRev := rep.ReviewRequired["slack\x00opaque_fn_7"]; !hasRev {
+		t.Fatalf("expected ReviewRequired entry for opaque_fn_7, got %+v", rep.ReviewRequired)
+	}
+
+	// FormatYAMLWithReport emits # REVIEW_REQUIRED comments AND parses cleanly back!
+	annotated, err := FormatYAMLWithReport(rep)
+	if err != nil {
+		t.Fatalf("FormatYAMLWithReport failed: %v", err)
+	}
+	if !strings.Contains(string(annotated), "REVIEW_REQUIRED") {
+		t.Fatalf("expected REVIEW_REQUIRED YAML comment, got:\n%s", annotated)
+	}
+	if _, err := config.Parse(annotated); err != nil {
+		t.Fatalf("FormatYAMLWithReport YAML failed config.Parse: %v\n%s", err, annotated)
+	}
+
+	// Deep-copy isolation: mutating rep.Config MUST NOT mutate caller's base!
+	rep.Config.Upstreams.MCP["slack"].Pins["mutated"] = "x"
+	if _, leaked := base.Upstreams.MCP["slack"].Pins["mutated"]; leaked {
+		t.Fatalf("cloneBaseConfig leaked mutation back to caller's base config!")
+	}
+
+	// evaluateReplayCall parity with policy.PresetMatrixAction.
+	statePairs := []struct {
+		mask stateMask
+		st   taint.State
+	}{
+		{stateClean, taint.StateClean},
+		{stateSensitive, taint.StateSensitive},
+		{stateTainted, taint.StateTainted},
+		{stateTaintedSensitive, taint.StateTaintedSensitive},
+	}
+	for _, p := range []config.Preset{config.PresetEasy, config.PresetMedium, config.PresetHard} {
+		for _, sp := range statePairs {
+			for _, sink := range []registry.SinkClass{registry.SinkReadOnly, registry.SinkInternalWrite, registry.SinkExternalEgress, registry.SinkDestructive} {
+				got := evaluateReplayCall(p, sp.mask, sink, false)
+				wantAct := policy.PresetMatrixAction(p, sp.st, sink)
+				var wantEval evalAction
+				switch wantAct {
+				case policy.ActionAllow:
+					wantEval = actionAllow
+				case policy.ActionRequireApproval:
+					wantEval = actionRequireApproval
+				default:
+					wantEval = actionDeny
+				}
+				if got != wantEval {
+					t.Fatalf("evaluateReplayCall mismatch preset=%s state=%s sink=%s: got=%v want=%v (%s)", p, sp.st, sink, got, wantEval, wantAct)
+				}
+			}
+		}
 	}
 }

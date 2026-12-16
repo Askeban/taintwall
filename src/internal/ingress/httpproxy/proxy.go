@@ -168,6 +168,13 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 	}
 	dag.SetTrustedTargets(cfg.TrustedTargets)
 	apprMgr := approval.NewManager(cfg.ApprovalSyncHold, cfg.ApprovalTTL, apprPers)
+	apprMgr.SetOnDecide(func(tkt approval.Ticket) {
+		if tkt.Status == approval.StatusDenied {
+			if sess, ok := dag.GetSession(tkt.SessionID); ok {
+				sess.RecordHITLDenial(tkt.ServerName, tkt.ToolName)
+			}
+		}
+	})
 	metrics := audit.NewMetrics()
 	ring := audit.NewRingBuffer(cfg.AuditRingSize, cfg.AuditOverflow, opt.store, metrics)
 	var otelExp *audit.OTELExporter
@@ -274,7 +281,18 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		llmUpstreams:   llmURLs,
 		mcpUpstreams:   mcpURLs,
 	}
-	p.policySnap.Store(&runtimePolicy{cfg: clonePolicyConfig(cfg), eng: eng})
+	p.policySnap.Store(&runtimePolicy{
+		cfg:            clonePolicyConfig(cfg),
+		eng:            eng,
+		allowedDomains: compileAllowedDomains(cfg.AllowedOutputDomains),
+	})
+	if !cfg.Auth.ModeBEnabled {
+		for aid, sc := range cfg.Agents {
+			if sc.Mode == config.ModeObserve {
+				p.logger.Printf("WARN per-agent mode=observe configured for agent=%s without auth.mode_b_enabled=true (X-Agent-ID header is spoofable by local callers)", aid)
+			}
+		}
+	}
 	p.canary = NewSessionChurnCanary(func(a ChurnAlert) {
 		p.logger.Printf("WARN %s agent_id=%s sampled=%d single_turn=%.2f mcp_only=%.2f",
 			a.Reason, a.AgentID, a.SampledSessions, a.SingleTurnRatio, a.MCPOnlyRatio)
@@ -408,7 +426,8 @@ func (p *Proxy) Metrics() HealthMetrics {
 
 // ServeHTTP routes, validates, enforces IFC policy, and reverse-proxies LLM and MCP requests.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	curCfg, curEng := p.currentPolicy()
+	curSnap := p.currentSnapshot()
+	curCfg, curEng := curSnap.cfg, curSnap.eng
 	var bodyBytes []byte
 	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		r.Body = http.MaxBytesReader(w, r.Body, curCfg.MaxBodyBytes)
@@ -461,7 +480,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	route, err := ParseRoute(r, curCfg.Preset, curCfg.AllowIPFallback, bodyBytes)
+	prelimAgentID := strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+	effPreset := curEng.EffectivePreset(prelimAgentID)
+	route, err := ParseRoute(r, effPreset, curCfg.AllowIPFallback, bodyBytes)
 	if err != nil {
 		var rErr *RouteError
 		if errors.As(err, &rErr) {
@@ -477,6 +498,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		route.SessionID = principal.SessionID
 		route.ParentSessionID = principal.ParentSessionID
 	}
+	effPreset = curEng.EffectivePreset(route.AgentID)
 	var traceID string
 	if tpVals := r.Header.Values("traceparent"); len(tpVals) == 1 {
 		traceID = ParseTraceparent(tpVals[0])
@@ -507,20 +529,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// OpenAI /v1/responses guard (Stage 2 Fix — canonicalized path).
-	if route.Kind == RouteLLM && isResponsesEndpoint(route.UpstreamPath) {
-		if curCfg.Mode == config.ModeEnforce {
-			writeOpenAIError(w, http.StatusNotImplemented, "responses_api_unsupported",
-				"use /v1/chat/completions or enable responses adapter")
-			return
-		}
-		p.unmonitoredRsp.Add(1)
-		p.logger.Printf("WARN UNMONITORED_RESPONSES_API session_id=%s agent_id=%s upstream=%s",
-			route.SessionID, route.AgentID, route.UpstreamName)
-	}
-
 	// Resolve/create session in Taint DAG with sub-agent lineage inheritance & Turn-0 agent_id lock.
-	sess, sessWarn, sessErr := p.dag.GetOrCreateSession(r.Context(), route.SessionID, route.ParentSessionID, route.AgentID, curCfg.Preset)
+	sess, sessWarn, sessErr := p.dag.GetOrCreateSession(r.Context(), route.SessionID, route.ParentSessionID, route.AgentID, effPreset)
 	if sessErr != nil {
 		if errors.Is(sessErr, taint.ErrSessionKilled) {
 			p.respondKilled(w, route, curEng.PolicyVersion(), traceID, "session/lineage", sessErr.Error())
@@ -540,6 +550,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if sessWarn != "" {
 		p.logger.Printf("WARN %s session_id=%s", sessWarn, route.SessionID)
 	}
+	if len(route.Lineage) > 2 {
+		p.dag.InheritLineageAncestors(r.Context(), sess, route.Lineage[:len(route.Lineage)-1])
+	}
+	hasParentRef := route.ParentSessionID != "" || sess.Snapshot().ParentSessionID != ""
+	parentEnforce := curEng.HasEnforceAncestor(sess.ParentAgentID(), sess.AncestorAgentIDs()) ||
+		(hasParentRef && sess.ParentAgentID() == "" && curCfg.Mode == config.ModeEnforce)
+	effMode := curEng.EffectiveMode(route.AgentID, parentEnforce)
+
+	// OpenAI /v1/responses guard (Stage 2 Fix — canonicalized path; uses per-agent effMode).
+	if route.Kind == RouteLLM && isResponsesEndpoint(route.UpstreamPath) {
+		if effMode == config.ModeEnforce {
+			writeOpenAIError(w, http.StatusNotImplemented, "responses_api_unsupported",
+				"use /v1/chat/completions or enable responses adapter")
+			return
+		}
+		p.unmonitoredRsp.Add(1)
+		p.logger.Printf("WARN UNMONITORED_RESPONSES_API session_id=%s agent_id=%s upstream=%s",
+			route.SessionID, route.AgentID, route.UpstreamName)
+	}
 	postSessLineageIDs := append(killSessIDs, sess.Snapshot().ParentSessionID)
 	postAgentIDs := append([]string{route.AgentID, sess.ParentAgentID()}, sess.AncestorAgentIDs()...)
 	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
@@ -553,7 +582,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Body validation & enforcement on any request carrying a non-empty body.
 	if len(bodyBytes) > 0 {
 		if !isJSONContentType(r.Header.Get("Content-Type")) {
-			if curCfg.Mode == config.ModeEnforce {
+			if effMode == config.ModeEnforce {
 				writeJSONError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 					"application/json Content-Type required on inspected LLM/MCP requests")
 				return
@@ -564,22 +593,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch route.Kind {
 		case RouteLLM:
 			if _, err := jsonutil.LocateTopLevelFields(bodyBytes); err != nil {
-				if curCfg.Mode == config.ModeEnforce {
+				if effMode == config.ModeEnforce {
 					writeJSONError(w, http.StatusBadRequest, "MALFORMED_JSON", "invalid or duplicate-key JSON payload")
 					return
 				}
 				p.logger.Printf("WARN malformed llm json in observe mode session_id=%s: %v", route.SessionID, err)
 			} else {
 				sess.NextTurn()
-				if curCfg.Mode == config.ModeObserve {
-					p.mcpInterceptor.ObserveLLMTools(r.Context(), route.SessionID, route.ParentSessionID, bodyBytes)
+				if effMode == config.ModeObserve {
+					p.mcpInterceptor.ObserveLLMToolsForMode(r.Context(), route.SessionID, route.ParentSessionID, bodyBytes, effMode)
 				}
 
 				// F04: Incremental messages[] tail scan (UNMONITORED_TOOL_RESULT + provenance URLs + ingress Unicode strip).
 				tailRes, tailErr := llm.ScanMessagesTail(
 					r.Context(), p.dag, sess, bodyBytes,
 					r.Header.Get("X-Taintwall-Input-Taint"),
-					curCfg.Preset, curCfg.Mode,
+					effPreset, effMode,
 				)
 				if tailErr != nil {
 					if errors.Is(tailErr, llm.ErrUnmonitoredToolResult) {
@@ -608,7 +637,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						writeJSONError(w, http.StatusForbidden, "UNMONITORED_TOOL_RESULT", tailErr.Error())
 						return
 					}
-					if curCfg.Mode == config.ModeEnforce {
+					if effMode == config.ModeEnforce {
 						writeJSONError(w, http.StatusBadRequest, "MALFORMED_MESSAGES_JSON", tailErr.Error())
 						return
 					}
@@ -645,12 +674,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 				// Dual Enforcement LLM tools[] splice from one atomic snapshot.
 				llmEffectiveState = sess.EffectiveState()
-				if curCfg.Mode == config.ModeEnforce {
+				if effMode == config.ModeEnforce {
 					isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 						strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
+					effCfg := curCfg
+					effCfg.Mode = effMode
+					effCfg.Preset = effPreset
 					dualRes, dualErr := llm.EnforceToolsSplice(
 						bodyBytes, isAnthropic, sess, llmEffectiveState,
-						route.AgentID, curCfg, p.reg, curEng,
+						route.AgentID, effCfg, p.reg, curEng,
 					)
 					if dualErr != nil {
 						if errors.Is(dualErr, llm.ErrPolicyDeniedToolChoice) {
@@ -727,7 +759,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if p.llmModifier != nil {
 					mod, err := p.llmModifier(r.Context(), route, bodyBytes)
 					if err != nil {
-						if curCfg.Mode == config.ModeEnforce {
+						if effMode == config.ModeEnforce {
 							writeJSONError(w, http.StatusForbidden, "POLICY_DENIED", err.Error())
 							return
 						}
@@ -741,7 +773,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case RouteMCP:
 			dup, err := jsonutil.HasDuplicateKeys(bodyBytes)
 			if err != nil || dup {
-				if curCfg.Mode == config.ModeEnforce {
+				if effMode == config.ModeEnforce {
+					if tcID := r.Header.Get("X-Tool-Call-ID"); tcID != "" {
+						sess.RegisterBlockedMCPCallID(tcID, taint.BlockedCallRecord{
+							RuleID:    registry.RuleL0RugPull,
+							Reason:    "DUPLICATE_OR_INVALID_JSON",
+							ErrorCode: -32700,
+						})
+					}
 					writeJSONRPCErr(w, http.StatusBadRequest, -32700, "DUPLICATE_OR_INVALID_JSON",
 						"malformed JSON or duplicate key rejected")
 					return
@@ -753,15 +792,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				plan, inspErr := p.mcpInterceptor.InspectRequestWithContext(
 					r.Context(), route.SessionID, route.ParentSessionID, route.UpstreamName, bodyBytes,
 					mcp.CallContext{
-						Session:         sess,
-						AgentID:         route.AgentID,
-						TraceID:         traceID,
-						ApprovalHeader:  r.Header.Get("X-Taintwall-Approval-ID"),
-						ToolCallID:      r.Header.Get("X-Tool-Call-ID"),
-						McpMethodHeader: r.Header.Get("Mcp-Method"),
-						McpNameHeader:   r.Header.Get("Mcp-Name"),
-						McpMethodValues: r.Header.Values("Mcp-Method"),
-						McpNameValues:   r.Header.Values("Mcp-Name"),
+						Session:          sess,
+						AgentID:          route.AgentID,
+						EffectiveMode:    effMode,
+						EffectivePreset:  effPreset,
+						ParentAgentID:    sess.ParentAgentID(),
+						AncestorAgentIDs: sess.AncestorAgentIDs(),
+						ParentTainted:    sess.HasTaintedAncestor(),
+						PolicyCfg:        &curCfg,
+						PolicyEng:        curEng,
+						TraceID:          traceID,
+						ApprovalHeader:   r.Header.Get("X-Taintwall-Approval-ID"),
+						ToolCallID:       r.Header.Get("X-Tool-Call-ID"),
+						McpMethodHeader:  r.Header.Get("Mcp-Method"),
+						McpNameHeader:    r.Header.Get("Mcp-Name"),
+						McpMethodValues:  r.Header.Values("Mcp-Method"),
+						McpNameValues:    r.Header.Values("Mcp-Name"),
 					},
 				)
 				if inspErr != nil {
@@ -769,7 +815,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						writeJSONError(w, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
 						return
 					}
-					if curCfg.Mode == config.ModeEnforce {
+					if effMode == config.ModeEnforce {
+						if tcID := r.Header.Get("X-Tool-Call-ID"); tcID != "" {
+							sess.RegisterBlockedMCPCallID(tcID, taint.BlockedCallRecord{
+								RuleID:    registry.RuleL0RugPull,
+								Reason:    "MCP_INSPECT_FAILED_CLOSED",
+								ErrorCode: mcp.ErrCodePolicyDenied,
+							})
+						}
 						writeJSONRPCErr(w, http.StatusOK, mcp.ErrCodePolicyDenied, registry.RuleL0RugPull,
 							"MCP request inspection failed closed")
 						return
@@ -797,14 +850,32 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.ContentLength = int64(len(bodyBytes))
 		r.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
 	} else {
-		if route.Kind == RouteMCP && curCfg.Mode == config.ModeEnforce &&
+		if route.Kind == RouteMCP && effMode == config.ModeEnforce &&
 			(len(r.Header.Values("Mcp-Method")) > 0 || len(r.Header.Values("Mcp-Name")) > 0) {
 			if p.auditMetrics != nil {
 				p.auditMetrics.RecordDenyForAgent(route.AgentID, "MCP_HEADER_MISMATCH")
 			}
+			if tcID := r.Header.Get("X-Tool-Call-ID"); tcID != "" {
+				sess.RegisterBlockedMCPCallID(tcID, taint.BlockedCallRecord{
+					RuleID:    "MCP_HEADER_MISMATCH",
+					Reason:    "MCP_HEADER_MISMATCH",
+					ErrorCode: -32600,
+				})
+			}
 			writeJSONRPCErr(w, http.StatusBadRequest, -32600, "MCP_HEADER_MISMATCH",
 				"Mcp-Method/Mcp-Name headers are not permitted on empty-body MCP requests")
 			return
+		}
+		if route.Kind == RouteMCP && mcpPlan == nil {
+			mcpPlan = &mcp.RequestPlan{
+				EffectiveMode:    effMode,
+				EffectivePreset:  effPreset,
+				AgentID:          route.AgentID,
+				ParentAgentID:    sess.ParentAgentID(),
+				AncestorAgentIDs: sess.AncestorAgentIDs(),
+				ParentTainted:    sess.HasTaintedAncestor(),
+				PolicyEng:        curEng,
+			}
 		}
 		r.Body = http.NoBody
 		r.ContentLength = 0
@@ -869,11 +940,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
-			if route.Kind == RouteLLM && curCfg.Mode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if route.Kind == RouteLLM && effMode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				ct := strings.ToLower(resp.Header.Get("Content-Type"))
 				isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 					strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
-				fsm := llm.NewOutputFSM(llmEffectiveState, curCfg.Preset, curCfg.AllowedOutputDomains, sess)
+				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomains, sess)
 				if strings.Contains(ct, "text/event-stream") {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
@@ -988,7 +1059,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					r.Context(), route.SessionID, route.ParentSessionID, route.UpstreamName, mcpPlan, rawResp,
 				)
 				if inspErr != nil {
-					if curCfg.Mode == config.ModeEnforce {
+					if effMode == config.ModeEnforce {
 						return fmt.Errorf("%w: %v", ErrMCPInspectFailed, inspErr)
 					}
 					p.logger.Printf("WARN mcp response inspect error in observe mode session_id=%s: %v",
@@ -1003,7 +1074,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				resp.ContentLength = int64(len(outBody))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
 			} else if resp.StatusCode >= 400 &&
-				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 && curCfg.Mode == config.ModeEnforce && p.handleStore != nil {
+				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 && effMode == config.ModeEnforce && p.handleStore != nil {
 				if err := unwrapUnsupportedEncoding(resp); err == nil {
 					if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes)); rErr == nil {
 						_ = resp.Body.Close()

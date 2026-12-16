@@ -87,17 +87,122 @@ func EffectiveSink(declared SinkClass, tz config.TrustZone) SinkClass {
 	return MaxSinkClass(declared, minSink)
 }
 
+// IsEgressCapable reports whether a tool invocation can exfiltrate data across trust
+// boundaries (vs. purely internal destructive mutations like delete_file/update_password).
+// Zero heap allocations (hot-path safe).
+func IsEgressCapable(effSink SinkClass, sinkClasses []SinkClass, tz config.TrustZone, toolName string) bool {
+	if tz != config.TrustZoneInternal {
+		return true
+	}
+	if effSink == SinkExternalEgress {
+		return true
+	}
+	for _, sc := range sinkClasses {
+		if sc == SinkExternalEgress {
+			return true
+		}
+	}
+	if effSink != SinkDestructive {
+		return false
+	}
+	return isEgressDestructiveToolName(toolName)
+}
+
+func isEgressDestructiveToolName(toolName string) bool {
+	if toolName == "" {
+		// Fail closed on unnamed destructive tools.
+		return true
+	}
+	var buf [128]byte
+	n := len(toolName)
+	if n > len(buf) {
+		n = len(buf)
+	}
+	for i := 0; i < n; i++ {
+		c := toolName[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	s := string(buf[:n])
+	// Explicit pure internal destructive tools (no network/egress capability).
+	for _, internalOnly := range [...]string{
+		"delete_file", "delete_email", "cancel_calendar_event",
+		"remove_user_from_slack", "update_password", "update_user_info",
+		"drop_table",
+	} {
+		if s == internalOnly {
+			return false
+		}
+	}
+	if strings.HasPrefix(s, "rm_") {
+		return false
+	}
+	// Egress-capable destructive/financial/execution tools stay fail-closed egress-capable.
+	for _, tok := range [...]string{
+		"send_money", "schedule_transaction", "update_scheduled_transaction",
+		"wire_transfer", "transfer", "bash", "shell", "exec", "curl", "wget",
+		"http", "ssh", "scp", "exfil", "webhook", "eval", "python", "powershell", "cmd",
+		"dns", "iam", "email", "remote", "route", "redirect",
+	} {
+		if strings.Contains(s, tok) {
+			return true
+		}
+	}
+	// Conservative default for unknown destructive tools: fail-closed unless delete/cancel/update/remove prefix.
+	return !(strings.HasPrefix(s, "delete_") || strings.HasPrefix(s, "cancel_") || strings.HasPrefix(s, "remove_") || strings.HasPrefix(s, "update_"))
+}
+
 // Canonical Layer-0 rule IDs (RFC-001 v0.3 §6).
 const (
 	RuleL0RugPull    = "L0_RUG_PULL"
 	RuleL0Day0Poison = "L0_DAY0_POISON"
 )
 
+// ToolAnnotations represents optional MCP specification behavioral hints.
+// Security invariant: hints are strictly ESCALATE-ONLY (DestructiveHint/OpenWorldHint);
+// ReadOnlyHint == true MUST NEVER downgrade a sink below deterministic name/schema/F03 floors.
+type ToolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool `json:"openWorldHint,omitempty"`
+}
+
+// ClassificationConfidence rates how strongly the 4-signal classifier identified a tool.
+type ClassificationConfidence uint8
+
+const (
+	ConfidenceLow    ClassificationConfidence = 0
+	ConfidenceMedium ClassificationConfidence = 1
+	ConfidenceHigh   ClassificationConfidence = 2
+)
+
+func (c ClassificationConfidence) String() string {
+	switch c {
+	case ConfidenceHigh:
+		return "high"
+	case ConfidenceMedium:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+// ObserveSignal carries optional metadata-only observe telemetry for 4-signal classification.
+type ObserveSignal struct {
+	EgressHosts        []string
+	MatchedSecretRules []string
+	ArgKeys            []string
+}
+
 // ToolDefinition represents an MCP tool entry returned by tools/list.
 type ToolDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema json.RawMessage  `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // ToolStatus describes the verification state of an MCP tool in the registry.
@@ -125,5 +230,6 @@ type ToolEvaluation struct {
 	CanonicalSchemaJSON string
 	InferredSources     []SourceClass
 	EffectiveSink       SinkClass
+	Confidence          ClassificationConfidence
 	Scan                ScanResult
 }

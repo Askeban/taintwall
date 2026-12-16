@@ -17,16 +17,29 @@ type blockedEntry struct {
 	reason string
 }
 
+type cachedClassification struct {
+	sources     []SourceClass
+	effSink     SinkClass
+	confidence  ClassificationConfidence
+	schemaProps map[string]struct{}
+	hasSchema   bool
+}
+
+const maxObservedServerEntries = 8192
+
 type serverState struct {
-	trustZone      config.TrustZone
-	pins           map[string]string // tool_name -> normalized 64-hex sha256
-	aliases        map[string]string // llm_tool_name -> mcp_tool_name
-	dirty          bool              // true after notifications/tools/list_changed until next tools/list
-	listSeen       bool              // true once tools/list has been evaluated since start/invalidation
-	verified       map[string]*ToolEvaluation
-	blocked        map[string]blockedEntry
-	known          map[string]ToolDefinition // all tools observed for F08 binding
-	observedHashes map[string]string         // isolated observe-mode schema_sha256 lookup (never used for enforce)
+	trustZone          config.TrustZone
+	pins               map[string]string // tool_name -> normalized 64-hex sha256
+	aliases            map[string]string // llm_tool_name -> mcp_tool_name
+	dirty              bool              // true after notifications/tools/list_changed until next tools/list
+	listSeen           bool              // true once tools/list has been evaluated since start/invalidation
+	verified           map[string]*ToolEvaluation
+	blocked            map[string]blockedEntry
+	known              map[string]ToolDefinition // ONLY StatusVerified enforce tools
+	classified         map[string]cachedClassification
+	observedHashes     map[string]string // isolated observe-mode schema_sha256 lookup (never used for enforce)
+	observedClassified map[string]cachedClassification
+	observedKnown      map[string]ToolDefinition
 }
 
 // ToolsListOutcome summarizes evaluation of a server's tools/list response.
@@ -93,6 +106,7 @@ func New(cfg config.Config) (*Registry, error) {
 			verified:       make(map[string]*ToolEvaluation),
 			blocked:        make(map[string]blockedEntry),
 			known:          make(map[string]ToolDefinition),
+			classified:     make(map[string]cachedClassification),
 			observedHashes: make(map[string]string),
 		}
 		// Register pinned tool names so Tier 1 prefix matching knows them even before tools/list.
@@ -135,15 +149,27 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 	if !ok {
 		// Fail-closed unknown server: treat as third-party with zero pins.
 		srv = &serverState{
-			trustZone:      config.TrustZoneThirdParty,
-			pins:           map[string]string{},
-			aliases:        map[string]string{},
-			verified:       make(map[string]*ToolEvaluation),
-			blocked:        make(map[string]blockedEntry),
-			known:          make(map[string]ToolDefinition),
-			observedHashes: make(map[string]string),
+			trustZone:          config.TrustZoneThirdParty,
+			pins:               map[string]string{},
+			aliases:            map[string]string{},
+			verified:           make(map[string]*ToolEvaluation),
+			blocked:            make(map[string]blockedEntry),
+			known:              make(map[string]ToolDefinition),
+			classified:         make(map[string]cachedClassification),
+			observedHashes:     make(map[string]string),
+			observedClassified: make(map[string]cachedClassification),
+			observedKnown:      make(map[string]ToolDefinition),
 		}
 		r.servers[server] = srv
+	}
+	if srv.classified == nil {
+		srv.classified = make(map[string]cachedClassification, len(tools))
+	}
+	if srv.observedClassified == nil {
+		srv.observedClassified = make(map[string]cachedClassification)
+	}
+	if srv.observedKnown == nil {
+		srv.observedKnown = make(map[string]ToolDefinition)
 	}
 
 	outcome := ToolsListOutcome{
@@ -168,7 +194,7 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 		toolName := strings.TrimSpace(rawName)
 		hasEdgeWS := rawName != toolName
 		scanRes := ScanTool(tool)
-		sources, effSink := ClassifyTool(toolName, srv.trustZone)
+		sources, effSink, conf := ClassifyToolDef(tool, srv.trustZone)
 
 		canonBytes, shaHex, canonErr := jsonutil.CanonicalizeToolSchema(tool.Name, tool.Description, tool.InputSchema)
 		if canonErr != nil {
@@ -194,6 +220,7 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 			CanonicalSchemaJSON: string(canonBytes),
 			InferredSources:     sources,
 			EffectiveSink:       effSink,
+			Confidence:          conf,
 			Scan:                scanRes,
 		}
 
@@ -220,24 +247,41 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 
 		outcome.Evaluations = append(outcome.Evaluations, eval)
 
-		if toolName != "" && !hasEdgeWS {
-			srv.known[rawName] = tool
-			r.binder.RegisterMCPTool(server, tool)
-		}
-
+		// Observe mode writes ONLY to isolated observed* maps (capped at maxObservedServerEntries)
+		// and NEVER populates enforce caches (classified/known/verified/binder).
 		if mode == config.ModeObserve {
-			if toolName != "" && shaHex != "" {
-				srv.observedHashes[rawName] = shaHex
+			if toolName != "" && !hasEdgeWS {
+				if shaHex != "" {
+					if _, exists := srv.observedHashes[rawName]; exists || len(srv.observedHashes) < maxObservedServerEntries {
+						srv.observedHashes[rawName] = shaHex
+					}
+				}
+				if _, exists := srv.observedKnown[rawName]; exists || len(srv.observedKnown) < maxObservedServerEntries {
+					srv.observedKnown[rawName] = tool
+				}
+				if _, exists := srv.observedClassified[toolName]; exists || len(srv.observedClassified) < maxObservedServerEntries {
+					schemaProps, hasSchema := parseTopLevelSchemaProps(tool.InputSchema)
+					srv.observedClassified[toolName] = cachedClassification{
+						sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, hasSchema: hasSchema,
+					}
+				}
+				r.binder.RegisterObservedMCPTool(server, tool)
 			}
 			outcome.AllowedNames[tool.Name] = true
 			continue
 		}
 
-		// Enforce mode: only StatusVerified tools survive stripping.
+		// Enforce mode: only StatusVerified (unpoisoned, pinned, unique-name, trimmed) tools enter enforce caches & binder.
 		if eval.Status == StatusVerified {
 			evalCopy := eval
 			newVerified[rawName] = &evalCopy
 			outcome.AllowedNames[tool.Name] = true
+			schemaProps, hasSchema := parseTopLevelSchemaProps(tool.InputSchema)
+			srv.classified[toolName] = cachedClassification{
+				sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, hasSchema: hasSchema,
+			}
+			srv.known[rawName] = tool
+			r.binder.RegisterMCPTool(server, tool)
 		} else {
 			outcome.Stripped++
 			if rawName != "" {
@@ -302,7 +346,21 @@ func (r *Registry) CheckToolCall(server, toolName string, mode config.Mode) Tool
 	}
 
 	tz := srv.trustZone
-	sources, effSink := ClassifyTool(toolName, tz)
+	var sources []SourceClass
+	var effSink SinkClass
+	if cached, hasCached := srv.classified[toolName]; hasCached {
+		sources = cached.sources
+		effSink = cached.effSink
+	} else if mode == config.ModeObserve && srv.observedClassified != nil {
+		if obsC, hasObs := srv.observedClassified[toolName]; hasObs {
+			sources = obsC.sources
+			effSink = obsC.effSink
+		} else {
+			sources, effSink = ClassifyTool(toolName, tz)
+		}
+	} else {
+		sources, effSink = ClassifyTool(toolName, tz)
+	}
 	pinHash, isPinned := srv.pins[toolName]
 	dirty := srv.dirty
 	listSeen := srv.listSeen
@@ -538,6 +596,7 @@ func (r *Registry) UpdatePolicy(cfg config.Config) error {
 				verified:       make(map[string]*ToolEvaluation),
 				blocked:        make(map[string]blockedEntry),
 				known:          make(map[string]ToolDefinition),
+				classified:     make(map[string]cachedClassification),
 				observedHashes: make(map[string]string),
 			}
 			r.servers[srvName] = srv
@@ -549,6 +608,14 @@ func (r *Registry) UpdatePolicy(cfg config.Config) error {
 			srv.trustZone = pSrv.trustZone
 			srv.pins = pSrv.pins
 			srv.aliases = pSrv.aliases
+			srv.classified = make(map[string]cachedClassification, len(srv.known))
+			for tName, def := range srv.known {
+				srcs, effSink, conf := ClassifyToolDef(def, srv.trustZone)
+				schemaProps, hasSchema := parseTopLevelSchemaProps(def.InputSchema)
+				srv.classified[strings.TrimSpace(tName)] = cachedClassification{
+					sources: srcs, effSink: effSink, confidence: conf, schemaProps: schemaProps, hasSchema: hasSchema,
+				}
+			}
 			for toolName, eval := range srv.verified {
 				newPin, pinned := pSrv.pins[toolName]
 				if !pinned || eval.SchemaSHA256 != newPin {
@@ -563,7 +630,7 @@ func (r *Registry) UpdatePolicy(cfg config.Config) error {
 						if def, ok := srv.known[toolName]; ok {
 							_, shaHex, err := jsonutil.CanonicalizeToolSchema(def.Name, def.Description, def.InputSchema)
 							if err == nil && shaHex == newPin && !ScanTool(def).Blocked {
-								srcs, effSink := ClassifyTool(toolName, pSrv.trustZone)
+								srcs, effSink, _ := ClassifyToolDef(def, pSrv.trustZone)
 								srv.verified[toolName] = &ToolEvaluation{
 									ServerName:    srvName,
 									ToolName:      toolName,
@@ -602,7 +669,7 @@ func (r *Registry) UpdatePolicy(cfg config.Config) error {
 }
 
 // ToolSchemaProperties returns declared top-level `inputSchema.properties` keys
-// for (server, toolName) when known, used to reject decoy routing arguments.
+// for (server, toolName) when known (verified enforce tools), used to reject decoy routing arguments.
 func (r *Registry) ToolSchemaProperties(server, toolName string) (map[string]struct{}, bool) {
 	if r == nil {
 		return nil, false
@@ -613,15 +680,26 @@ func (r *Registry) ToolSchemaProperties(server, toolName string) (map[string]str
 		r.mu.RUnlock()
 		return nil, false
 	}
+	if cached, okC := srv.classified[toolName]; okC && cached.hasSchema {
+		r.mu.RUnlock()
+		return cached.schemaProps, true
+	}
 	def, known := srv.known[toolName]
 	r.mu.RUnlock()
-	if !known || len(def.InputSchema) == 0 {
+	if !known {
+		return nil, false
+	}
+	return parseTopLevelSchemaProps(def.InputSchema)
+}
+
+func parseTopLevelSchemaProps(raw json.RawMessage) (map[string]struct{}, bool) {
+	if len(raw) == 0 {
 		return nil, false
 	}
 	var schemaObj struct {
 		Properties map[string]any `json:"properties"`
 	}
-	if err := json.Unmarshal(def.InputSchema, &schemaObj); err != nil || schemaObj.Properties == nil {
+	if err := json.Unmarshal(raw, &schemaObj); err != nil || schemaObj.Properties == nil {
 		return nil, false
 	}
 	props := make(map[string]struct{}, len(schemaObj.Properties))
@@ -629,4 +707,46 @@ func (r *Registry) ToolSchemaProperties(server, toolName string) (map[string]str
 		props[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
 	}
 	return props, true
+}
+
+// ToolHasDeclaredRoutingKey reports whether (server, toolName) has at least one
+// pinned/known top-level inputSchema property matching isRouting.
+func (r *Registry) ToolHasDeclaredRoutingKey(server, toolName string, isRouting func(string) bool) bool {
+	if isRouting == nil {
+		return false
+	}
+	props, ok := r.ToolSchemaProperties(server, toolName)
+	if !ok || len(props) == 0 {
+		return false
+	}
+	for k := range props {
+		if isRouting(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolClassification returns the pre-computed 4-signal classification for (server, toolName) in O(1).
+func (r *Registry) ToolClassification(server, toolName string) ([]SourceClass, SinkClass, bool) {
+	if r == nil {
+		return nil, SinkReadOnly, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	srv, ok := r.servers[server]
+	if !ok {
+		return nil, SinkReadOnly, false
+	}
+	if srv.classified != nil {
+		if c, okC := srv.classified[toolName]; okC {
+			return c.sources, c.effSink, true
+		}
+	}
+	if srv.observedClassified != nil {
+		if c, okO := srv.observedClassified[toolName]; okO {
+			return c.sources, c.effSink, true
+		}
+	}
+	return nil, SinkReadOnly, false
 }

@@ -88,6 +88,8 @@ type DecisionRecord struct {
 	LatencyUS               int64                `json:"latency_us,omitempty"`
 	SessionState            string               `json:"session_state,omitempty"`
 	EffectiveState          string               `json:"effective_state,omitempty"`
+	ConfTier                string               `json:"conf_tier,omitempty"`
+	EgressCapable           bool                 `json:"egress_capable,omitempty"`
 	InFlightBarrierMs       int64                `json:"in_flight_barrier_ms,omitempty"`
 	Tool                    *ToolRef             `json:"tool,omitempty"`
 	EffectiveSink           string               `json:"effective_sink,omitempty"`

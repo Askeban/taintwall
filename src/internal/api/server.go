@@ -168,6 +168,28 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 		_ = json.NewEncoder(w).Encode(res)
 	})
 
+	mux.HandleFunc("GET /api/v1/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdminToken(cfg, w, r, "APPROVAL_API_TOKEN_NOT_CONFIGURED") {
+			return
+		}
+		if s3 == nil || s3.ApprovalManager() == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "APPROVAL_MANAGER_UNAVAILABLE", "approval manager not initialized")
+			return
+		}
+		approvalID := strings.TrimSpace(r.PathValue("id"))
+		if approvalID == "" {
+			writeAPIError(w, http.StatusBadRequest, "MISSING_APPROVAL_ID", "approval id is required")
+			return
+		}
+		tkt, ok := s3.ApprovalManager().GetTicket(r.Context(), approvalID)
+		if !ok {
+			writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "approval ticket not found")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(tkt)
+	})
+
 	mux.HandleFunc("POST /api/v1/approvals/{id}/decide", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeAdminToken(cfg, w, r, "APPROVAL_API_TOKEN_NOT_CONFIGURED") {
 			return

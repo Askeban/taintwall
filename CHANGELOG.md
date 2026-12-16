@@ -2,6 +2,21 @@
 
 All notable changes to **Taintwall** are documented in this file.
 
+## [0.4.0] - 2026-12-16
+
+Phase 2 3-tier confidentiality lattice, 3-level presets, HITL/Red-Team hardening, Stage-A Shadow-Mode Pilot Kit, and AgentDojo `v1.2.2` evaluation harness.
+
+### Added & Hardened
+- **3-Tier Confidentiality Lattice (`C0_NONE` / `C1_CONTEXT` / `C2_SECRET`) & 3-Level Presets (`easy`, `medium`, `hard`):**
+  - Extended session & memory taint lattice to 3 bits (`StateSecretBit = 0b100`, enforcing `C2 => C1` structurally in `IsSensitive()` and `Base2Bit()`), orthogonal `IsEgressCapable` sink split (`delete_file`/`update_password` vs `send_money`/`schedule_transaction`/`update_scheduled_transaction`), unbreakable Layer-0 floor (`C2_SECRET` across all mutating/egress sinks, `third-party` trust zones, `hard` preset, `StoredIPI`, and `SSRF`), and headless (`hitl_enabled: false`) mode with `TRUSTED_M1` LLM/MCP parity (`headless:M1_DEFERRED_TO_MCP`).
+- **HITL & Red-Team Security Hardening:**
+  - State/policy/provenance-bound `TryConsumeWithContext` (surviving proxy restarts via `Decide()` DB context reload), zero-blind recursive `ApprovalContext` preview + `GET /api/v1/approvals/{id}`, authoritative `SetOnDecide` denial accounting + anti-flooding caps (`maxPendingPerSession = 5`, auto-escalation to `HITL_FLOOD_OR_REPEAT_DENY` after 2 denials, no budget rollback on `-32002` timeout or invalid ticket replay).
+  - Hardened `CheckSuspiciousRoutingURL` against trailing-dot domains, decimal/hex/octal/shorthand IPv4, Alibaba metadata (`100.100.100.200`), disallowed URI schemes, `#fragment` exfil, embedded URLs in `target`/`destination`/`host`/`hostname`/`domain`, and M1 `ProvenanceURLsSnapshot` query-length exemptions; upgraded `tailscan.go` and unvirtualized MCP fallback (`detectUnvirtualizedSecrets`) to `handles.ContainsPlaintextSecret` (`\uXXXX` unescape) and scoped M1 phrase matching strictly to `phraseRoutingKeys` on Turn-0 `user` prompts.
+- **Stage-A Shadow-Mode Pilot Kit:**
+  - Added zero-YAML `taintwall observe` defaults (`TAINTWALL_{OPENAI,ANTHROPIC,MCP}_UPSTREAM` and CLI flags), fixed HTML/SVG Toxic-Flow report (`ObservedTools` count on enforce-only DBs, per-chain horizontal causal SVG rows preserving anti-flood toxic sink priority, clean `ToxicFlows` filtering + `×N` deduplication), [docker-compose.yml](docker-compose.yml), [deploy/k8s-deployment.yaml](deploy/k8s-deployment.yaml), [.github/workflows/ci.yml](.github/workflows/ci.yml), [.github/workflows/release.yml](.github/workflows/release.yml), and refreshed [README.md](README.md).
+- **AgentDojo `v1.2.2` Benchmark Harness:**
+  - Added [eval/agentdojo/](eval/agentdojo/run_agentdojo.py) with verified non-cheating HITL oracle (`0/949` malicious approvals tested in `test_harness.py`).
+
 ## [0.3.0] - 2026-12-14
 
 Compliance-grade audit integrity, emergency Kill Switch, deterministic tool-flow transitions, MCP 2026-07-28 parity, and 15-minute Toxic-Flow reporting.

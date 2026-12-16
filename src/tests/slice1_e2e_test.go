@@ -830,8 +830,12 @@ func TestSlice1_RawByteSplicing_256KB_AndLatency(t *testing.T) {
 	p50 := durations[runs/2]
 	p95 := durations[(runs*95)/100]
 	t.Logf("256KB raw-byte splice latency (%d KB): p50=%v p95=%v", len(rawBody)/1024, p50, p95)
-	if p95 >= 2*time.Millisecond {
-		t.Fatalf("256KB splice p95 %v exceeded <2ms SLA", p95)
+	sla := 2 * time.Millisecond
+	if raceDetectorEnabled {
+		sla = 25 * time.Millisecond
+	}
+	if p95 >= sla {
+		t.Fatalf("256KB splice p95 %v exceeded <%v SLA", p95, sla)
 	}
 }
 

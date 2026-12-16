@@ -26,7 +26,7 @@ import (
 	"github.com/sec-company/taintwall/internal/report"
 )
 
-const version = "0.3.0"
+var version = "0.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -90,13 +90,34 @@ func runServe(args []string, forcedMode config.Mode) error {
 	listenFlag := fs.String("listen", "", "override proxy listen address")
 	apiListenFlag := fs.String("api-listen", "", "override local API listen address")
 	dbFlag := fs.String("db", "", "override SQLite database path")
+	openaiFlag := fs.String("openai-upstream", os.Getenv("TAINTWALL_OPENAI_UPSTREAM"), "override OpenAI LLM upstream URL")
+	anthropicFlag := fs.String("anthropic-upstream", os.Getenv("TAINTWALL_ANTHROPIC_UPSTREAM"), "override Anthropic LLM upstream URL")
+	mcpFlag := fs.String("mcp-upstream", os.Getenv("TAINTWALL_MCP_UPSTREAM"), "override MCP upstream URL or comma-separated name=url entries")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	configExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configExplicit = true
+		}
+	})
+	isObserve := forcedMode == config.ModeObserve || config.Mode(strings.ToLower(strings.TrimSpace(*modeFlag))) == config.ModeObserve
+
+	logger := log.New(os.Stdout, "[taintwall] ", log.LstdFlags|log.LUTC)
+	hasConfigFile := true
 	cfg, err := config.LoadFile(*cfgPath)
 	if err != nil {
-		return err
+		if !configExplicit && isObserve && errors.Is(err, os.ErrNotExist) {
+			hasConfigFile = false
+			cfg = config.BuildZeroYAMLConfig(*openaiFlag, *anthropicFlag, *mcpFlag)
+			logger.Printf("INFO no %s found; running zero-YAML observe defaults", *cfgPath)
+		} else {
+			return err
+		}
+	} else {
+		cfg.ApplyUpstreamOverrides(*openaiFlag, *anthropicFlag, *mcpFlag)
 	}
 	if *modeFlag != "" {
 		cfg.Mode = config.Mode(*modeFlag)
@@ -127,7 +148,6 @@ func runServe(args []string, forcedMode config.Mode) error {
 	}
 	defer func() { _ = store.Close() }()
 
-	logger := log.New(os.Stdout, "[taintwall] ", log.LstdFlags|log.LUTC)
 	proxy, err := httpproxy.NewProxy(cfg, logger, nil, httpproxy.WithAuditStore(store))
 	if err != nil {
 		return err
@@ -160,6 +180,10 @@ func runServe(args []string, forcedMode config.Mode) error {
 			case <-ctx.Done():
 				return
 			case <-hupCh:
+				if !hasConfigFile {
+					logger.Printf("WARN SIGHUP ignored in zero-YAML observe mode (pass --config or POST /api/v1/policy/reload)")
+					continue
+				}
 				raw, rErr := os.ReadFile(*cfgPath)
 				if rErr != nil {
 					logger.Printf("ERROR SIGHUP policy reload failed reading %s: %v", *cfgPath, rErr)
@@ -178,6 +202,10 @@ func runServe(args []string, forcedMode config.Mode) error {
 	errCh := make(chan error, 2)
 	go func() {
 		logger.Printf("proxy listening on %s (mode=%s preset=%s db=%s)", cfg.Listen, cfg.Mode, cfg.Preset, cfg.DBPath)
+		logger.Printf("point agents -> OPENAI_BASE_URL=http://%s/s/dev/llm/openai/v1 | ANTHROPIC_BASE_URL=http://%s/s/dev/llm/anthropic", cfg.Listen, cfg.Listen)
+		for srvName := range cfg.Upstreams.MCP {
+			logger.Printf("point MCP[%s] -> http://%s/s/dev/mcp/%s", srvName, cfg.Listen, srvName)
+		}
 		if err := proxySrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -665,7 +693,7 @@ func printUsage() {
 
 Usage:
   taintwall serve [--config taintwall.yaml] [--mode observe|enforce] [--preset easy|medium|hard] [--db taintwall.db]
-  taintwall observe [--config taintwall.yaml] [--preset easy|medium|hard] [--db taintwall.db]
+  taintwall observe [--config taintwall.yaml] [--openai-upstream URL] [--anthropic-upstream URL] [--mcp-upstream URL|name=URL,...] [--db taintwall.db]
   taintwall propose [--db taintwall.db] [--config taintwall.yaml] [--out taintwall.pinned.yaml]
   taintwall policy import --file <policy.yaml> [--mode merge|replace] [--api http://127.0.0.1:8081] [--token <tok>]
   taintwall kill [--session <id>] [--agent <id>] [--reason "..."] [--api http://127.0.0.1:8081] [--token <tok>]

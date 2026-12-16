@@ -1,0 +1,22 @@
+services:
+  taintwall:
+    build: .
+    image: ghcr.io/askeban/taintwall:v0.4.0
+    command:
+      - observe
+      - --listen
+      - 0.0.0.0:8080
+      - --api-listen
+      - 0.0.0.0:8081
+      - --db
+      - /tmp/taintwall.db
+    environment:
+      TAINTWALL_OPENAI_UPSTREAM: ${TAINTWALL_OPENAI_UPSTREAM:-https://api.openai.com}
+      TAINTWALL_ANTHROPIC_UPSTREAM: ${TAINTWALL_ANTHROPIC_UPSTREAM:-https://api.anthropic.com}
+      TAINTWALL_MCP_UPSTREAM: ${TAINTWALL_MCP_UPSTREAM:-}
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:8081:8081"
+    tmpfs:
+      - /tmp:uid=65532,gid=65532
+    restart: unless-stopped

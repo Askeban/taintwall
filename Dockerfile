@@ -15,4 +15,4 @@ COPY src/taintwall.example.yaml /etc/taintwall/taintwall.yaml
 
 EXPOSE 8080 8081
 ENTRYPOINT ["/taintwall"]
-CMD ["serve", "--config", "/etc/taintwall/taintwall.yaml"]
+CMD ["observe", "--listen", "0.0.0.0:8080", "--api-listen", "0.0.0.0:8081", "--db", "/tmp/taintwall.db"]

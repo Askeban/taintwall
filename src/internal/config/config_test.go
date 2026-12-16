@@ -126,3 +126,35 @@ func TestParseValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildZeroYAMLConfig(t *testing.T) {
+	// 1. Completely empty env/flags: valid observe defaults for OpenAI + Anthropic.
+	cfg := BuildZeroYAMLConfig("", "", "")
+	if cfg.Mode != ModeObserve {
+		t.Fatalf("expected ModeObserve, got %q", cfg.Mode)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default zero-YAML config failed Validate: %v", err)
+	}
+	if cfg.Upstreams.LLM["openai"].URL != "https://api.openai.com" || cfg.Upstreams.LLM["anthropic"].URL != "https://api.anthropic.com" {
+		t.Fatalf("unexpected default LLM upstreams: %+v", cfg.Upstreams.LLM)
+	}
+
+	// 2. Single bare MCP URL -> mapped to "default" internal MCP upstream.
+	cfgBare := BuildZeroYAMLConfig("http://127.0.0.1:11434", "", "http://127.0.0.1:9001/mcp")
+	if err := cfgBare.Validate(); err != nil {
+		t.Fatalf("bare MCP zero-YAML config failed Validate: %v", err)
+	}
+	if got := cfgBare.Upstreams.MCP["default"]; got.URL != "http://127.0.0.1:9001/mcp" || got.TrustZone != TrustZoneInternal {
+		t.Fatalf("unexpected bare MCP upstream: %+v", got)
+	}
+
+	// 3. Multi name=url MCP spec.
+	cfgMulti := BuildZeroYAMLConfig("", "https://llm.internal/anthropic", "github=http://mcp-gh:8000,slack=http://mcp-sl:8001")
+	if err := cfgMulti.Validate(); err != nil {
+		t.Fatalf("multi MCP zero-YAML config failed Validate: %v", err)
+	}
+	if cfgMulti.Upstreams.MCP["github"].URL != "http://mcp-gh:8000" || cfgMulti.Upstreams.MCP["slack"].URL != "http://mcp-sl:8001" {
+		t.Fatalf("unexpected multi MCP upstreams: %+v", cfgMulti.Upstreams.MCP)
+	}
+}

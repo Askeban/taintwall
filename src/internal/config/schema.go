@@ -392,6 +392,71 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// BuildZeroYAMLConfig constructs a ready-to-run observe-mode Config without requiring a taintwall.yaml file.
+func BuildZeroYAMLConfig(openaiURL, anthropicURL, mcpSpec string) Config {
+	cfg := Default()
+	cfg.Mode = ModeObserve
+	oa := strings.TrimSpace(openaiURL)
+	if oa == "" {
+		oa = "https://api.openai.com"
+	}
+	an := strings.TrimSpace(anthropicURL)
+	if an == "" {
+		an = "https://api.anthropic.com"
+	}
+	cfg.Upstreams.LLM["openai"] = LLMUpstream{URL: oa}
+	cfg.Upstreams.LLM["anthropic"] = LLMUpstream{URL: an}
+	cfg.ApplyUpstreamOverrides("", "", mcpSpec)
+	cfg.ApplyDefaults()
+	return cfg
+}
+
+// ApplyUpstreamOverrides merges non-empty CLI/env LLM and MCP upstream specifications into c.
+func (c *Config) ApplyUpstreamOverrides(openaiURL, anthropicURL, mcpSpec string) {
+	if c == nil {
+		return
+	}
+	if c.Upstreams.LLM == nil {
+		c.Upstreams.LLM = make(map[string]LLMUpstream)
+	}
+	if c.Upstreams.MCP == nil {
+		c.Upstreams.MCP = make(map[string]MCPUpstream)
+	}
+	if oa := strings.TrimSpace(openaiURL); oa != "" {
+		c.Upstreams.LLM["openai"] = LLMUpstream{URL: oa}
+	}
+	if an := strings.TrimSpace(anthropicURL); an != "" {
+		c.Upstreams.LLM["anthropic"] = LLMUpstream{URL: an}
+	}
+	if spec := strings.TrimSpace(mcpSpec); spec != "" {
+		idx := 0
+		for _, part := range strings.Split(spec, ",") {
+			entry := strings.TrimSpace(part)
+			if entry == "" {
+				continue
+			}
+			var name, rawURL string
+			if eq := strings.IndexByte(entry, '='); eq > 0 && !strings.Contains(entry[:eq], "://") {
+				name = strings.TrimSpace(entry[:eq])
+				rawURL = strings.TrimSpace(entry[eq+1:])
+			} else {
+				name = "default"
+				if _, exists := c.Upstreams.MCP[name]; exists {
+					idx++
+					name = fmt.Sprintf("mcp_%d", idx)
+				}
+				rawURL = entry
+			}
+			srv := c.Upstreams.MCP[name]
+			srv.URL = rawURL
+			if srv.TrustZone == "" {
+				srv.TrustZone = TrustZoneInternal
+			}
+			c.Upstreams.MCP[name] = srv
+		}
+	}
+}
+
 func validateHTTPURL(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return fmt.Errorf("URL is required")

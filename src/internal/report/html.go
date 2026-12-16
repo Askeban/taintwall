@@ -45,14 +45,15 @@ type OWASPRow struct {
 
 // ToxicFlowRow highlights observed or blocked source->sink chains in a session.
 type ToxicFlowRow struct {
-	SessionID  string
-	AgentID    string
-	Chain      string
-	Action     string
-	RuleID     string
-	OWASPTags  string
-	Severity   string
-	ShortHash  string
+	SessionID string
+	AgentID   string
+	Chain     string
+	Action    string
+	RuleID    string
+	OWASPTags string
+	Severity  string
+	ShortHash string
+	Count     int
 }
 
 // ReportData is the XSS-safe template model (metadata only, zero raw prompts/args/secrets).
@@ -141,6 +142,7 @@ func GenerateHTML(ctx context.Context, store *audit.Store, sessionFilter string)
 
 	var decViews []decisionView
 	var toxicFlows []ToxicFlowRow
+	toxicIndex := make(map[string]int)
 
 	for _, d := range decisions {
 		tags := d.OWASPASI
@@ -173,27 +175,30 @@ func GenerateHTML(ctx context.Context, store *audit.Store, sessionFilter string)
 			ShortHash:   shortHash,
 			TimestampMs: d.TimestampMs,
 		})
-		if d.TrifectaLegs.Count >= 2 || strings.Contains(d.Action, "DENY") || d.Action == "REQUIRE_APPROVAL" {
-			src := "clean"
-			if d.InjectionPoint != nil {
-				src = d.InjectionPoint.Server + "#" + d.InjectionPoint.Tool
-			} else if d.TrifectaLegs.Untrusted {
-				src = "untrusted_context"
-			}
+		if strings.Contains(d.Action, "DENY") || d.Action == "REQUIRE_APPROVAL" || d.TrifectaLegs.Count >= 3 {
+			src := sourceLabelForDecision(d)
 			sev := "MEDIUM"
 			if d.TrifectaLegs.Count >= 3 || d.RuleID == "L0_LETHAL_TRIFECTA" || d.RuleID == "L0_SESSION_KILLED" {
 				sev = "HIGH"
 			}
-			toxicFlows = append(toxicFlows, ToxicFlowRow{
-				SessionID: d.SessionID,
-				AgentID:   d.AgentID,
-				Chain:     fmt.Sprintf("%s -> [%s] -> %s", src, d.EffectiveState, toolLbl),
-				Action:    d.Action,
-				RuleID:    d.RuleID,
-				OWASPTags: strings.Join(tags, ", "),
-				Severity:  sev,
-				ShortHash: shortHash,
-			})
+			chainStr := fmt.Sprintf("%s -> [%s] -> %s", src, d.EffectiveState, toolLbl)
+			dedupKey := d.SessionID + "|" + chainStr + "|" + d.Action + "|" + d.RuleID
+			if idx, exists := toxicIndex[dedupKey]; exists {
+				toxicFlows[idx].Count++
+			} else {
+				toxicIndex[dedupKey] = len(toxicFlows)
+				toxicFlows = append(toxicFlows, ToxicFlowRow{
+					SessionID: d.SessionID,
+					AgentID:   d.AgentID,
+					Chain:     chainStr,
+					Action:    d.Action,
+					RuleID:    d.RuleID,
+					OWASPTags: strings.Join(tags, ", "),
+					Severity:  sev,
+					ShortHash: shortHash,
+					Count:     1,
+				})
+			}
 		}
 	}
 
@@ -205,6 +210,28 @@ func GenerateHTML(ctx context.Context, store *audit.Store, sessionFilter string)
 			Title: audit.OWASPTitle(code),
 			Hits:  stats.OWASPHits[code],
 		})
+	}
+
+	observedToolSet := make(map[string]struct{}, len(tools)+len(obsCalls))
+	for _, t := range tools {
+		if t.ToolName != "" {
+			observedToolSet[t.ServerName+"#"+t.ToolName] = struct{}{}
+		}
+	}
+	for _, lbl := range obsCalls {
+		if lbl != "" {
+			observedToolSet[lbl] = struct{}{}
+		}
+	}
+	for _, d := range decisions {
+		if d.Tool != nil && d.Tool.Name != "" {
+			observedToolSet[d.Tool.Server+"#"+d.Tool.Name] = struct{}{}
+		}
+	}
+	for lbl, isToxic := range toxicSinkMap {
+		if isToxic && lbl != "" {
+			observedToolSet[lbl] = struct{}{}
+		}
 	}
 
 	nodes, edges, svgW, svgH := buildFlowSVG(tools, decisions, obsCalls, toxicSinkMap)
@@ -224,7 +251,7 @@ func GenerateHTML(ctx context.Context, store *audit.Store, sessionFilter string)
 		ApprovalCount:  stats.ApprovalCount,
 		TrifectaCount:  stats.TrifectaCount,
 		AuditGapCount:  stats.AuditGapCount,
-		ObservedTools:  len(tools),
+		ObservedTools:  len(observedToolSet),
 		UniqueSessions: uniqSess,
 		SVGWidth:       svgW,
 		SVGHeight:      svgH,
@@ -244,146 +271,217 @@ func GenerateHTML(ctx context.Context, store *audit.Store, sessionFilter string)
 	return buf.Bytes(), nil
 }
 
+func sourceLabelForDecision(d audit.DecisionRecord) string {
+	if d.InjectionPoint != nil && d.InjectionPoint.Tool != "" {
+		return d.InjectionPoint.Server + "#" + d.InjectionPoint.Tool
+	}
+	if d.TrifectaLegs.Untrusted {
+		return "untrusted_context"
+	}
+	return "trusted#prompt"
+}
+
+type causalChain struct {
+	source   string
+	state    string
+	rule     string
+	sink     string
+	action   string
+	priority int
+}
+
 func buildFlowSVG(tools []audit.ObservedTool, decisions []audit.DecisionRecord, obsToolCalls []string, preToxic map[string]bool) ([]GraphNode, []GraphEdge, int, int) {
-	sourceLabels := make(map[string]bool)
-	sinkLabels := make(map[string]bool)
-	toxicSinks := make(map[string]bool, len(preToxic))
-	for k, v := range preToxic {
-		if v {
-			toxicSinks[k] = true
-			sinkLabels[k] = true
-		}
-	}
+	seen := make(map[string]int)
+	seenToxicSinks := make(map[string]bool)
+	var chains []causalChain
 
-	for _, t := range tools {
-		lbl := t.ServerName + "#" + t.ToolName
-		if len(t.InferredSources) > 0 {
-			sourceLabels[lbl] = true
-		}
-		for _, sk := range t.InferredSinks {
-			if sk == "external-egress" || sk == "destructive" || sk == "internal-write" {
-				sinkLabels[lbl] = true
-			}
-		}
-	}
-	for _, d := range decisions {
-		if d.InjectionPoint != nil && d.InjectionPoint.Tool != "" {
-			sourceLabels[d.InjectionPoint.Server+"#"+d.InjectionPoint.Tool] = true
-		}
+	addDecisionChain := func(d audit.DecisionRecord, prio int) {
+		sink := "llm#tools[]"
 		if d.Tool != nil && d.Tool.Name != "" {
-			lbl := d.Tool.Server + "#" + d.Tool.Name
-			sinkLabels[lbl] = true
-			if strings.Contains(d.Action, "DENY") || d.TrifectaLegs.Count >= 3 {
-				toxicSinks[lbl] = true
+			sink = d.Tool.Server + "#" + d.Tool.Name
+		}
+		if prio == 1 {
+			seenToxicSinks[sink] = true
+		}
+		src := sourceLabelForDecision(d)
+		st := d.EffectiveState
+		if st == "" {
+			st = "Clean"
+		}
+		rule := d.RuleID
+		if rule == "" {
+			rule = "IFC_GATE"
+		}
+		key := src + "|" + st + "|" + rule + "|" + sink + "|" + d.Action
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = len(chains)
+		chains = append(chains, causalChain{
+			source:   src,
+			state:    st,
+			rule:     rule,
+			sink:     sink,
+			action:   d.Action,
+			priority: prio,
+		})
+	}
+
+	for _, d := range decisions {
+		switch {
+		case strings.Contains(d.Action, "DENY") || d.RuleID == "L0_LETHAL_TRIFECTA":
+			addDecisionChain(d, 1)
+		case d.Action == "REQUIRE_APPROVAL":
+			addDecisionChain(d, 2)
+		case d.TrifectaLegs.Count >= 3:
+			addDecisionChain(d, 3)
+		}
+	}
+	// Preserve historical toxic/blocked sinks even if flooded out of the latest 500-decision window.
+	for _, lbl := range sortedKeys(preToxic) {
+		if preToxic[lbl] && lbl != "" && !seenToxicSinks[lbl] {
+			chains = append(chains, causalChain{
+				source:   "audited#history",
+				state:    "L0_TOXIC_FLOW",
+				rule:     "L0_LETHAL_TRIFECTA",
+				sink:     lbl,
+				action:   "DENY_AND_STRIP",
+				priority: 1,
+			})
+		}
+	}
+	if len(chains) == 0 {
+		for _, d := range decisions {
+			if d.Tool != nil && d.Tool.Name != "" {
+				addDecisionChain(d, 4)
 			}
 		}
 	}
-	for _, lbl := range obsToolCalls {
-		if lbl != "" && !sourceLabels[lbl] {
-			sinkLabels[lbl] = true
+
+	sort.SliceStable(chains, func(i, j int) bool {
+		if chains[i].priority != chains[j].priority {
+			return chains[i].priority < chains[j].priority
 		}
+		return chains[i].source+chains[i].sink < chains[j].source+chains[j].sink
+	})
+	if len(chains) > 8 {
+		chains = chains[:8]
 	}
 
-	sources := sortedKeys(sourceLabels)
-	allSinks := sortedKeys(sinkLabels)
-	// Prioritize toxic/blocked sinks before alphabetical slice so flooding benign tools never hides attacks.
-	sinks := make([]string, 0, len(allSinks))
-	for _, sk := range allSinks {
-		if toxicSinks[sk] {
-			sinks = append(sinks, sk)
-		}
-	}
-	for _, sk := range allSinks {
-		if !toxicSinks[sk] {
-			sinks = append(sinks, sk)
-		}
-	}
-	if len(sources) == 0 {
-		sources = []string{"trusted#user_prompt"}
-	}
-	if len(sinks) == 0 {
-		sinks = []string{"mcp#no_egress_observed"}
-	}
-	if len(sources) > 8 {
-		sources = sources[:8]
-	}
-	if len(sinks) > 8 {
-		sinks = sinks[:8]
-	}
-
-	maxRows := len(sources)
-	if len(sinks) > maxRows {
-		maxRows = len(sinks)
-	}
 	svgW := 880
-	svgH := 100 + maxRows*64
-	if svgH < 240 {
-		svgH = 240
-	}
-
 	var nodes []GraphNode
 	var edges []GraphEdge
 
-	hubX, hubY := 365, svgH/2-24
-	nodes = append(nodes, GraphNode{
-		ID:       "hub",
-		Label:    "Session Taint DAG",
-		Sublabel: "Deterministic IFC Gate",
-		X:        hubX,
-		Y:        hubY,
-		Fill:     "#1e293b",
-		Stroke:   "#38bdf8",
-	})
-
-	for i, s := range sources {
-		y := 40 + i*62
-		nodes = append(nodes, GraphNode{
-			ID:       fmt.Sprintf("src_%d", i),
-			Label:    truncateLabel(s, 24),
-			Sublabel: "Source / Context",
-			X:        30,
-			Y:        y,
-			Fill:     "#3b2f1e",
-			Stroke:   "#f59e0b",
-		})
-		edges = append(edges, GraphEdge{
-			X1:    230,
-			Y1:    y + 22,
-			X2:    hubX,
-			Y2:    hubY + 24,
-			Color: "#f59e0b",
-			Label: "taint",
-		})
+	if len(chains) == 0 {
+		// Clean observe-only session with no flagged causal chains: render observed tools cleanly with zero cross-tool edges.
+		labelSet := make(map[string]bool)
+		for _, t := range tools {
+			if t.ToolName != "" {
+				labelSet[t.ServerName+"#"+t.ToolName] = true
+			}
+		}
+		for _, lbl := range obsToolCalls {
+			if lbl != "" {
+				labelSet[lbl] = true
+			}
+		}
+		labels := sortedKeys(labelSet)
+		if len(labels) == 0 {
+			labels = []string{"mcp#no_tools_observed"}
+		}
+		if len(labels) > 9 {
+			labels = labels[:9]
+		}
+		for i, lbl := range labels {
+			col, row := i%3, i/3
+			nodes = append(nodes, GraphNode{
+				ID:       fmt.Sprintf("obs_%d", i),
+				Label:    truncateLabel(lbl, 24),
+				Sublabel: "Observed Tool (Clean)",
+				X:        30 + col*270,
+				Y:        32 + row*68,
+				Fill:     "#0f172a",
+				Stroke:   "#38bdf8",
+			})
+		}
+		rows := (len(labels) + 2) / 3
+		svgH := 80 + rows*68
+		if svgH < 180 {
+			svgH = 180
+		}
+		return nodes, edges, svgW, svgH
 	}
 
-	for i, sk := range sinks {
-		y := 40 + i*62
-		fill, stroke, edgeColor, lbl := "#172554", "#60a5fa", "#60a5fa", "eval"
+	for i, ch := range chains {
+		y := 28 + i*66
+		isDeny := strings.Contains(ch.action, "DENY") || ch.rule == "L0_LETHAL_TRIFECTA"
+		gateFill, gateStroke, edgeColor, edgeLbl := "#172554", "#60a5fa", "#60a5fa", ch.action
+		sinkFill, sinkStroke := "#172554", "#60a5fa"
 		dashed := false
-		if toxicSinks[sk] {
-			fill, stroke, edgeColor, lbl = "#450a0a", "#ef4444", "#ef4444", "BLOCKED"
+		if isDeny {
+			gateFill, gateStroke = "#1e293b", "#f59e0b"
+			sinkFill, sinkStroke, edgeColor, edgeLbl = "#450a0a", "#ef4444", "#ef4444", "BLOCKED"
+			dashed = true
+		} else if ch.action == "REQUIRE_APPROVAL" {
+			gateFill, gateStroke = "#1e293b", "#f59e0b"
+			sinkFill, sinkStroke, edgeColor, edgeLbl = "#422006", "#f59e0b", "#f59e0b", "HITL"
 			dashed = true
 		}
-		nodes = append(nodes, GraphNode{
-			ID:       fmt.Sprintf("snk_%d", i),
-			Label:    truncateLabel(sk, 24),
-			Sublabel: "Sink / Egress",
-			X:        640,
-			Y:        y,
-			Fill:     fill,
-			Stroke:   stroke,
-		})
-		edges = append(edges, GraphEdge{
-			X1:     hubX + 200,
-			Y1:     hubY + 24,
-			X2:     640,
-			Y2:     y + 22,
-			Color:  edgeColor,
-			Dashed: dashed,
-			Label:  lbl,
-		})
+
+		nodes = append(nodes,
+			GraphNode{
+				ID:       fmt.Sprintf("src_%d", i),
+				Label:    truncateLabel(ch.source, 24),
+				Sublabel: "Injection / Source",
+				X:        24,
+				Y:        y,
+				Fill:     "#3b2f1e",
+				Stroke:   "#f59e0b",
+			},
+			GraphNode{
+				ID:       fmt.Sprintf("gate_%d", i),
+				Label:    truncateLabel(ch.state, 24),
+				Sublabel: truncateLabel(ch.rule, 28),
+				X:        324,
+				Y:        y,
+				Fill:     gateFill,
+				Stroke:   gateStroke,
+			},
+			GraphNode{
+				ID:       fmt.Sprintf("snk_%d", i),
+				Label:    truncateLabel(ch.sink, 24),
+				Sublabel: truncateLabel(ch.action, 28),
+				X:        624,
+				Y:        y,
+				Fill:     sinkFill,
+				Stroke:   sinkStroke,
+			},
+		)
+		edges = append(edges,
+			GraphEdge{
+				X1:    224,
+				Y1:    y + 23,
+				X2:    324,
+				Y2:    y + 23,
+				Color: "#f59e0b",
+				Label: "taint",
+			},
+			GraphEdge{
+				X1:     524,
+				Y1:     y + 23,
+				X2:     624,
+				Y2:     y + 23,
+				Color:  edgeColor,
+				Dashed: dashed,
+				Label:  edgeLbl,
+			},
+		)
 	}
 
+	svgH := 56 + len(chains)*66
+	if svgH < 180 {
+		svgH = 180
+	}
 	return nodes, edges, svgW, svgH
 }
 
@@ -478,7 +576,7 @@ var reportTmpl = template.Must(template.New("toxic_flow_report").Parse(`<!DOCTYP
           <td><code>{{.SessionID}}</code></td>
           <td><code>{{.AgentID}}</code></td>
           <td><code>{{.Chain}}</code></td>
-          <td><code>{{.Action}}</code></td>
+          <td><code>{{.Action}}</code>{{if gt .Count 1}} <span class="badge warn">×{{.Count}}</span>{{end}}</td>
           <td><code>{{.RuleID}}</code></td>
           <td>{{.OWASPTags}}</td>
           <td><code>{{.ShortHash}}</code></td>

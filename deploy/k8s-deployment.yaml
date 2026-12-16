@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taintwall
+  labels:
+    app: taintwall
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: taintwall
+  template:
+    metadata:
+      labels:
+        app: taintwall
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: taintwall
+          image: ghcr.io/askeban/taintwall:v0.4.0
+          args:
+            - observe
+            - --listen
+            - 0.0.0.0:8080
+            - --api-listen
+            - 0.0.0.0:8081
+            - --db
+            - /tmp/taintwall.db
+          env:
+            - name: TAINTWALL_OPENAI_UPSTREAM
+              value: "https://api.openai.com"
+            - name: TAINTWALL_ANTHROPIC_UPSTREAM
+              value: "https://api.anthropic.com"
+            - name: TAINTWALL_MCP_UPSTREAM
+              value: ""
+          ports:
+            - name: proxy
+              containerPort: 8080
+            - name: api
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: api
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taintwall
+spec:
+  selector:
+    app: taintwall
+  ports:
+    - name: proxy
+      port: 8080
+      targetPort: 8080
+    - name: api
+      port: 8081
+      targetPort: 8081

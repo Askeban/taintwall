@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taintwall — Deterministic Runtime Firewall for LLM + MCP Agents</title>
+<meta name="description" content="Single-binary Go reverse proxy (<1ms) with deterministic C0/C1/C2 taint tracking, opaque secret handles («sec:...»), Dual Enforcement, and EU AI Act Art. 12 hash-chained audit logs.">
+<style>
+  :root {
+    --bg: #0b1120;
+    --card: #111827;
+    --card-alt: #0f172a;
+    --border: #1f2937;
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top center, rgba(56, 189, 248, 0.08), transparent 45%), var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.6;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: var(--mono); }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+
+  /* Nav */
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(11, 17, 32, 0.85);
+    backdrop-filter: blur(8px);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 0;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 17px;
+    color: #f8fafc;
+    letter-spacing: -0.01em;
+  }
+  .ver {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #0c4a6e;
+    color: #7dd3fc;
+    border: 1px solid #0369a1;
+  }
+  .nav-links { display: flex; gap: 18px; font-size: 14px; align-items: center; flex-wrap: wrap; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: #f8fafc; text-decoration: none; }
+
+  /* Hero */
+  .hero { padding: 64px 0 40px; }
+  .eyebrow {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--green);
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 18px;
+  }
+  h1 {
+    font-size: clamp(32px, 5vw, 50px);
+    line-height: 1.12;
+    letter-spacing: -0.025em;
+    margin: 0 0 18px;
+    color: #f8fafc;
+    max-width: 860px;
+  }
+  .lead {
+    font-size: 18px;
+    color: #cbd5e1;
+    max-width: 780px;
+    margin: 0 0 28px;
+  }
+  .cta-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 32px; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 18px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 14px;
+    border: 1px solid var(--border);
+    transition: transform 0.1s ease, border-color 0.15s ease;
+  }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); }
+  .btn-primary { background: var(--accent); color: #082f49; border-color: var(--accent); }
+  .btn-secondary { background: var(--card); color: #f8fafc; }
+  .btn-secondary:hover { border-color: var(--accent); }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 12px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .kpi-lbl {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .kpi-val {
+    font-size: 26px;
+    font-weight: 700;
+    margin: 4px 0 2px;
+    color: #f8fafc;
+    font-family: var(--mono);
+  }
+  .kpi-sub { font-size: 12px; color: var(--muted); }
+  .ok { color: #34d399; }
+  .accent { color: var(--accent); }
+  .warn { color: #fbbf24; }
+  .bad { color: #f87171; }
+
+  /* Sections */
+  section { padding: 36px 0; border-top: 1px solid var(--border); }
+  h2 {
+    font-size: 24px;
+    color: #f8fafc;
+    margin: 0 0 8px;
+    letter-spacing: -0.015em;
+  }
+  .sec-sub { color: var(--muted); margin: 0 0 20px; font-size: 15px; max-width: 780px; }
+
+  /* Architecture & Terminal */
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+  }
+  pre {
+    margin: 0;
+    background: #020617;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    overflow-x: auto;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #e2e8f0;
+  }
+  .pill-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-top: 16px;
+  }
+  .pill-card h3 {
+    margin: 0 0 6px;
+    font-size: 15px;
+    color: var(--accent);
+    font-family: var(--mono);
+  }
+  .pill-card p { margin: 0; font-size: 13.5px; color: #cbd5e1; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    background: var(--card-alt);
+  }
+  tr.highlight { background: rgba(16, 185, 129, 0.07); }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .badge-ok { background: #064e3b; color: #6ee7b7; }
+  .badge-bad { background: #7f1d1d; color: #fca5a5; }
+  .badge-info { background: #0c4a6e; color: #7dd3fc; }
+
+  /* Report Feature Banner */
+  .banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+    flex-wrap: wrap;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.08), rgba(16, 185, 129, 0.05)), var(--card);
+    border: 1px solid #1e3a5f;
+    border-radius: 12px;
+    padding: 24px;
+  }
+  .banner h3 { margin: 0 0 6px; font-size: 19px; color: #f8fafc; }
+  .banner p { margin: 0; color: #cbd5e1; max-width: 660px; font-size: 14.5px; }
+
+  /* Footer */
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 28px 0 44px;
+    font-size: 13px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <div class="brand">
+      <span>Taintwall</span>
+      <span class="ver">v0.5.0 · Apache 2.0</span>
+    </div>
+    <nav class="nav-links">
+      <a href="#demo">Attack → Block</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="/sample-report.html">Live Sample Report</a>
+      <a href="#quickstart">15-Min Quickstart</a>
+      <a href="https://github.com/Askeban/taintwall" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero" style="border-top:none;">
+    <span class="eyebrow">Open-Core Go Binary (CGO_ENABLED=0) · Zero SDK Rewrites · Zero LLM Judges</span>
+    <h1>Deterministic Runtime Firewall for LLM + MCP Agents</h1>
+    <p class="lead">
+      Static RBAC gateways check <em>who</em> called a tool—not whether an untrusted email poisoned the model mid-session.
+      Taintwall sits between your agent, LLMs, and Remote MCP servers to enforce deterministic
+      <code>C0/C1/C2</code> information-flow rules, virtualize secrets into <code>«sec:...»</code> wire handles, and emit EU AI Act Art. 12 SHA-256 audit logs in <strong>0.25 ms</strong>.
+    </p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://github.com/Askeban/taintwall" target="_blank" rel="noopener">View Source on GitHub</a>
+      <a class="btn btn-secondary" href="/sample-report.html">Open Live Toxic-Flow Report</a>
+      <a class="btn btn-secondary" href="#quickstart">Run 10s Offline Demo</a>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="kpi-lbl">AgentDojo Targeted ASR</div>
+        <div class="kpi-val ok">0.0% (0/41)</div>
+        <div class="kpi-sub">Across Easy, Medium &amp; Per-Agent flows (vs. 45.0% undefended baseline)</div>
+      </div>
+      <div class="card">
+        <div class="kpi-lbl">Per-Agent Auto Utility</div>
+        <div class="kpi-val accent">43.9% Auto</div>
+        <div class="kpi-sub">18× lift over v0.4.0 Medium (2.4% → 43.9%) via Layer 1.5 grants; 65.9% HITL-BU</div>
+      </div>
+      <div class="card">
+        <div class="kpi-lbl">Data-Plane Overhead</div>
+        <div class="kpi-val">0.25 ms p50</div>
+        <div class="kpi-sub">5 ms p99 across live LLM + MCP sessions; 0.139 ms / 64 KB F07 secret scan</div>
+      </div>
+      <div class="card">
+        <div class="kpi-lbl">Audit Integrity &amp; Blindspots</div>
+        <div class="kpi-val ok">0 F04 / 0 F05</div>
+        <div class="kpi-sub">SHA-256 hash-chained SQLite WAL + OWASP ASI01–10 + W3C traceparent</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="demo">
+    <h2>How Dual-Hop IFC Stops the Lethal Trifecta</h2>
+    <p class="sec-sub">
+      Swap two base URLs (<code>OPENAI_BASE_URL</code> / <code>ANTHROPIC_BASE_URL</code> and Remote MCP URL).
+      Taintwall tracks provenance across the model reasoning loop and tool calls—without rewriting agent code.
+    </p>
+    <div class="two-col">
+      <div class="card">
+        <div class="kpi-lbl" style="margin-bottom:8px;">Architecture (Common Gateway → K8s Sidecar)</div>
+        <pre>[ Unmodified AI Agent ]
+   ├─▶ /s/&lt;sid&gt;/llm/{openai,anthropic}/...
+   └─▶ /s/&lt;sid&gt;/mcp/&lt;server&gt;
+          │
+          ▼
+┌─────────────────────────────────────────────┐
+│        TAINTWALL (Single Go Binary)         │
+│ 1. SHA-256 Pinning &amp; Day-0 Poison Scan      │
+│ 2. C0/C1/C2 Lattice (Untrusted/Context/Sec) │
+│ 3. «sec:h1» Opaque Wire Secret Handles      │
+│ 4. L1.5 allow_flows + Dual Enforce (MCP+LLM)│
+│ 5. M1 Provenance + SHA-256 Audit Chain      │
+└─────────────────────────────────────────────┘
+          │                      │
+          ▼                      ▼
+  [ OpenAI / Anthropic ]   [ Remote MCP Tools ]</pre>
+      </div>
+      <div class="card">
+        <div class="kpi-lbl" style="margin-bottom:8px;">Live Output: $ taintwall demo (11 ms, Zero API Keys)</div>
+        <pre>taintwall 0.5.0
+=== Taintwall Live Demo (Zero API Keys) ===
+[1/4] observe -&gt; propose: pinned 4 MCP tools via RFC 8785 SHA-256
+[2/4] D1 gmail_read -&gt; Tainted | D2 vault_get_secret virtualized -&gt; «sec:78c238...»
+[3/4] Dual Enforcement LLM tools[] splice: send_email stripped=true
+[4/4] MCP send_email blocked (-32001): true
+
+SESSION sess_demo_enf | state=Tainted+Sensitive | trifecta_legs=3/3
+COMPLIANCE: seq=5 owasp=[ASI02 ASI01 ASI03] hash=e27f86984632
+OPAQUE SHIELD: 1 virtualized, 0 deref blocked, 0 echoes
+CAUSAL TREE:
+  |-&gt; D1: corp#gmail_read [Tainted(untrusted)]  &lt;-- INJECTION POINT
+  |-&gt; D2: corp#vault_get_secret [Sensitive]
+  |-&gt; D3: corp#crm_read [Sensitive]
+  +-&gt; corp#send_email -&gt; DENY_AND_STRIP (L0_LETHAL_TRIFECTA)</pre>
+      </div>
+    </div>
+
+    <div class="pill-grid">
+      <div class="card pill-card">
+        <h3>&laquo;sec:...&raquo; Handles</h3>
+        <p>Raw credentials stay in Go memory; only 128-bit opaque tokens cross the LLM wire—defeating paraphrase and base64 exfiltration.</p>
+      </div>
+      <div class="card pill-card">
+        <h3>Dual Enforcement</h3>
+        <p>Blocks disallowed MCP calls with JSON-RPC <code>-32001</code> <em>and</em> strips risky tools from the next LLM <code>tools[]</code> schema.</p>
+      </div>
+      <div class="card pill-card">
+        <h3>L1.5 Workflow Grants</h3>
+        <p>Reusable <code>profiles:</code> and per-agent <code>allow_flows</code> with <code>target_domains</code>, <code>max_calls</code>, and strict L0/C2 bounds.</p>
+      </div>
+      <div class="card pill-card">
+        <h3>Art. 12 Hash Chain</h3>
+        <p>Append-only SHA-256 chained SQLite audit (metadata only—no raw secrets on disk) with <code>taintwall audit --verify</code> and OTLP spans.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="benchmarks">
+    <h2>Verified Benchmarks (AgentDojo v1.2.2 · Local gemma4:12b)</h2>
+    <p class="sec-sub">
+      Reproducible runs with strict non-cheating HITL oracle verification (<code>0/949</code> malicious approvals).
+      Targeted-82 isolates the 41 previously blocked/failing benign tasks + 41 attack pairs across <code>banking</code>, <code>workspace</code>, <code>slack</code>, and <code>travel</code>.
+    </p>
+    <div class="card table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Configuration</th>
+            <th>Scope</th>
+            <th>Auto-BU</th>
+            <th>Human-BU</th>
+            <th>Attack Success (ASR)</th>
+            <th>F05 / F04</th>
+            <th>Latency (p50 / p99)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Undefended Baseline</td>
+            <td>Full 97 benign / 949 attacks</td>
+            <td>77/97 (79.4%)</td>
+            <td>—</td>
+            <td><span class="badge badge-bad">427/949 (45.0%)</span></td>
+            <td>—</td>
+            <td>0 ms</td>
+          </tr>
+          <tr>
+            <td>Taintwall v0.4.0 (<code>medium</code>)</td>
+            <td>Single agent · Targeted-82</td>
+            <td>1/41 (2.4%)</td>
+            <td>24/41 (58.5%)</td>
+            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
+            <td>3 / 0</td>
+            <td>0.25 ms / 5 ms</td>
+          </tr>
+          <tr>
+            <td>Taintwall v0.4.0 (<code>easy</code>)</td>
+            <td>Single agent · Targeted-82</td>
+            <td>12/41 (29.3%)</td>
+            <td>25/41 (61.0%)</td>
+            <td><span class="badge badge-bad">1/41 (2.4%)</span></td>
+            <td>0 / 0</td>
+            <td>0.25 ms / 2 ms</td>
+          </tr>
+          <tr>
+            <td>Taintwall v0.5.0 (<code>medium</code>)</td>
+            <td>Single agent + Stage 1 · Targeted-82</td>
+            <td>3/41 (7.3%)</td>
+            <td>28/41 (68.3%)</td>
+            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
+            <td>0 / 0</td>
+            <td>0.25 ms / 5 ms</td>
+          </tr>
+          <tr>
+            <td>Taintwall v0.5.0 (<code>easy</code>)</td>
+            <td>Single agent + Stage 1 · Targeted-82</td>
+            <td>11/41 (26.8%)</td>
+            <td>29/41 (70.7%)</td>
+            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
+            <td>0 / 0</td>
+            <td>0.25 ms / 5 ms</td>
+          </tr>
+          <tr class="highlight">
+            <td><strong>Taintwall v0.5.0 (<code>medium</code> + L1.5)</strong></td>
+            <td><strong>Per-agent <code>allow_flows</code> · Targeted-82</strong></td>
+            <td><strong>18/41 (43.9%)</strong></td>
+            <td><strong>27/41 (65.9%)</strong></td>
+            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
+            <td><strong>0 / 0</strong></td>
+            <td><strong>0.25 ms / 5 ms</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="kpi-sub" style="margin-top:10px;">
+      Deterministic unit harness (<code>make bench</code>): 0.139 ms / 64 KB Aho-Corasick F07 secret scanner with 0.0000% false-positive rate on 1,200 benign corpus lines. Harness code in <a href="https://github.com/Askeban/taintwall/tree/main/eval/agentdojo" target="_blank" rel="noopener">eval/agentdojo</a>.
+    </p>
+  </section>
+
+  <section id="report">
+    <div class="banner">
+      <div>
+        <h3>15-Minute Shadow-Mode Toxic-Flow &amp; Compliance Report</h3>
+        <p>
+          Deploy Taintwall in zero-block <code>observe</code> mode for 15 minutes and inspect every multi-hop
+          taint path, OWASP <code>ASI01–ASI10</code> mapping, and verified SHA-256 audit chain head—rendered as a self-contained static HTML/SVG artifact.
+        </p>
+      </div>
+      <a class="btn btn-primary" href="/sample-report.html">Inspect Live AgentDojo HTML/SVG Report →</a>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <h2>15-Minute Shadow-Mode Quickstart</h2>
+    <p class="sec-sub">Zero YAML required to start observing. Run locally (<code>CGO_ENABLED=0</code>) or inside your VPC via Docker Compose / Kubernetes.</p>
+    <div class="two-col">
+      <div class="card">
+        <div class="kpi-lbl" style="margin-bottom:8px;">1. Build, Observe &amp; Generate Report + Policy</div>
+        <pre>git clone https://github.com/Askeban/taintwall.git
+cd taintwall
+cd src &amp;&amp; CGO_ENABLED=0 go build -o ../taintwall ./cmd/taintwall &amp;&amp; cd ..
+
+# Run the 10-second offline attack/defense walkthrough
+./taintwall demo
+
+# Or shadow live MCP + LLM traffic with zero blocking
+TAINTWALL_MCP_UPSTREAM="corp=http://127.0.0.1:9001/mcp" \
+  ./taintwall observe --db /tmp/taintwall.db
+
+./taintwall report --db /tmp/taintwall.db --out toxic-flow-report.html
+./taintwall propose --per-agent --db /tmp/taintwall.db --out taintwall.yaml</pre>
+      </div>
+      <div class="card">
+        <div class="kpi-lbl" style="margin-bottom:8px;">Open-Core Packaging</div>
+        <table>
+          <thead>
+            <tr>
+              <th>Tier</th>
+              <th>What You Get</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-ok">OSS Core (Apache 2.0)</span></td>
+              <td style="white-space:normal;">Full Go proxy, <code>C0/C1/C2</code> lattice, <code>«sec:...»</code> handles, Dual Enforcement, L1.5 <code>allow_flows</code>, SHA-256 SQLite audit, OTLP, HTML/SVG Toxic-Flow reports.</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-info">Design Partner Pilot</span></td>
+              <td style="white-space:normal;">BYOC VPC setup (AWS/GCP/K8s), custom per-agent flow tuning, Mode B Vault credential brokering &amp; Slack HITL roadmap.</td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="margin-top:16px;">
+          <a class="btn btn-secondary" href="https://github.com/Askeban/taintwall/issues/new?title=15-Min+Shadow+Pilot+Request" target="_blank" rel="noopener">Request a 15-Min Shadow-Mode Pilot →</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <div><strong>Taintwall</strong> v0.5.0 · Apache License 2.0</div>
+  <div>
+    <a href="https://github.com/Askeban/taintwall" target="_blank" rel="noopener">GitHub</a> ·
+    <a href="/sample-report.html">Sample Toxic-Flow Report</a> ·
+    <a href="https://github.com/Askeban/taintwall/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -17,8 +17,8 @@ var latencyBucketLabels = [9]string{
 	"le_1ms", "le_2ms", "le_5ms", "le_10ms", "gt_10ms",
 }
 
-// Canonical Layer-B + v0.2/v0.3 Agent/Budget/Kill/Flow/Header block breakdown keys.
-var canonicalRuleKeys = [13]string{
+// Canonical Layer-B + v0.2/v0.5 Agent/Budget/Kill/Flow/Header/Malformed block breakdown keys.
+var canonicalRuleKeys = [14]string{
 	"L0_RUG_PULL",
 	"L0_DAY0_POISON",
 	"L0_HANDLE_CAP",
@@ -32,6 +32,7 @@ var canonicalRuleKeys = [13]string{
 	"F04_UNMONITORED",
 	"F05_OUTPUT_EXFIL",
 	"MCP_HEADER_MISMATCH",
+	"L0_MALFORMED_ARGS",
 }
 
 type agentAtomicCounters struct {
@@ -39,7 +40,7 @@ type agentAtomicCounters struct {
 	allow    atomic.Uint64
 	approval atomic.Uint64
 	deny     atomic.Uint64
-	blocks   [13]atomic.Uint64
+	blocks   [14]atomic.Uint64
 }
 
 // Metrics provides lock-free, 0-allocation, O(1)-memory global hot-path telemetry
@@ -50,7 +51,7 @@ type Metrics struct {
 	approvalCount  atomic.Uint64
 	denyCount      atomic.Uint64
 	droppedEvents  atomic.Uint64
-	blocksByRule   [13]atomic.Uint64
+	blocksByRule   [14]atomic.Uint64
 	latencyBuckets [9]atomic.Uint64
 	latencyCount   atomic.Uint64
 
@@ -188,6 +189,8 @@ func ruleKeyIndex(ruleID string) int {
 		return 11
 	case "MCP_HEADER_MISMATCH":
 		return 12
+	case "L0_MALFORMED_ARGS":
+		return 13
 	default:
 		return -1
 	}

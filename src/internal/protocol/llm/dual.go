@@ -84,6 +84,8 @@ func EnforceToolsSplice(
 	var completedTools map[string]struct{}
 	var lastSrv, lastTool string
 	var hasM1Entities, hasM1Phrase bool
+	var taintSources []string
+	var flowGrantCounts map[string]int
 	if sess != nil {
 		parentAgentID = sess.ParentAgentID()
 		ancestorAgentIDs = sess.AncestorAgentIDs()
@@ -91,11 +93,15 @@ func EnforceToolsSplice(
 		completedTools, lastSrv, lastTool = sess.FlowHistory()
 		hasM1Entities = sess.HasM1Provenance()
 		hasM1Phrase = sess.HasM1PhraseText()
+		taintSources = sess.TaintSources()
+		flowGrantCounts = sess.FlowGrantCountsSnapshot()
 	}
 
 	effPreset := cfg.Preset
+	var allowedServers map[string]struct{}
 	if eng != nil {
 		effPreset = eng.EffectivePreset(agentID)
+		allowedServers = eng.AgentAllowedServers(agentID)
 	}
 
 	for _, rawEntry := range rawTools {
@@ -107,7 +113,7 @@ func EnforceToolsSplice(
 		}
 
 		var dec policy.Decision
-		bound, matched := binder.BindEnforce(spec)
+		bound, matched := binder.BindEnforceForServers(spec, allowedServers)
 		if matched {
 			tz := reg.TrustZone(bound.ServerName)
 			var cfgSinks []string
@@ -119,6 +125,7 @@ func EnforceToolsSplice(
 			effSink, sinkClasses := registry.ResolveEffectiveSinkCached(reg, bound.ServerName, bound.ToolName, tz, cfgSinks)
 			unpinnedOrDrift, day0Poisoned := reg.ToolLayer0Status(bound.ServerName, bound.ToolName)
 			hasRoutingKey := reg.ToolHasDeclaredRoutingKey(bound.ServerName, bound.ToolName, taint.IsRoutingKey)
+			hasOptRoutingKey := reg.ToolHasOptionalOnlyRoutingKey(bound.ServerName, bound.ToolName, taint.IsRoutingKey)
 			hasPhraseKey := reg.ToolHasDeclaredRoutingKey(bound.ServerName, bound.ToolName, taint.IsPhraseRoutingKey)
 
 			dec = eng.EvalLLM(policy.EvalInput{
@@ -141,13 +148,24 @@ func EnforceToolsSplice(
 				Day0Poisoned:              day0Poisoned,
 				HasM1Provenance:           hasM1Entities || (hasM1Phrase && hasPhraseKey),
 				ToolHasDeclaredRoutingKey: hasRoutingKey,
+				ToolHasRoutingKeyOptional: hasOptRoutingKey,
+				TaintSources:              taintSources,
+				FlowGrantCounts:           flowGrantCounts,
 				HITLDisabled:              !eng.EffectiveHITLEnabled(agentID),
 			})
 		} else {
-			// Check agent scope allowlist / default_agent_policy: deny / sub-agent escalation / flow transitions even on unbound LLM tool names.
+			// Check agent scope (including allow_servers!) / default_agent_policy / sub-agent escalation / flow transitions on unbound LLM tool names.
 			checkAgent := agentID
 			if checkAgent == "" {
 				checkAgent = "default"
+			}
+			resolvedServer := ""
+			resolvedTool := spec.Name
+			if len(allowedServers) > 0 {
+				if probe, probeOK := binder.BindEnforce(spec); probeOK {
+					resolvedServer = probe.ServerName
+					resolvedTool = probe.ToolName
+				}
 			}
 			_, hasAgentCfg := cfg.Agents[checkAgent]
 			hasAncestor := parentTainted && (parentAgentID != "" || len(ancestorAgentIDs) > 0)
@@ -163,7 +181,8 @@ func EnforceToolsSplice(
 					CompletedTools:      completedTools,
 					LastCompletedServer: lastSrv,
 					LastCompletedTool:   lastTool,
-					Tool:                spec.Name,
+					Server:              resolvedServer,
+					Tool:                resolvedTool,
 					TrustZone:           config.TrustZoneInternal,
 					EffectiveSink:       registry.SinkReadOnly,
 				})

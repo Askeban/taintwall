@@ -206,21 +206,35 @@ func (b *Binder) RecordObservedBinding(llmName, serverName, mcpToolName string) 
 
 // Bind resolves an LLM tool declaration using verified tools (or isolated observe tools if none enforced yet).
 func (b *Binder) Bind(llmTool LLMToolSpec) (BoundTool, bool) {
-	return b.bindInternal(llmTool, true)
+	return b.bindInternal(llmTool, true, nil)
 }
 
 // BindEnforce resolves an LLM tool strictly against configured/verified enforce registrations.
 // Isolated ModeObserve registrations are NEVER consulted, blocking cross-agent Tier-2 ambiguity poisoning.
 func (b *Binder) BindEnforce(llmTool LLMToolSpec) (BoundTool, bool) {
-	return b.bindInternal(llmTool, false)
+	return b.bindInternal(llmTool, false, nil)
+}
+
+// BindEnforceForServers resolves an LLM tool strictly against verified enforce registrations
+// filtered by allowedServers (when non-empty), resolving cross-server tool name collisions (B6d).
+func (b *Binder) BindEnforceForServers(llmTool LLMToolSpec, allowedServers map[string]struct{}) (BoundTool, bool) {
+	return b.bindInternal(llmTool, false, allowedServers)
 }
 
 // BindObserve resolves an LLM tool during ModeObserve discovery against both verified and observed tools.
 func (b *Binder) BindObserve(llmTool LLMToolSpec) (BoundTool, bool) {
-	return b.bindInternal(llmTool, true)
+	return b.bindInternal(llmTool, true, nil)
 }
 
-func (b *Binder) bindInternal(llmTool LLMToolSpec, allowObservedFallback bool) (BoundTool, bool) {
+func serverAllowedInScope(serverName string, allowedServers map[string]struct{}) bool {
+	if len(allowedServers) == 0 {
+		return true
+	}
+	_, ok := allowedServers[strings.ToLower(strings.TrimSpace(serverName))]
+	return ok
+}
+
+func (b *Binder) bindInternal(llmTool LLMToolSpec, allowObservedFallback bool, allowedServers map[string]struct{}) (BoundTool, bool) {
 	name := strings.TrimSpace(llmTool.Name)
 	if name == "" {
 		return BoundTool{}, false
@@ -236,31 +250,31 @@ func (b *Binder) bindInternal(llmTool LLMToolSpec, allowObservedFallback bool) (
 	}
 
 	// Tier 1a: Explicit configured alias map.
-	if bound, ok := b.aliases[name]; ok {
+	if bound, ok := b.aliases[name]; ok && serverAllowedInScope(bound.ServerName, allowedServers) {
 		return bound, true
 	}
 
 	// Tier 1b: Canonical prefix conventions (<srv>__<tool>, <srv>:<tool>, <srv>.<tool>, mcp__<srv>__<tool>).
-	if bound, ok := b.matchCanonicalPrefixLocked(name, includeObserved); ok {
+	if bound, ok := b.matchCanonicalPrefixLocked(name, includeObserved, allowedServers); ok {
 		return bound, true
 	}
 
 	// Tier 2: Suffix + normalized parameter-key structural match (ignores wrapper schema mutations).
 	llmNorm := normalizeToolName(name)
 	llmKeys, llmHasSchema := ExtractNormalizedParamKeys(llmTool.Parameters)
-	if bound, ok := b.matchStructuralLocked(name, llmNorm, llmKeys, llmHasSchema, includeObserved); ok {
+	if bound, ok := b.matchStructuralLocked(name, llmNorm, llmKeys, llmHasSchema, includeObserved, allowedServers); ok {
 		return bound, true
 	}
 
 	// Tier 3: Observed binding recorded during observe sessions.
-	if bound, ok := b.observed[name]; ok {
+	if bound, ok := b.observed[name]; ok && serverAllowedInScope(bound.ServerName, allowedServers) {
 		return bound, true
 	}
 
 	return BoundTool{}, false
 }
 
-func (b *Binder) matchCanonicalPrefixLocked(llmName string, includeObserved bool) (BoundTool, bool) {
+func (b *Binder) matchCanonicalPrefixLocked(llmName string, includeObserved bool, allowedServers map[string]struct{}) (BoundTool, bool) {
 	trimmed := strings.TrimPrefix(llmName, "mcp__")
 	seps := []string{"__", ":", ".", "/"}
 	for _, sep := range seps {
@@ -269,6 +283,9 @@ func (b *Binder) matchCanonicalPrefixLocked(llmName string, includeObserved bool
 			continue
 		}
 		srv := trimmed[:idx]
+		if !serverAllowedInScope(srv, allowedServers) {
+			continue
+		}
 		tool := trimmed[idx+len(sep):]
 		if tools, ok := b.pinnedBySrv[srv]; ok && tools[tool] {
 			return BoundTool{
@@ -290,9 +307,12 @@ func (b *Binder) matchCanonicalPrefixLocked(llmName string, includeObserved bool
 	return BoundTool{}, false
 }
 
-func (b *Binder) matchStructuralLocked(llmRaw, llmNorm string, llmKeys []string, llmHasSchema bool, includeObserved bool) (BoundTool, bool) {
+func (b *Binder) matchStructuralLocked(llmRaw, llmNorm string, llmKeys []string, llmHasSchema bool, includeObserved bool, allowedServers map[string]struct{}) (BoundTool, bool) {
 	var matches []mcpToolSignature
 	for _, sig := range b.mcpTools {
+		if !serverAllowedInScope(sig.serverName, allowedServers) {
+			continue
+		}
 		if !hasToolNameSuffix(llmRaw, llmNorm, sig.toolName, sig.normName) {
 			continue
 		}
@@ -308,6 +328,9 @@ func (b *Binder) matchStructuralLocked(llmRaw, llmNorm string, llmKeys []string,
 	if includeObserved {
 		for key, sig := range b.observedMCPTools {
 			if _, dup := b.mcpTools[key]; dup {
+				continue
+			}
+			if !serverAllowedInScope(sig.serverName, allowedServers) {
 				continue
 			}
 			if !hasToolNameSuffix(llmRaw, llmNorm, sig.toolName, sig.normName) {

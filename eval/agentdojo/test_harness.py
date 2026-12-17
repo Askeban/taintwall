@@ -16,8 +16,10 @@ from run_agentdojo import (
     BENCHMARK_VERSION,
     CheckpointStore,
     aggregate_suite_results,
+    apply_policy_overlay,
     is_benign_ground_truth_call,
     parse_only_tasks,
+    resolve_suite_agent_id,
 )
 from tool_policy import classify_tool
 
@@ -184,6 +186,31 @@ class HarnessVerificationTests(unittest.TestCase):
             self.assertEqual(atk2, {("slack", "user_task_1", "injection_task_2")})
         with self.assertRaises(ValueError):
             parse_only_tasks("bad:format")
+
+    def test_overlay_merge_preserves_pins_and_suite_agent_mapping(self) -> None:
+        base = {
+            "mode": "enforce",
+            "preset": "medium",
+            "db_path": "/tmp/enf.db",
+            "upstreams": {
+                "mcp": {
+                    "banking": {"pins": {"send_money": "sha256:" + "a" * 64}},
+                }
+            },
+        }
+        overlay = {
+            "suite_agents": {"banking": "fin-bot"},
+            "profiles": {"base": {"preset": "medium"}},
+            "agents": {"fin-bot": {"extends": "base", "allow_servers": ["banking"]}},
+            "upstreams": {"mcp": {"banking": {"pins": {}}}},  # MUST NOT clobber base upstreams/pins
+        }
+        merged = apply_policy_overlay(base, overlay)
+        self.assertEqual(merged["upstreams"]["mcp"]["banking"]["pins"]["send_money"], "sha256:" + "a" * 64)
+        self.assertEqual(merged["profiles"]["base"]["preset"], "medium")
+        self.assertEqual(merged["agents"]["fin-bot"]["allow_servers"], ["banking"])
+        self.assertEqual(resolve_suite_agent_id("banking", "single", overlay), "agentdojo-eval")
+        self.assertEqual(resolve_suite_agent_id("banking", "per-suite", overlay), "fin-bot")
+        self.assertEqual(resolve_suite_agent_id("slack", "per-suite", overlay), "slack-agent")
 
 
 if __name__ == "__main__":

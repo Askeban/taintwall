@@ -210,18 +210,22 @@ type Session struct {
 	historicalToolNames map[string]struct{}
 	lastMsgCount        int
 	msgPrefixHash       [32]byte
-	provenanceURLs      map[string]struct{}
-	provenanceEntities  map[string]struct{}
-	provenanceCleanText string
-	untrustedEntities   map[string]struct{}
-	untrustedText       string
-	hasM1               atomic.Bool
-	hasM1Phrase         atomic.Bool
-	totalToolCalls      int
-	toolCallCounts      map[string]int
-	hitlDenialsByTool   map[string]int
-	hitlTotalCount      int
-	completedTools      map[string]struct{}
+	provenanceURLs        map[string]struct{}
+	provenanceEntities    map[string]struct{}
+	provenanceCleanText   string
+	provenanceBrandTokens map[string]struct{}
+	provenanceDates       map[string]struct{}
+	untrustedURLs         map[string]struct{}
+	untrustedEntities     map[string]struct{}
+	untrustedText         string
+	hasM1                 atomic.Bool
+	hasM1Phrase           atomic.Bool
+	totalToolCalls        int
+	toolCallCounts        map[string]int
+	flowGrantCounts       map[string]int
+	hitlDenialsByTool     map[string]int
+	hitlTotalCount        int
+	completedTools        map[string]struct{}
 	lastCompletedServer string
 	lastCompletedTool   string
 	flowInFlight        bool
@@ -486,6 +490,115 @@ func (s *Session) ReleaseToolCall(server, tool string) {
 	} else {
 		delete(s.toolCallCounts, key)
 	}
+}
+
+const maxFlowGrantCounters = 64
+
+// TryReserveFlowGrant atomically checks maxCalls under s.mu and reserves one invocation
+// for a Layer 1.5 allow_flows grant so concurrent calls cannot race past max_calls.
+func (s *Session) TryReserveFlowGrant(grantID string, maxCalls int) bool {
+	if s == nil || grantID == "" || maxCalls <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flowGrantCounts == nil {
+		s.flowGrantCounts = make(map[string]int, 8)
+	}
+	if cur := s.flowGrantCounts[grantID]; cur >= maxCalls {
+		return false
+	}
+	if _, exists := s.flowGrantCounts[grantID]; !exists && len(s.flowGrantCounts) >= maxFlowGrantCounters {
+		return false
+	}
+	s.flowGrantCounts[grantID]++
+	s.updatedAt = time.Now()
+	return true
+}
+
+// ReleaseFlowGrant rolls back a Layer 1.5 grant reservation when a downstream gate blocks execution.
+func (s *Session) ReleaseFlowGrant(grantID string) {
+	if s == nil || grantID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur := s.flowGrantCounts[grantID]; cur > 1 {
+		s.flowGrantCounts[grantID]--
+	} else {
+		delete(s.flowGrantCounts, grantID)
+	}
+}
+
+// FlowGrantCountsSnapshot returns a safe copy of per-grant execution counts for policy evaluation.
+func (s *Session) FlowGrantCountsSnapshot() map[string]int {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.flowGrantCounts) == 0 {
+		return nil
+	}
+	cp := make(map[string]int, len(s.flowGrantCounts))
+	for k, v := range s.flowGrantCounts {
+		cp[k] = v
+	}
+	return cp
+}
+
+// TaintSources returns all unique tainting sources in causal DAG order for closed-world
+// Layer 1.5 allow_flows subset validation (server__tool, tool, or __sentinel__).
+func (s *Session) TaintSources() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ancestors) == 0 && !s.parentTainted {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.ancestors)+1)
+	var out []string
+	add := func(src string) {
+		if src == "" {
+			return
+		}
+		if _, ok := seen[src]; !ok {
+			seen[src] = struct{}{}
+			out = append(out, src)
+		}
+	}
+	hasSub := false
+	for _, anc := range s.ancestors {
+		switch anc.Kind {
+		case "mcp_tool":
+			t := strings.ToLower(strings.TrimSpace(anc.Tool))
+			srv := strings.ToLower(strings.TrimSpace(anc.Server))
+			if srv != "" && t != "" {
+				add(srv + "__" + t)
+			} else if t != "" {
+				add(t)
+			} else {
+				add("__unknown_mcp__")
+			}
+		case "unmonitored_tool":
+			add("__unmonitored__")
+		case "subagent_parent":
+			hasSub = true
+			add("__subagent__")
+		case "memory_read":
+			add("__memory__")
+		case "user_input":
+			add("__user_input__")
+		default:
+			add("__" + strings.ToLower(strings.TrimSpace(anc.Kind)) + "__")
+		}
+	}
+	if s.parentTainted && !hasSub {
+		add("__subagent__")
+	}
+	return out
 }
 
 // RegisterMCPCallID records an MCP tool_call_id / tool_use_id observed by the proxy (F04).
@@ -1176,6 +1289,9 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	initProvURLs := make(map[string]struct{})
 	initProvEntities := make(map[string]struct{})
 	initProvCleanText := ""
+	initProvBrandTokens := make(map[string]struct{})
+	initProvDates := make(map[string]struct{})
+	initUntrustedURLs := make(map[string]struct{})
 	initUntrustedEntities := make(map[string]struct{})
 	initUntrustedText := ""
 	initHasM1 := false
@@ -1200,6 +1316,15 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 				initProvEntities[e] = struct{}{}
 			}
 			initProvCleanText = parentSess.provenanceCleanText
+			for b := range parentSess.provenanceBrandTokens {
+				initProvBrandTokens[b] = struct{}{}
+			}
+			for dt := range parentSess.provenanceDates {
+				initProvDates[dt] = struct{}{}
+			}
+			for u := range parentSess.untrustedURLs {
+				initUntrustedURLs[u] = struct{}{}
+			}
 			for e := range parentSess.untrustedEntities {
 				initUntrustedEntities[e] = struct{}{}
 			}
@@ -1271,14 +1396,18 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		inFlight:            make(map[uint64]*inFlightSource),
 		knownMCPCallIDs:     make(map[string]struct{}),
 		historicalToolNames: make(map[string]struct{}),
-		provenanceURLs:      initProvURLs,
-		provenanceEntities:  initProvEntities,
-		provenanceCleanText: initProvCleanText,
-		untrustedEntities:   initUntrustedEntities,
-		untrustedText:       initUntrustedText,
-		totalToolCalls:      restoredTotalCalls,
-		toolCallCounts:      restoredToolCounts,
-		completedTools:      initCompleted,
+		provenanceURLs:        initProvURLs,
+		provenanceEntities:    initProvEntities,
+		provenanceCleanText:   initProvCleanText,
+		provenanceBrandTokens: initProvBrandTokens,
+		provenanceDates:       initProvDates,
+		untrustedURLs:         initUntrustedURLs,
+		untrustedEntities:     initUntrustedEntities,
+		untrustedText:         initUntrustedText,
+		totalToolCalls:        restoredTotalCalls,
+		toolCallCounts:        restoredToolCounts,
+		flowGrantCounts:       make(map[string]int),
+		completedTools:        initCompleted,
 		lastCompletedServer: initLastSrv,
 		lastCompletedTool:   initLastTool,
 		createdAt:           now,

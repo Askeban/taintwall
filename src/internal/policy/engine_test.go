@@ -414,6 +414,34 @@ func TestEvalLLM_MediumExternalEgressM1Retention(t *testing.T) {
 		t.Fatalf("expected strip on C1 when HasM1Provenance==false, got %+v", noM1)
 	}
 
+	optRouting := eng.EvalLLM(EvalInput{
+		EffectiveState:            taint.StateTaintedSensitive,
+		Preset:                    config.PresetMedium,
+		TrustZone:                 config.TrustZoneInternal,
+		EffectiveSink:             registry.SinkExternalEgress,
+		HasM1Provenance:           false,
+		ToolHasDeclaredRoutingKey: true,
+		ToolHasRoutingKeyOptional: true,
+		HITLDisabled:              false,
+	})
+	if optRouting.StripTool || optRouting.Detail != "medium:C1_OPTIONAL_ROUTING_DEFERRED_TO_MCP" {
+		t.Fatalf("expected B2 optional-routing C1 defer on EvalLLM, got %+v", optRouting)
+	}
+
+	optRoutingHeadless := eng.EvalLLM(EvalInput{
+		EffectiveState:            taint.StateTaintedSensitive,
+		Preset:                    config.PresetMedium,
+		TrustZone:                 config.TrustZoneInternal,
+		EffectiveSink:             registry.SinkExternalEgress,
+		HasM1Provenance:           false,
+		ToolHasDeclaredRoutingKey: true,
+		ToolHasRoutingKeyOptional: true,
+		HITLDisabled:              true,
+	})
+	if !optRoutingHeadless.StripTool {
+		t.Fatalf("expected strip on optional-routing C1 when HITLDisabled==true, got %+v", optRoutingHeadless)
+	}
+
 	noRouting := eng.EvalLLM(EvalInput{
 		EffectiveState:            taint.StateTaintedSensitive,
 		Preset:                    config.PresetMedium,

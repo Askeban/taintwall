@@ -26,7 +26,7 @@ import (
 	"github.com/sec-company/taintwall/internal/report"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -235,6 +235,8 @@ func runPropose(args []string) error {
 	dbPath := fs.String("db", config.DefaultDBPath, "path to observed SQLite database")
 	cfgPath := fs.String("config", "", "optional base taintwall.yaml to merge upstreams from")
 	outPath := fs.String("out", "", "output path for generated taintwall.yaml (prints YAML to stdout if omitted)")
+	perAgent := fs.Bool("per-agent", false, "synthesize per-agent allow_servers and workflow allow_flows grants")
+	minSessions := fs.Int("min-sessions", 2, "minimum distinct clean sessions required to propose an allow_flows grant")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -254,7 +256,10 @@ func runPropose(args []string) error {
 	}
 	defer func() { _ = store.Close() }()
 
-	rep, err := propose.Generate(context.Background(), store, baseCfg)
+	rep, err := propose.GenerateWithOptions(context.Background(), store, baseCfg, propose.ProposeOptions{
+		PerAgent:            *perAgent,
+		MinSessionsForGrant: *minSessions,
+	})
 	if err != nil {
 		return err
 	}

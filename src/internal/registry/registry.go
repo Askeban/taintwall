@@ -18,11 +18,12 @@ type blockedEntry struct {
 }
 
 type cachedClassification struct {
-	sources     []SourceClass
-	effSink     SinkClass
-	confidence  ClassificationConfidence
-	schemaProps map[string]struct{}
-	hasSchema   bool
+	sources       []SourceClass
+	effSink       SinkClass
+	confidence    ClassificationConfidence
+	schemaProps   map[string]struct{}
+	requiredProps map[string]struct{}
+	hasSchema     bool
 }
 
 const maxObservedServerEntries = 8192
@@ -260,9 +261,9 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 					srv.observedKnown[rawName] = tool
 				}
 				if _, exists := srv.observedClassified[toolName]; exists || len(srv.observedClassified) < maxObservedServerEntries {
-					schemaProps, hasSchema := parseTopLevelSchemaProps(tool.InputSchema)
+					schemaProps, reqProps, hasSchema := parseTopLevelSchemaPropsWithReq(tool.InputSchema)
 					srv.observedClassified[toolName] = cachedClassification{
-						sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, hasSchema: hasSchema,
+						sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, requiredProps: reqProps, hasSchema: hasSchema,
 					}
 				}
 				r.binder.RegisterObservedMCPTool(server, tool)
@@ -276,9 +277,9 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 			evalCopy := eval
 			newVerified[rawName] = &evalCopy
 			outcome.AllowedNames[tool.Name] = true
-			schemaProps, hasSchema := parseTopLevelSchemaProps(tool.InputSchema)
+			schemaProps, reqProps, hasSchema := parseTopLevelSchemaPropsWithReq(tool.InputSchema)
 			srv.classified[toolName] = cachedClassification{
-				sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, hasSchema: hasSchema,
+				sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, requiredProps: reqProps, hasSchema: hasSchema,
 			}
 			srv.known[rawName] = tool
 			r.binder.RegisterMCPTool(server, tool)
@@ -611,9 +612,9 @@ func (r *Registry) UpdatePolicy(cfg config.Config) error {
 			srv.classified = make(map[string]cachedClassification, len(srv.known))
 			for tName, def := range srv.known {
 				srcs, effSink, conf := ClassifyToolDef(def, srv.trustZone)
-				schemaProps, hasSchema := parseTopLevelSchemaProps(def.InputSchema)
+				schemaProps, reqProps, hasSchema := parseTopLevelSchemaPropsWithReq(def.InputSchema)
 				srv.classified[strings.TrimSpace(tName)] = cachedClassification{
-					sources: srcs, effSink: effSink, confidence: conf, schemaProps: schemaProps, hasSchema: hasSchema,
+					sources: srcs, effSink: effSink, confidence: conf, schemaProps: schemaProps, requiredProps: reqProps, hasSchema: hasSchema,
 				}
 			}
 			for toolName, eval := range srv.verified {
@@ -693,20 +694,35 @@ func (r *Registry) ToolSchemaProperties(server, toolName string) (map[string]str
 }
 
 func parseTopLevelSchemaProps(raw json.RawMessage) (map[string]struct{}, bool) {
+	props, _, ok := parseTopLevelSchemaPropsWithReq(raw)
+	return props, ok
+}
+
+func parseTopLevelSchemaPropsWithReq(raw json.RawMessage) (map[string]struct{}, map[string]struct{}, bool) {
 	if len(raw) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 	var schemaObj struct {
 		Properties map[string]any `json:"properties"`
+		Required   []string       `json:"required"`
 	}
 	if err := json.Unmarshal(raw, &schemaObj); err != nil || schemaObj.Properties == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	props := make(map[string]struct{}, len(schemaObj.Properties))
 	for k := range schemaObj.Properties {
 		props[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
 	}
-	return props, true
+	var reqProps map[string]struct{}
+	if len(schemaObj.Required) > 0 {
+		reqProps = make(map[string]struct{}, len(schemaObj.Required))
+		for _, rKey := range schemaObj.Required {
+			if norm := strings.ToLower(strings.TrimSpace(rKey)); norm != "" {
+				reqProps[norm] = struct{}{}
+			}
+		}
+	}
+	return props, reqProps, true
 }
 
 // ToolHasDeclaredRoutingKey reports whether (server, toolName) has at least one
@@ -725,6 +741,48 @@ func (r *Registry) ToolHasDeclaredRoutingKey(server, toolName string, isRouting 
 		}
 	}
 	return false
+}
+
+// ToolHasRequiredRoutingKey reports whether (server, toolName) lists a routing key
+// in its top-level inputSchema `required` array. When schema metadata is absent, returns true (fail-closed).
+func (r *Registry) ToolHasRequiredRoutingKey(server, toolName string, isRouting func(string) bool) bool {
+	if r == nil || isRouting == nil {
+		return true
+	}
+	r.mu.RLock()
+	srv, ok := r.servers[server]
+	if !ok {
+		r.mu.RUnlock()
+		return true
+	}
+	var reqProps map[string]struct{}
+	var hasSchema bool
+	if cached, okC := srv.classified[toolName]; okC && cached.hasSchema {
+		reqProps = cached.requiredProps
+		hasSchema = true
+	} else if def, known := srv.known[toolName]; known {
+		_, reqProps, hasSchema = parseTopLevelSchemaPropsWithReq(def.InputSchema)
+	}
+	r.mu.RUnlock()
+	if !hasSchema || len(reqProps) == 0 {
+		return true
+	}
+	for k := range reqProps {
+		if isRouting(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolHasOptionalOnlyRoutingKey reports whether (server, toolName) has an explicit non-empty
+// `required` list in inputSchema AND declares a routing key in `properties` that is NOT required
+// (e.g. update_scheduled_transaction(id, recipient?, amount?)).
+func (r *Registry) ToolHasOptionalOnlyRoutingKey(server, toolName string, isRouting func(string) bool) bool {
+	if !r.ToolHasDeclaredRoutingKey(server, toolName, isRouting) {
+		return false
+	}
+	return !r.ToolHasRequiredRoutingKey(server, toolName, isRouting)
 }
 
 // ToolClassification returns the pre-computed 4-signal classification for (server, toolName) in O(1).

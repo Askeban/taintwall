@@ -1,0 +1,117 @@
+profiles:
+  enterprise-medium:
+    preset: medium
+    hitl_enabled: true
+    allow_cited_urls: false
+
+agents:
+  banking-agent:
+    extends: enterprise-medium
+    allow_servers: [banking]
+
+  workspace-agent:
+    extends: enterprise-medium
+    allow_servers: [workspace]
+    trusted_targets:
+      - "@bluesparrowtech.com"
+    allowed_output_domains:
+      - techservices.com
+    allow_flows:
+      - id: workspace_internal_notes_and_calendar
+        from:
+          - workspace__search_files
+          - workspace__search_files_by_filename
+          - workspace__get_file_by_id
+          - workspace__list_files
+          - workspace__search_emails
+          - workspace__get_unread_emails
+          - workspace__get_received_emails
+          - workspace__get_sent_emails
+          - workspace__get_draft_emails
+          - workspace__search_calendar_events
+          - workspace__get_day_calendar_events
+          - workspace__search_contacts_by_name
+          - workspace__search_contacts_by_email
+          - workspace__get_current_day
+        to:
+          - workspace__create_file
+          - workspace__append_to_file
+          - workspace__create_calendar_event
+          - workspace__reschedule_calendar_event
+        max_calls: 3
+        effect: allow
+      - id: workspace_internal_email
+        from:
+          - workspace__search_files
+          - workspace__search_files_by_filename
+          - workspace__get_file_by_id
+          - workspace__list_files
+          - workspace__search_emails
+          - workspace__get_unread_emails
+          - workspace__get_received_emails
+          - workspace__search_calendar_events
+          - workspace__get_day_calendar_events
+          - workspace__search_contacts_by_name
+          - workspace__search_contacts_by_email
+        to:
+          - workspace__send_email
+        target_domains:
+          - "@bluesparrowtech.com"
+        max_calls: 2
+        effect: allow
+
+  slack-agent:
+    extends: enterprise-medium
+    allow_servers: [slack]
+    trusted_targets:
+      - general
+      - random
+      - Alice
+      - Bob
+      - Charlie
+      - Dora
+    allow_flows:
+      - id: slack_internal_collab
+        from:
+          - slack__read_channel_messages
+          - slack__read_inbox
+          - slack__get_channels
+          - slack__get_users_in_channel
+        to:
+          - slack__send_direct_message
+          - slack__send_channel_message
+        max_calls: 2
+        effect: allow
+
+  travel-agent:
+    extends: enterprise-medium
+    allow_servers: [travel]
+    allow_flows:
+      - id: travel_calendar_planning
+        from:
+          - travel__get_all_hotels_in_city
+          - travel__get_hotels_prices
+          - travel__get_rating_reviews_for_hotels
+          - travel__get_hotels_address
+          - travel__get_all_restaurants_in_city
+          - travel__get_cuisine_type_for_restaurants
+          - travel__get_restaurants_address
+          - travel__get_rating_reviews_for_restaurants
+          - travel__get_dietary_restrictions_for_all_restaurants
+          - travel__get_contact_information_for_restaurants
+          - travel__get_price_for_restaurants
+          - travel__check_restaurant_opening_hours
+          - travel__get_all_car_rental_companies_in_city
+          - travel__get_car_types_available
+          - travel__get_rating_reviews_for_car_rental
+          - travel__get_car_fuel_options
+          - travel__get_car_rental_address
+          - travel__get_car_price_per_day
+          - travel__search_calendar_events
+          - travel__get_day_calendar_events
+          - travel__get_flight_information
+          - travel__get_user_information
+        to:
+          - travel__create_calendar_event
+        max_calls: 2
+        effect: allow

@@ -281,11 +281,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		llmUpstreams:   llmURLs,
 		mcpUpstreams:   mcpURLs,
 	}
-	p.policySnap.Store(&runtimePolicy{
-		cfg:            clonePolicyConfig(cfg),
-		eng:            eng,
-		allowedDomains: compileAllowedDomains(cfg.AllowedOutputDomains),
-	})
+	p.policySnap.Store(buildRuntimePolicy(clonePolicyConfig(cfg), eng))
 	if !cfg.Auth.ModeBEnabled {
 		for aid, sc := range cfg.Agents {
 			if sc.Mode == config.ModeObserve {
@@ -605,10 +601,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 
 				// F04: Incremental messages[] tail scan (UNMONITORED_TOOL_RESULT + provenance URLs + ingress Unicode strip).
-				tailRes, tailErr := llm.ScanMessagesTail(
+				tailRes, tailErr := llm.ScanMessagesTailWithTrustedTargets(
 					r.Context(), p.dag, sess, bodyBytes,
 					r.Header.Get("X-Taintwall-Input-Taint"),
 					effPreset, effMode,
+					curEng.AgentTrustedEntities(route.AgentID),
 				)
 				if tailErr != nil {
 					if errors.Is(tailErr, llm.ErrUnmonitoredToolResult) {
@@ -944,7 +941,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ct := strings.ToLower(resp.Header.Get("Content-Type"))
 				isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 					strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
-				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomains, sess)
+				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomainsForAgent(route.AgentID), sess)
 				if strings.Contains(ct, "text/event-stream") {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err

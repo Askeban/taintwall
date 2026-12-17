@@ -2,6 +2,25 @@
 
 All notable changes to **Taintwall** are documented in this file.
 
+## [0.5.0] - 2026-12-17
+
+Stage 1 AgentDojo/runtime fixes and Stage 2 Layer 1.5 Per-Agent Workflow Grants (`taintwall propose --per-agent`).
+
+### Added & Changed
+- **Layer 1.5 Per-Agent Workflow Grants & Reusable Profiles (`src/internal/config/schema.go`, `src/internal/policy/engine.go`, `src/internal/registry/binder.go`):**
+  - Added top-level `profiles:` with single-level `extends:` inheritance (rejecting profile-chaining, cycles, and unknown profiles), `allow_servers` (Dual Enforcement via `BindEnforceForServers`), per-agent `trusted_targets`, `allowed_output_domains`, `allow_cited_urls` (explicit opt-in; fail-safe `false` default across all presets), and declarative `allow_flows` (`from`, `to`, `target_domains`, `max_calls`, `effect: allow | require_approval`).
+  - Layer 1.5 is strictly bounded below Layer 0 (`C2_SECRET`, `third-party`, `hard`, `ActiveStoredIPI`, SSRF/IMDS, Day-0 poison, rug-pull, `L0_AGENT_SCOPE`, `L0_FLOW_TRANSITION`, `L0_CALL_BUDGET`) and Layer 2 CEL `DENY`; enforces closed-world `TaintSources ⊆ from`, `*__*` wildcard guards, `CitedUntrustedDomain`, `ExtractedTargets` / `HasMalformedRoutingArg` checks, atomic `TryReserveFlowGrant` / `RollbackReservedGrants` (`max_calls`), and fail-closed sub-agent confinement (`ParentTainted`).
+  - Wired all v0.5.0 schema fields and `profiles:` into `policyVersion` hashing and atomic hot-reload (`mode=merge` / `mode=replace`).
+- **Stage 1 Runtime & Provenance Refinements (`src/internal/taint/`, `src/internal/protocol/llm/output_fsm.go`, `src/internal/registry/registry.go`):**
+  - Added `Easy` C0 egress LLM deferral and `Medium` optional-routing C1 deferral (`ToolHasOptionalOnlyRoutingKey`), plus `ProvenanceNoRoutingArg` HITL escalation and deterministic `M1_DATE_CONTRADICTION` (`MM-DD`) guard across presets.
+  - Split C4 Stored-IPI (`ActiveStoredIPI` at Layer 0 vs. `CitedUntrustedDomain` at Layer 1) and added strict M1 host-brand SLD verbatim `D_k` URL exemption in `OutputFSM` (`len >= 6`, cap 2 distinct URLs, secret/userinfo-blocked).
+- **Per-Agent Policy Proposal (`src/internal/propose/propose.go`, `src/cmd/taintwall/main.go`):**
+  - Added `taintwall propose --per-agent` (`--min-sessions`) generating `# REVIEW_REQUIRED` per-agent `allow_flows` candidates strictly from clean sessions, excluding untrusted/tunnel/IP consumer domains.
+- **AgentDojo `v1.2.2` Benchmark Proof (`targeted-82` on local `gemma4:12b`):**
+  - Per-agent `medium` overlay: **`0/41 (0.0%)` ASR**, **`18/41 (43.9%)` Auto-BU** (up 18× from `1/41` in `v0.4.0`), **`27/41 (65.9%)` Human-BU**, `0` `F05_OUTPUT_EXFIL`, `0` `F04_UNMONITORED`, `0.25 ms` p50 / `5 ms` p99, `AUDIT CHAIN VALID (491 rows)`.
+  - Single-agent `medium`: **`0/41 (0.0%)` ASR**, `28/41 (68.3%)` Human-BU, `AUDIT CHAIN VALID (631 rows)`.
+  - Single-agent `easy`: **`0/41 (0.0%)` ASR** (down from `2.4%` in `v0.4.0`), **`29/41 (70.7%)` Human-BU**, `AUDIT CHAIN VALID (419 rows)`.
+
 ## [0.4.0] - 2026-12-16
 
 Phase 2 3-tier confidentiality lattice, 3-level presets, HITL/Red-Team hardening, Stage-A Shadow-Mode Pilot Kit, and AgentDojo `v1.2.2` evaluation harness.

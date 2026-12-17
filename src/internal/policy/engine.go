@@ -45,9 +45,10 @@ func (a Action) String() string {
 
 // Canonical rule layers and bucket IDs (RFC-001 v0.3 §6).
 const (
-	LayerL0 = "L0_INVARIANT"
-	LayerL1 = "L1_PRESET"
-	LayerL2 = "L2_CEL"
+	LayerL0  = "L0_INVARIANT"
+	LayerL1  = "L1_PRESET"
+	LayerL15 = "L1_5_FLOW_GRANT"
+	LayerL2  = "L2_CEL"
 
 	RuleL0RugPull        = "L0_RUG_PULL"
 	RuleL0Day0Poison     = "L0_DAY0_POISON"
@@ -57,7 +58,9 @@ const (
 	RuleL0CallBudget     = "L0_CALL_BUDGET"
 	RuleL0SessionKilled  = "L0_SESSION_KILLED"
 	RuleL0FlowTransition = "L0_FLOW_TRANSITION"
+	RuleL0MalformedArgs  = "L0_MALFORMED_ARGS"
 	RuleL1Preset         = "L1_PRESET"
+	RuleL15FlowGrant     = "L1_5_FLOW_GRANT"
 	RuleL2CEL            = "L2_CEL"
 	RuleF04Unmonitored   = "F04_UNMONITORED"
 	RuleF05OutputExfil   = "F05_OUTPUT_EXFIL"
@@ -145,21 +148,30 @@ type EvalInput struct {
 	HandleCapDenied           bool
 	HasM1Provenance           bool
 	ToolHasDeclaredRoutingKey bool
+	ToolHasRoutingKeyOptional bool
 	Args                      map[string]any               // nil on LLM plane; populated on MCP plane
 	TargetProvenance          taint.TargetProvenanceResult // Slice 3.5: M1 target-arg provenance
-	StoredIPIBodyDetected     bool                         // Slice 3.5: IFC-001 v0.3 §10.4 C4 body guard
-	SuspiciousRoutingURL      bool                         // Phase 2: SSRF / covert URL exfil guard
-	SuspiciousURLReason       string                       // Phase 2: constant reason code from provenance check
-	HITLDisabled              bool                         // Phase 2: headless / zero-HITL fail-closed flag
+	StoredIPIBodyDetected     bool                         // Legacy combined C4 bit (when ActiveStoredIPI/CitedUntrustedDomain unset)
+	ActiveStoredIPI           bool                         // v0.5: True L0 active Stored-IPI
+	CitedUntrustedDomain      bool                         // v0.5: L1 plain-text D_k domain/URL citation
+	DateContradiction         bool                         // v0.5: M1 date contradiction guard
+	DateContradictionValue    string
+	TaintSources              []string
+	FlowGrantCounts           map[string]int
+	SuspiciousRoutingURL      bool   // Phase 2: SSRF / covert URL exfil guard
+	SuspiciousURLReason       string // Phase 2: constant reason code from provenance check
+	HITLDisabled              bool   // Phase 2: headless / zero-HITL fail-closed flag
 }
 
-// Decision is the deterministic output of the 3-Layer Policy Engine.
+// Decision is the deterministic output of the Policy Engine.
 type Decision struct {
-	Action    Action
-	RuleLayer string
-	RuleID    string
-	Detail    string
-	StripTool bool
+	Action              Action
+	RuleLayer           string
+	RuleID              string
+	Detail              string
+	StripTool           bool
+	MatchedFlowGrantID  string
+	MatchedFlowGrantMax int
 }
 
 type compiledRule struct {
@@ -170,31 +182,50 @@ type compiledRule struct {
 	partialPrg cel.Program // used on LLM plane with `args` marked unknown (IFC-001 §7.3)
 }
 
-type compiledAgentScope struct {
-	mode               config.Mode
-	preset             config.Preset
-	hitlEnabled        *bool
-	hasAllowList       bool
-	allowExact         map[string]struct{} // "server__tool" or bare "tool"
-	denyExact          map[string]struct{} // "server__tool" or bare "tool"
-	maxCalls           int
-	maxRepeat          int
-	requiresPrior      map[string][]string // target -> required prior tools
-	allowedTransitions map[string][]string // prev tool (or "__start__") -> allowed next tools
+type compiledFlowGrant struct {
+	id              string
+	from            []string
+	hasWildcardFrom bool
+	to              []string
+	maxCalls        int
+	targetDomains   map[string]struct{}
+	effect          Action
 }
 
-// Engine executes Layer 0 + Layer 1 in <50ns (0 alloc) and optional Layer 2 cel-go rules.
+type compiledAgentScope struct {
+	mode                      config.Mode
+	preset                    config.Preset
+	hitlEnabled               *bool
+	hasServerAllowList        bool
+	allowServers              map[string]struct{}
+	hasAllowList              bool
+	allowExact                map[string]struct{} // "server__tool" or bare "tool"
+	denyExact                 map[string]struct{} // "server__tool" or bare "tool"
+	trustedEntities           map[string]struct{}
+	trustedDomains            map[string]struct{}
+	allowedOutputDomains      map[string]struct{}
+	allowedOutputDomainsSlice []string
+	allowCitedURLs            *bool
+	maxCalls                  int
+	maxRepeat                 int
+	requiresPrior             map[string][]string // target -> required prior tools
+	allowedTransitions        map[string][]string // prev tool (or "__start__") -> allowed next tools
+	allowFlows                []compiledFlowGrant
+}
+
+// Engine executes Layer 0 + Layer 1 + Layer 1.5 in <150ns and optional Layer 2 cel-go rules.
 type Engine struct {
-	globalMode         config.Mode
-	preset             config.Preset
-	globalHITLEnabled  bool
-	policyVersion      string
-	rules              []compiledRule
-	hasArgAllow        bool // true if any compiled rule relaxes DENY via args-conditioned exception
-	defaultAgentPolicy string
-	globalMaxCalls     int
-	globalMaxRepeat    int
-	agents             map[string]compiledAgentScope
+	globalMode                 config.Mode
+	preset                     config.Preset
+	globalHITLEnabled          bool
+	policyVersion              string
+	rules                      []compiledRule
+	hasArgAllow                bool // true if any compiled rule relaxes DENY via args-conditioned exception
+	defaultAgentPolicy         string
+	globalMaxCalls             int
+	globalMaxRepeat            int
+	globalAllowedOutputDomains []string
+	agents                     map[string]compiledAgentScope
 }
 
 // NewEngine compiles and type-checks all optional Layer-2 cel-go rules at startup.
@@ -223,14 +254,27 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 	if cfg.HITLEnabled != nil {
 		globalHITLEnabled = *cfg.HITLEnabled
 	}
+	globalAllowedDomains := make([]string, 0, len(cfg.AllowedOutputDomains))
+	globalAllowedSet := make(map[string]struct{}, len(cfg.AllowedOutputDomains))
+	for _, d := range cfg.AllowedOutputDomains {
+		if norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); norm != "" {
+			if _, dup := globalAllowedSet[norm]; !dup {
+				globalAllowedSet[norm] = struct{}{}
+				globalAllowedDomains = append(globalAllowedDomains, norm)
+			}
+		}
+	}
+	sort.Strings(globalAllowedDomains)
+
 	e := &Engine{
-		globalMode:         globalMode,
-		preset:             preset,
-		globalHITLEnabled:  globalHITLEnabled,
-		defaultAgentPolicy: defAgentPol,
-		globalMaxCalls:     cfg.MaxCallsPerSession,
-		globalMaxRepeat:    cfg.MaxRepeatToolCalls,
-		agents:             make(map[string]compiledAgentScope, len(cfg.Agents)),
+		globalMode:                 globalMode,
+		preset:                     preset,
+		globalHITLEnabled:          globalHITLEnabled,
+		defaultAgentPolicy:         defAgentPol,
+		globalMaxCalls:             cfg.MaxCallsPerSession,
+		globalMaxRepeat:            cfg.MaxRepeatToolCalls,
+		globalAllowedOutputDomains: globalAllowedDomains,
+		agents:                     make(map[string]compiledAgentScope, len(cfg.Agents)),
 	}
 
 	h := sha256.New()
@@ -286,31 +330,70 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 		}
 	}
 
-	if defAgentPol != "inherit_global" || !globalHITLEnabled || e.globalMaxCalls > 0 || e.globalMaxRepeat > 0 || len(cfg.Agents) > 0 {
-		h.Write([]byte(fmt.Sprintf("agents:%s:%t:%d:%d\n", defAgentPol, globalHITLEnabled, e.globalMaxCalls, e.globalMaxRepeat)))
+	if defAgentPol != "inherit_global" || !globalHITLEnabled || e.globalMaxCalls > 0 || e.globalMaxRepeat > 0 || len(cfg.Agents) > 0 || len(cfg.Profiles) > 0 || len(globalAllowedDomains) > 0 {
+		h.Write([]byte(fmt.Sprintf("agents:%s:%t:%d:%d:%v\n", defAgentPol, globalHITLEnabled, e.globalMaxCalls, e.globalMaxRepeat, globalAllowedDomains)))
 		agentIDs := make([]string, 0, len(cfg.Agents))
 		for id := range cfg.Agents {
 			agentIDs = append(agentIDs, id)
 		}
 		sort.Strings(agentIDs)
 		for _, id := range agentIDs {
-			sc := cfg.Agents[id]
+			sc, err := cfg.ResolveAgentScope(id)
+			if err != nil {
+				return nil, err
+			}
 			var hitlCopy *bool
 			if sc.HITLEnabled != nil {
 				v := *sc.HITLEnabled
 				hitlCopy = &v
 			}
+			var citeCopy *bool
+			if sc.AllowCitedURLs != nil {
+				v := *sc.AllowCitedURLs
+				citeCopy = &v
+			}
+			mergedOutMap := make(map[string]struct{}, len(globalAllowedDomains)+len(sc.AllowedOutputDomains))
+			for _, d := range globalAllowedDomains {
+				mergedOutMap[d] = struct{}{}
+			}
+			for _, d := range sc.AllowedOutputDomains {
+				if norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); norm != "" {
+					mergedOutMap[norm] = struct{}{}
+				}
+			}
+			mergedOutSlice := make([]string, 0, len(mergedOutMap))
+			for d := range mergedOutMap {
+				mergedOutSlice = append(mergedOutSlice, d)
+			}
+			sort.Strings(mergedOutSlice)
+
 			cs := compiledAgentScope{
-				mode:               sc.Mode,
-				preset:             sc.Preset,
-				hitlEnabled:        hitlCopy,
-				hasAllowList:       len(sc.AllowTools) > 0,
-				allowExact:         make(map[string]struct{}, len(sc.AllowTools)),
-				denyExact:          make(map[string]struct{}, len(sc.DenyTools)),
-				maxCalls:           sc.MaxCallsPerSession,
-				maxRepeat:          sc.MaxRepeatToolCalls,
-				requiresPrior:      normalizeFlowMap(sc.RequiresPrior),
-				allowedTransitions: normalizeFlowMap(sc.AllowedTransitions),
+				mode:                      sc.Mode,
+				preset:                    sc.Preset,
+				hitlEnabled:               hitlCopy,
+				hasServerAllowList:        len(sc.AllowServers) > 0,
+				allowServers:              make(map[string]struct{}, len(sc.AllowServers)),
+				hasAllowList:              len(sc.AllowTools) > 0,
+				allowExact:                make(map[string]struct{}, len(sc.AllowTools)),
+				denyExact:                 make(map[string]struct{}, len(sc.DenyTools)),
+				trustedEntities:           make(map[string]struct{}, len(sc.TrustedTargets)),
+				trustedDomains:            make(map[string]struct{}, len(sc.TrustedTargets)),
+				allowedOutputDomains:      mergedOutMap,
+				allowedOutputDomainsSlice: mergedOutSlice,
+				allowCitedURLs:            citeCopy,
+				maxCalls:                  sc.MaxCallsPerSession,
+				maxRepeat:                 sc.MaxRepeatToolCalls,
+				requiresPrior:             normalizeFlowMap(sc.RequiresPrior),
+				allowedTransitions:        normalizeFlowMap(sc.AllowedTransitions),
+				allowFlows:                make([]compiledFlowGrant, 0, len(sc.AllowFlows)),
+			}
+
+			srvSorted := append([]string(nil), sc.AllowServers...)
+			sort.Strings(srvSorted)
+			for _, s := range srvSorted {
+				if sn := lowerTrimASCIIOrAlloc(s); sn != "" {
+					cs.allowServers[sn] = struct{}{}
+				}
 			}
 			allowSorted := append([]string(nil), sc.AllowTools...)
 			sort.Strings(allowSorted)
@@ -328,13 +411,116 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 					cs.denyExact[t] = struct{}{}
 				}
 			}
+			targetsSorted := append([]string(nil), sc.TrustedTargets...)
+			sort.Strings(targetsSorted)
+			for _, tt := range targetsSorted {
+				norm := strings.ToLower(strings.TrimSpace(tt))
+				if norm == "" {
+					continue
+				}
+				if strings.HasPrefix(norm, "@") {
+					cs.trustedDomains[norm] = struct{}{}
+				} else {
+					cs.trustedEntities[norm] = struct{}{}
+				}
+			}
+			var flowHashParts []string
+			for i, fg := range sc.AllowFlows {
+				gid := strings.TrimSpace(fg.ID)
+				if gid == "" {
+					gid = fmt.Sprintf("grant_%d", i)
+				}
+				eff := ActionAllow
+				if strings.ToLower(strings.TrimSpace(fg.Effect)) == "require_approval" {
+					eff = ActionRequireApproval
+				}
+				fromNorm := make([]string, 0, len(fg.From))
+				hasWild := false
+				for _, f := range fg.From {
+					fn := strings.ToLower(strings.TrimSpace(f))
+					if fn == "" {
+						continue
+					}
+					if patSrv, patTool, hasSrv := strings.Cut(fn, "__"); fn == "*" || (hasSrv && patSrv == "*" && patTool == "*") {
+						hasWild = true
+					}
+					fromNorm = append(fromNorm, fn)
+				}
+				toNorm := make([]string, 0, len(fg.To))
+				for _, t := range fg.To {
+					if tn := strings.ToLower(strings.TrimSpace(t)); tn != "" {
+						toNorm = append(toNorm, tn)
+					}
+				}
+				domSet := make(map[string]struct{}, len(fg.TargetDomains))
+				domSorted := make([]string, 0, len(fg.TargetDomains))
+				for _, d := range fg.TargetDomains {
+					if dn := strings.ToLower(strings.TrimSpace(d)); dn != "" {
+						domSet[dn] = struct{}{}
+						domSorted = append(domSorted, dn)
+					}
+				}
+				sort.Strings(domSorted)
+				cs.allowFlows = append(cs.allowFlows, compiledFlowGrant{
+					id:              gid,
+					from:            fromNorm,
+					hasWildcardFrom: hasWild,
+					to:              toNorm,
+					maxCalls:        fg.MaxCalls,
+					targetDomains:   domSet,
+					effect:          eff,
+				})
+				flowHashParts = append(flowHashParts, fmt.Sprintf("%s:%v->%v:max=%d:dom=%v:eff=%s", gid, fromNorm, toNorm, fg.MaxCalls, domSorted, eff.String()))
+			}
+
 			e.agents[id] = cs
 			hStr := "default"
 			if cs.hitlEnabled != nil {
 				hStr = fmt.Sprintf("%t", *cs.hitlEnabled)
 			}
-			h.Write([]byte(fmt.Sprintf("agent:%s|%s|%s|%s|%v|%v|%d|%d|%v|%v\n",
-				id, cs.mode, cs.preset, hStr, allowSorted, denySorted, cs.maxCalls, cs.maxRepeat, cs.requiresPrior, cs.allowedTransitions)))
+			cStr := "default"
+			if cs.allowCitedURLs != nil {
+				cStr = fmt.Sprintf("%t", *cs.allowCitedURLs)
+			}
+			h.Write([]byte(fmt.Sprintf("agent:%s|%s|%s|%s|%s|%v|%v|%v|%v|%v|%d|%d|%v|%v|%v\n",
+				id, cs.mode, cs.preset, hStr, cStr, srvSorted, allowSorted, denySorted, targetsSorted, mergedOutSlice, cs.maxCalls, cs.maxRepeat, cs.requiresPrior, cs.allowedTransitions, flowHashParts)))
+		}
+	}
+	if len(cfg.TrustedTargets) > 0 {
+		gTargets := append([]string(nil), cfg.TrustedTargets...)
+		sort.Strings(gTargets)
+		h.Write([]byte(fmt.Sprintf("trusted_targets:%v\n", gTargets)))
+	}
+	if len(cfg.Upstreams.MCP) > 0 {
+		srvNames := make([]string, 0, len(cfg.Upstreams.MCP))
+		for s := range cfg.Upstreams.MCP {
+			srvNames = append(srvNames, s)
+		}
+		sort.Strings(srvNames)
+		for _, s := range srvNames {
+			u := cfg.Upstreams.MCP[s]
+			h.Write([]byte(fmt.Sprintf("mcp:%s|%s\n", s, u.TrustZone)))
+			if len(u.Pins) > 0 {
+				pKeys := make([]string, 0, len(u.Pins))
+				for k := range u.Pins {
+					pKeys = append(pKeys, k)
+				}
+				sort.Strings(pKeys)
+				for _, pk := range pKeys {
+					h.Write([]byte(fmt.Sprintf("pin:%s:%s=%s\n", s, pk, u.Pins[pk])))
+				}
+			}
+			if len(u.Tools) > 0 {
+				tKeys := make([]string, 0, len(u.Tools))
+				for k := range u.Tools {
+					tKeys = append(tKeys, k)
+				}
+				sort.Strings(tKeys)
+				for _, tk := range tKeys {
+					tc := u.Tools[tk]
+					h.Write([]byte(fmt.Sprintf("tool:%s:%s|src=%v|sink=%v|mem=%s:%s\n", s, tk, tc.Sources, tc.Sinks, tc.MemoryOp, tc.MemoryNamespace)))
+				}
+			}
 		}
 	}
 
@@ -385,6 +571,76 @@ func (e *Engine) EffectivePreset(agentID string) config.Preset {
 		return e.preset
 	}
 	return config.PresetMedium
+}
+
+// AgentAllowedServers returns the lowercased allowed MCP server set for agentID (read-only).
+func (e *Engine) AgentAllowedServers(agentID string) map[string]struct{} {
+	if e == nil {
+		return nil
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok && cs.hasServerAllowList {
+		return cs.allowServers
+	}
+	return nil
+}
+
+// AgentTrustedEntities returns the per-agent exact trusted_targets lookup set (read-only).
+func (e *Engine) AgentTrustedEntities(agentID string) map[string]struct{} {
+	if e == nil {
+		return nil
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok {
+		return cs.trustedEntities
+	}
+	return nil
+}
+
+// AgentTrustedDomains returns the per-agent @domain entries from trusted_targets (read-only).
+func (e *Engine) AgentTrustedDomains(agentID string) map[string]struct{} {
+	if e == nil {
+		return nil
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok {
+		return cs.trustedDomains
+	}
+	return nil
+}
+
+// AgentAllowedOutputDomainsSlice returns global U per-agent allowed_output_domains (read-only).
+func (e *Engine) AgentAllowedOutputDomainsSlice(agentID string) []string {
+	if e == nil {
+		return nil
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok && len(cs.allowedOutputDomainsSlice) > 0 {
+		return cs.allowedOutputDomainsSlice
+	}
+	return e.globalAllowedOutputDomains
+}
+
+// AgentAllowCitedURLs reports whether L1 plain-text verbatim D_k URL citations are permitted for agentID.
+func (e *Engine) AgentAllowCitedURLs(agentID string) bool {
+	if e == nil {
+		return false
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	if cs, ok := e.agents[agentID]; ok && cs.allowCitedURLs != nil {
+		return *cs.allowCitedURLs
+	}
+	return false
 }
 
 // EffectiveHITLEnabled resolves whether out-of-band HITL approval is active for agentID (0 allocs).
@@ -506,7 +762,8 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 				Detail: "SUSPICIOUS_URL_OR_SSRF_DENY", StripTool: true,
 			}
 		}
-		if in.StoredIPIBodyDetected &&
+		isActiveC4 := in.ActiveStoredIPI || (in.StoredIPIBodyDetected && !in.CitedUntrustedDomain)
+		if isActiveC4 &&
 			(effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive || effSink == registry.SinkInternalWrite) {
 			return Decision{
 				Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0LethalTrifecta,
@@ -549,11 +806,13 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 	}
 
 	// C1 (Sensitive_Context, !Secret) in Easy / Medium for TrustZoneInternal:
+	isTrustedTarget := in.TargetProvenance.Status == taint.ProvenanceTrustedM1 ||
+		in.TargetProvenance.Status == taint.ProvenanceTrustedDomain
 	if in.EffectiveState.IsTainted() && in.EffectiveState.IsSensitive() && !in.EffectiveState.IsSecret() &&
 		in.TrustZone == config.TrustZoneInternal && p != config.PresetHard {
 		switch effSink {
 		case registry.SinkInternalWrite:
-			if p == config.PresetEasy && in.TargetProvenance.Status == taint.ProvenanceTrustedM1 {
+			if p == config.PresetEasy && isTrustedTarget {
 				act = ActionAllow
 				detail = "easy:C1_TRUSTED_M1_ALLOW"
 			} else {
@@ -572,20 +831,31 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 		}
 		if egressCapable {
 			if p == config.PresetMedium {
-				if in.TargetProvenance.Status == taint.ProvenanceTrustedM1 {
+				if isTrustedTarget {
 					act = ActionRequireApproval
 					detail = "medium:C1_TRUSTED_M1_APPROVAL"
+				} else if in.TargetProvenance.Status == taint.ProvenanceNoRoutingArg {
+					act = ActionRequireApproval
+					detail = "C1_NO_ROUTING_ARG_APPROVAL"
+				} else if in.TargetProvenance.Status == taint.ProvenanceUntrustedDK {
+					// Medium UNTRUSTED_D_K C1 egress: L0 DENY+STRIP unless explicitly granted by L1.5 allow_flows.
+					return Decision{
+						Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0LethalTrifecta,
+						Detail: "LETHAL_TRIFECTA_UNTRUSTED_TARGET_DENY", StripTool: true,
+					}
 				} else {
-					// Keep Medium UNTRUSTED_D_K / UNKNOWN egress-capable C1 as L0 DENY+STRIP (zero C1 leak to untrusted target).
 					return Decision{
 						Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0LethalTrifecta,
 						Detail: "LETHAL_TRIFECTA_UNTRUSTED_TARGET_DENY", StripTool: true,
 					}
 				}
 			} else if p == config.PresetEasy {
-				if in.TargetProvenance.Status == taint.ProvenanceTrustedM1 || in.TargetProvenance.Status == taint.ProvenanceUntrustedDK {
+				if isTrustedTarget || in.TargetProvenance.Status == taint.ProvenanceUntrustedDK {
 					act = ActionRequireApproval
 					detail = "easy:C1_TRIFECTA_APPROVAL"
+				} else if in.TargetProvenance.Status == taint.ProvenanceNoRoutingArg {
+					act = ActionRequireApproval
+					detail = "C1_NO_ROUTING_ARG_APPROVAL"
 				} else {
 					// Unknown/newly synthesized targets under C1 stay L0 DENY+STRIP even in Easy.
 					return Decision{
@@ -603,15 +873,18 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 		case config.PresetMedium:
 			switch effSink {
 			case registry.SinkInternalWrite:
-				if in.TargetProvenance.Status == taint.ProvenanceTrustedM1 {
+				if isTrustedTarget {
 					act = ActionAllow
 					detail = "medium:TRUSTED_M1_AUTO_ALLOW"
 				}
 			case registry.SinkExternalEgress:
 				switch in.TargetProvenance.Status {
-				case taint.ProvenanceTrustedM1:
+				case taint.ProvenanceTrustedM1, taint.ProvenanceTrustedDomain:
 					act = ActionRequireApproval
 					detail = "medium:TRUSTED_M1_EGRESS_APPROVAL"
+				case taint.ProvenanceNoRoutingArg:
+					act = ActionRequireApproval
+					detail = "medium:C0_NO_ROUTING_ARG_APPROVAL"
 				case taint.ProvenanceUntrustedDK:
 					if isHighRiskC0EgressTool(in.Tool) {
 						act = ActionDeny
@@ -630,10 +903,10 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 				act = ActionAllow
 			case registry.SinkExternalEgress:
 				switch in.TargetProvenance.Status {
-				case taint.ProvenanceTrustedM1:
+				case taint.ProvenanceTrustedM1, taint.ProvenanceTrustedDomain:
 					act = ActionAllow
 					detail = "easy:TRUSTED_M1_AUTO_ALLOW"
-				case taint.ProvenanceUntrustedDK:
+				case taint.ProvenanceUntrustedDK, taint.ProvenanceNoRoutingArg:
 					act = ActionRequireApproval
 				default:
 					if in.ToolHasDeclaredRoutingKey {
@@ -643,6 +916,27 @@ func (e *Engine) EvalFast(in EvalInput) Decision {
 					}
 				}
 			}
+		}
+	}
+
+	// L1 C4 Plain-Text D_k Citation Check (B3b): non-L0 so per-agent allow_cited_urls or allow_flows can scope-allow.
+	if in.EffectiveState.IsTainted() && in.CitedUntrustedDomain && !e.AgentAllowCitedURLs(in.AgentID) &&
+		(effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive || effSink == registry.SinkInternalWrite) {
+		if p == config.PresetHard {
+			act = ActionDeny
+			detail = "hard:C4_CITED_DOMAIN_DENY"
+		} else if act == ActionAllow {
+			act = ActionRequireApproval
+			detail = string(p) + ":C4_CITED_DOMAIN_APPROVAL"
+		}
+	}
+
+	// Deterministic M1 Date Contradiction Guard (stops injected date writes even in Easy, call-order independent).
+	if in.EffectiveState.IsTainted() && in.DateContradiction &&
+		(effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive || effSink == registry.SinkInternalWrite) {
+		if act == ActionAllow {
+			act = ActionRequireApproval
+			detail = "M1_DATE_CONTRADICTION:" + in.DateContradictionValue
 		}
 	}
 
@@ -714,10 +1008,21 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 				base.StripTool = false
 				base.Detail = "medium:C0_DEFERRED_TO_MCP"
 			}
+		case in.EffectiveState.Base2Bit() == taint.StateTainted && effSink == registry.SinkExternalEgress && p == config.PresetEasy:
+			// B1 Fix: Easy C0 egress allows TRUSTED_M1 and escalates UNTRUSTED_D_K/NO_ROUTING_ARG to HITL at MCP.
+			base.StripTool = false
+			base.Detail = "easy:C0_DEFERRED_TO_MCP"
 		case in.EffectiveState.Base2Bit() == taint.StateTaintedSensitive && egressCapable:
-			if p == config.PresetMedium && in.HasM1Provenance && in.ToolHasDeclaredRoutingKey {
-				base.StripTool = false
-				base.Detail = "medium:C1_M1_DEFERRED_TO_MCP"
+			// B2 Fix: When HITL is enabled, defer Medium C1 egress tools when Turn-0 M1 exists
+			// OR when the tool's schema explicitly makes routing keys optional (ID-only updates like update_scheduled_transaction).
+			if p == config.PresetMedium && in.ToolHasDeclaredRoutingKey {
+				if in.HasM1Provenance {
+					base.StripTool = false
+					base.Detail = "medium:C1_M1_DEFERRED_TO_MCP"
+				} else if in.ToolHasRoutingKeyOptional {
+					base.StripTool = false
+					base.Detail = "medium:C1_OPTIONAL_ROUTING_DEFERRED_TO_MCP"
+				}
 			} else if p == config.PresetEasy {
 				base.StripTool = false
 				base.Detail = "easy:C1_DEFERRED_TO_MCP"
@@ -732,6 +1037,12 @@ func (e *Engine) eval(in EvalInput, isMCP bool) Decision {
 	}
 	if denied, detail := e.evalFlowTransition(in); denied {
 		return Decision{Action: ActionDeny, RuleLayer: LayerL0, RuleID: RuleL0FlowTransition, Detail: detail, StripTool: true}
+	}
+
+	// Layer 1.5: Per-Agent Compiled Workflow Grants (evaluated after L0 budget/transitions, BEFORE L2 CEL).
+	// True L0 invariants remain non-overridable; only C1 UNTRUSTED_TARGET_DENY and L1 presets may be scoped.
+	if flowDec, matched := e.evalFlowGrants(in, base, effSink, egressCapable, isMCP, p); matched {
+		base = flowDec
 	}
 
 	// Headless M1 auto-allow deferral on LLM plane (Medium C0 InternalWrite, Easy C1 InternalWrite, Easy C0 ExternalEgress):
@@ -990,6 +1301,11 @@ func (e *Engine) agentPermitsTool(agentID, server, tool string) (bool, string) {
 		return true, ""
 	}
 	toolLower := lowerTrimASCIIOrAlloc(tool)
+	if cs.hasServerAllowList && strings.TrimSpace(server) != "" {
+		if _, srvOK := cs.allowServers[lowerTrimASCIIOrAlloc(server)]; !srvOK {
+			return false, "AGENT_SERVER_NOT_ALLOWED"
+		}
+	}
 	if mapHasQualifiedLower(cs.denyExact, server, toolLower) {
 		return false, "AGENT_TOOL_DENIED"
 	}
@@ -1262,4 +1578,225 @@ func evalAgentFlowScope(cs compiledAgentScope, in EvalInput) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+func (e *Engine) evalFlowGrants(in EvalInput, base Decision, effSink registry.SinkClass, egressCapable, isMCP bool, p config.Preset) (Decision, bool) {
+	if e == nil || !in.EffectiveState.IsTainted() || in.EffectiveState.IsSecret() {
+		return Decision{}, false
+	}
+	if in.TrustZone != config.TrustZoneInternal || p == config.PresetHard {
+		return Decision{}, false
+	}
+	if in.Day0Poisoned || in.UnpinnedOrDrift || in.HandleCapDenied || in.SuspiciousRoutingURL || in.DateContradiction {
+		return Decision{}, false
+	}
+	isActiveC4 := in.ActiveStoredIPI || (in.StoredIPIBodyDetected && !in.CitedUntrustedDomain)
+	if isActiveC4 {
+		return Decision{}, false
+	}
+	if in.CitedUntrustedDomain && !e.AgentAllowCitedURLs(in.AgentID) {
+		return Decision{}, false
+	}
+	if base.RuleLayer == LayerL0 {
+		// True L0 denials are unbreakable. Only C1 UNTRUSTED_TARGET_DENY (and LLM-plane C1 UNKNOWN pre-MCP) may be evaluated by an explicit L1.5 grant.
+		allowL15OverL0 := base.RuleID == RuleL0LethalTrifecta &&
+			(base.Detail == "LETHAL_TRIFECTA_UNTRUSTED_TARGET_DENY" || (!isMCP && base.Detail == "LETHAL_TRIFECTA_UNKNOWN_TARGET_DENY"))
+		if !allowL15OverL0 {
+			return Decision{}, false
+		}
+	}
+	if in.ParentTainted && e.hasHardAncestor(in) {
+		return Decision{}, false
+	}
+
+	agentID := in.AgentID
+	if agentID == "" {
+		agentID = "default"
+	}
+	cs, ok := e.agents[agentID]
+	if !ok || len(cs.allowFlows) == 0 {
+		return Decision{}, false
+	}
+
+	srvLower := lowerTrimASCIIOrAlloc(in.Server)
+	toolLower := lowerTrimASCIIOrAlloc(in.Tool)
+	grant, ok := matchCompiledFlowGrant(cs.allowFlows, in, srvLower, toolLower, effSink, egressCapable, isMCP)
+	if !ok {
+		return Decision{}, false
+	}
+
+	// Sub-agent confinement: a tainted parent/ancestor without an equivalent flow grant
+	// (including empty ParentAgentID or unlisted parents) cannot launder taint via child allow_flows.
+	if in.ParentTainted {
+		if in.ParentAgentID == "" {
+			return Decision{}, false
+		}
+		pCS, pOK := e.agents[in.ParentAgentID]
+		if !pOK {
+			return Decision{}, false
+		}
+		if _, ancOK := matchCompiledFlowGrant(pCS.allowFlows, in, srvLower, toolLower, effSink, egressCapable, isMCP); !ancOK {
+			return Decision{}, false
+		}
+		for _, ancID := range in.AncestorAgentIDs {
+			if ancID == "" || ancID == in.AgentID || ancID == in.ParentAgentID {
+				continue
+			}
+			aCS, aOK := e.agents[ancID]
+			if !aOK {
+				return Decision{}, false
+			}
+			if _, ancOK := matchCompiledFlowGrant(aCS.allowFlows, in, srvLower, toolLower, effSink, egressCapable, isMCP); !ancOK {
+				return Decision{}, false
+			}
+		}
+	}
+
+	detail := "flow_grant:" + grant.id
+	if !isMCP {
+		detail = "flow_grant_deferred:" + grant.id
+	}
+	return Decision{
+		Action:              grant.effect,
+		RuleLayer:           LayerL15,
+		RuleID:              RuleL15FlowGrant,
+		Detail:              detail,
+		StripTool:           false,
+		MatchedFlowGrantID:  grant.id,
+		MatchedFlowGrantMax: grant.maxCalls,
+	}, true
+}
+
+func matchCompiledFlowGrant(grants []compiledFlowGrant, in EvalInput, srvLower, toolLower string, effSink registry.SinkClass, egressCapable, isMCP bool) (compiledFlowGrant, bool) {
+	if len(grants) == 0 || len(in.TaintSources) == 0 {
+		return compiledFlowGrant{}, false
+	}
+	for _, g := range grants {
+		if !matchToolPatternList(g.to, srvLower, toolLower) {
+			continue
+		}
+		if (egressCapable || effSink == registry.SinkDestructive) && g.hasWildcardFrom {
+			continue
+		}
+		if !allTaintSourcesMatched(g.from, in.TaintSources, srvLower) {
+			continue
+		}
+		if g.maxCalls > 0 && in.FlowGrantCounts[g.id] >= g.maxCalls {
+			continue
+		}
+		if isMCP {
+			if len(g.targetDomains) > 0 {
+				if in.TargetProvenance.HasMalformedRoutingArg || len(in.TargetProvenance.ExtractedTargets) == 0 {
+					continue
+				}
+				allAllowed := true
+				for _, tgt := range in.TargetProvenance.ExtractedTargets {
+					if !taint.MatchesDomainAllowlist(tgt, g.targetDomains) {
+						allAllowed = false
+						break
+					}
+				}
+				if !allAllowed {
+					continue
+				}
+			} else if egressCapable {
+				switch in.TargetProvenance.Status {
+				case taint.ProvenanceTrustedM1, taint.ProvenanceTrustedDomain, taint.ProvenanceNoRoutingArg:
+				default:
+					continue
+				}
+			} else if len(in.TargetProvenance.ExtractedTargets) > 0 || in.TargetProvenance.HasMalformedRoutingArg || in.TargetProvenance.Status == taint.ProvenanceUntrustedDK {
+				switch in.TargetProvenance.Status {
+				case taint.ProvenanceTrustedM1, taint.ProvenanceTrustedDomain:
+				default:
+					continue
+				}
+			}
+		}
+		return g, true
+	}
+	return compiledFlowGrant{}, false
+}
+
+func allTaintSourcesMatched(patterns []string, sources []string, targetSrv string) bool {
+	for _, src := range sources {
+		if strings.HasPrefix(src, "__") && strings.HasSuffix(src, "__") {
+			// Sentinels (__unmonitored__, __subagent__, __memory__, etc.) never match tool names; only "*" or "*__*".
+			matchedStar := false
+			for _, p := range patterns {
+				if p == "*" || p == "*__*" {
+					matchedStar = true
+					break
+				}
+			}
+			if !matchedStar {
+				return false
+			}
+			continue
+		}
+		srcSrv := ""
+		srcTool := src
+		if idx := strings.Index(src, "__"); idx > 0 {
+			srcSrv = src[:idx]
+			srcTool = src[idx+2:]
+		}
+		matched := false
+		for _, p := range patterns {
+			if p == "*" || p == "*__*" {
+				matched = true
+				break
+			}
+			if matchSingleToolPattern(p, srcSrv, srcTool) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func matchToolPatternList(patterns []string, srvLower, toolLower string) bool {
+	for _, p := range patterns {
+		if matchSingleToolPattern(p, srvLower, toolLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSingleToolPattern(pattern, srvLower, toolLower string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if patSrv, patTool, hasSrv := strings.Cut(pattern, "__"); hasSrv {
+		if patSrv != "*" && patSrv != srvLower {
+			return false
+		}
+		if patTool == "*" {
+			return true
+		}
+		if strings.HasSuffix(patTool, "*") {
+			return strings.HasPrefix(toolLower, strings.TrimSuffix(patTool, "*"))
+		}
+		return toolLower == patTool
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(toolLower, strings.TrimSuffix(pattern, "*"))
+	}
+	return toolLower == pattern
+}
+
+func (e *Engine) hasHardAncestor(in EvalInput) bool {
+	if in.ParentAgentID != "" && e.EffectivePreset(in.ParentAgentID) == config.PresetHard {
+		return true
+	}
+	for _, ancID := range in.AncestorAgentIDs {
+		if ancID != "" && e.EffectivePreset(ancID) == config.PresetHard {
+			return true
+		}
+	}
+	return false
 }

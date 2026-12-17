@@ -47,6 +47,21 @@ func ScanMessagesTail(
 	preset config.Preset,
 	mode config.Mode,
 ) (TailScanResult, error) {
+	return ScanMessagesTailWithTrustedTargets(ctx, dag, sess, body, inputTaintHeader, preset, mode, nil)
+}
+
+// ScanMessagesTailWithTrustedTargets performs an F04 incremental byte-span scan over ONLY newly
+// appended elements of the top-level "messages" array, merging global + per-agent trusted_targets for M1.
+func ScanMessagesTailWithTrustedTargets(
+	ctx context.Context,
+	dag *taint.DAG,
+	sess *taint.Session,
+	body []byte,
+	inputTaintHeader string,
+	preset config.Preset,
+	mode config.Mode,
+	extraTrusted map[string]struct{},
+) (TailScanResult, error) {
 	var res TailScanResult
 
 	// Honor optional X-Taintwall-Input-Taint: untrusted|sensitive header for app-side RAG.
@@ -79,7 +94,7 @@ func ScanMessagesTail(
 		}
 	}
 	if len(sysSpan) > 0 && sess != nil && sess.State() == taint.StateClean {
-		inspectUserOrSystemText(ctx, dag, sess, "system", extractTextContent(sysSpan), &res)
+		inspectUserOrSystemText(ctx, dag, sess, "system", extractTextContent(sysSpan), extraTrusted, &res)
 	}
 	if len(msgSpan) == 0 {
 		return res, nil
@@ -111,7 +126,7 @@ func ScanMessagesTail(
 	for i := startIdx; i < len(elems); i++ {
 		elemBytes := msgSpan[elems[i][0]:elems[i][1]]
 		res.ScannedMessages++
-		if err := inspectMessageElement(ctx, dag, sess, elemBytes, preset, mode, &res); err != nil {
+		if err := inspectMessageElement(ctx, dag, sess, elemBytes, preset, mode, extraTrusted, &res); err != nil {
 			return res, err
 		}
 	}
@@ -139,6 +154,7 @@ func inspectMessageElement(
 	elem []byte,
 	preset config.Preset,
 	mode config.Mode,
+	extraTrusted map[string]struct{},
 	res *TailScanResult,
 ) error {
 	var msg struct {
@@ -219,7 +235,7 @@ func inspectMessageElement(
 				if rawTxt, ok := blk["text"]; ok {
 					_ = json.Unmarshal(rawTxt, &text)
 				}
-				inspectUserOrSystemText(ctx, dag, sess, msg.Role, text, res)
+				inspectUserOrSystemText(ctx, dag, sess, msg.Role, text, extraTrusted, res)
 			}
 		}
 		return nil
@@ -227,7 +243,7 @@ func inspectMessageElement(
 
 	// Plain string content for user / system / developer messages.
 	if msg.Role == "user" || msg.Role == "system" || msg.Role == "developer" {
-		inspectUserOrSystemText(ctx, dag, sess, msg.Role, extractTextContent(msg.Content), res)
+		inspectUserOrSystemText(ctx, dag, sess, msg.Role, extractTextContent(msg.Content), extraTrusted, res)
 	}
 	return nil
 }
@@ -271,7 +287,7 @@ func handleToolResult(
 	return nil
 }
 
-func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Session, role, text string, res *TailScanResult) {
+func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Session, role, text string, extraTrusted map[string]struct{}, res *TailScanResult) {
 	if text == "" || sess == nil {
 		return
 	}
@@ -285,6 +301,16 @@ func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Se
 		var trustedTargets map[string]struct{}
 		if dag != nil {
 			trustedTargets = dag.TrustedTargets()
+		}
+		if len(extraTrusted) > 0 {
+			merged := make(map[string]struct{}, len(trustedTargets)+len(extraTrusted))
+			for k := range trustedTargets {
+				merged[k] = struct{}{}
+			}
+			for k := range extraTrusted {
+				merged[k] = struct{}{}
+			}
+			trustedTargets = merged
 		}
 		sess.RecordM1Provenance(cleaned, trustedTargets)
 	}

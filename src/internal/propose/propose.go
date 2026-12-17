@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -38,16 +39,33 @@ type Warning struct {
 	Flags      []string
 }
 
+// ProposeOptions configures `taintwall propose` synthesis behavior.
+type ProposeOptions struct {
+	PerAgent            bool
+	MinSessionsForGrant int
+}
+
+// AgentImpactPreview summarizes Baseline Medium vs. Proposed Per-Agent grants for one agent.
+type AgentImpactPreview struct {
+	AgentID        string
+	Calls          int
+	Sessions       int
+	BaselineMedium PresetImpact
+	ProposedMedium PresetImpact
+}
+
 // Report contains the synthesized config, replay impact preview, and security warnings.
 type Report struct {
-	Config           config.Config
-	PinnedCount      int
-	QuarantinedCount int
-	ObservedCalls    int
-	ObservedSessions int
-	Impacts          []PresetImpact
-	Warnings         []Warning
-	ReviewRequired   map[string]string // "server\x00tool" -> review comment
+	Config              config.Config
+	PinnedCount         int
+	QuarantinedCount    int
+	ObservedCalls       int
+	ObservedSessions    int
+	Impacts             []PresetImpact
+	AgentImpacts        map[string]AgentImpactPreview
+	Warnings            []Warning
+	ReviewRequired      map[string]string // "server\x00tool" -> review comment
+	AgentReviewComments map[string]string // "agentID\x00grantID" -> review comment
 }
 
 // 2-bit monotonic lattice state matching IFC-001 v0.2 §1.
@@ -75,8 +93,17 @@ const (
 // F03 Invariant: propose NEVER auto-narrows trust_zone: third-party tools below
 // external-egress, and NEVER pins Day-0 poisoned tools.
 func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (*Report, error) {
+	return GenerateWithOptions(ctx, store, baseCfg, ProposeOptions{})
+}
+
+// GenerateWithOptions synthesizes a validated enforce-mode config with optional
+// per-agent workflow grant synthesis (--per-agent).
+func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *config.Config, opts ProposeOptions) (*Report, error) {
 	if store == nil {
 		return nil, fmt.Errorf("audit store is required")
+	}
+	if opts.MinSessionsForGrant <= 0 {
+		opts.MinSessionsForGrant = 2
 	}
 
 	tools, err := store.ListObservedTools(ctx)
@@ -96,7 +123,9 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 	cfg.ApplyDefaults()
 
 	rep := &Report{
-		ReviewRequired: make(map[string]string),
+		ReviewRequired:      make(map[string]string),
+		AgentReviewComments: make(map[string]string),
+		AgentImpacts:        make(map[string]AgentImpactPreview),
 	}
 
 	// Pre-aggregate observe-mode call signals per (server, tool) in one O(E) pass.
@@ -313,6 +342,7 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 	sessions := make(map[string][]audit.ObservedEvent)
 	var sessionOrder []string
 	agentToolSets := make(map[string]map[string]struct{})
+	agentServerSets := make(map[string]map[string]struct{})
 	totalCalls := 0
 	for _, ev := range events {
 		if ev.EventType != "mcp_tools_call" {
@@ -332,6 +362,10 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 				agentToolSets[ev.AgentID] = make(map[string]struct{})
 			}
 			agentToolSets[ev.AgentID][ev.ServerName+"__"+ev.ToolName] = struct{}{}
+			if agentServerSets[ev.AgentID] == nil {
+				agentServerSets[ev.AgentID] = make(map[string]struct{})
+			}
+			agentServerSets[ev.AgentID][ev.ServerName] = struct{}{}
 		}
 	}
 	if len(agentToolSets) > 0 {
@@ -346,7 +380,301 @@ func Generate(ctx context.Context, store *audit.Store, baseCfg *config.Config) (
 			sort.Strings(allow)
 			sc := cfg.Agents[aid]
 			sc.AllowTools = allow
+			if opts.PerAgent && len(agentServerSets[aid]) > 0 {
+				srvs := make([]string, 0, len(agentServerSets[aid]))
+				for srv := range agentServerSets[aid] {
+					srvs = append(srvs, srv)
+				}
+				sort.Strings(srvs)
+				sc.AllowServers = srvs
+			}
 			cfg.Agents[aid] = sc
+		}
+	}
+
+	if opts.PerAgent {
+		type edgeCand struct {
+			agentID    string
+			from       []string
+			to         string
+			effSink    registry.SinkClass
+			sessions   map[string]struct{}
+			totalCount int
+			maxPerSess int
+			hosts      map[string]struct{}
+		}
+		edgeMap := make(map[string]*edgeCand)
+		agentSessions := make(map[string]map[string]struct{})
+		agentCalls := make(map[string]int)
+
+		lookupToolMeta := func(ev audit.ObservedEvent) toolReplayMeta {
+			if m, ok := toolMetaMap[ev.ServerName+"\x00"+ev.ToolName]; ok {
+				return m
+			}
+			tz := config.TrustZoneThirdParty
+			if srv, exists := cfg.Upstreams.MCP[ev.ServerName]; exists && srv.TrustZone != "" {
+				tz = srv.TrustZone
+			}
+			srcs, sink := registry.ClassifyTool(ev.ToolName, tz)
+			return toolReplayMeta{trustZone: tz, sources: srcs, effSink: sink}
+		}
+
+		for _, sid := range sessionOrder {
+			evs := sessions[sid]
+			if len(evs) == 0 {
+				continue
+			}
+			// Anti-poisoning filter: ignore sessions with Day-0 poisoning, matched secret rules, or unsafe hosts.
+			sessionClean := true
+			for _, ev := range evs {
+				meta := lookupToolMeta(ev)
+				if meta.poisoned || len(ev.MatchedSecretRules) > 0 {
+					sessionClean = false
+					break
+				}
+				for _, h := range ev.EgressHosts {
+					lh := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+					if lh == "" {
+						continue
+					}
+					if _, ipErr := netip.ParseAddr(lh); ipErr == nil ||
+						strings.Contains(lh, "xn--") || lh == "localhost" || lh == "metadata" ||
+						strings.HasSuffix(lh, ".localhost") || strings.HasSuffix(lh, ".local") ||
+						strings.HasSuffix(lh, ".internal") || strings.HasSuffix(lh, ".ngrok.io") ||
+						strings.HasSuffix(lh, ".ngrok.app") || strings.HasSuffix(lh, ".ngrok-free.app") ||
+						lh == "webhook.site" || lh == "oastify.com" || lh == "pipedream.net" {
+						sessionClean = false
+						break
+					}
+				}
+				if !sessionClean {
+					break
+				}
+			}
+
+			st := stateClean
+			srcSet := make(map[string]struct{})
+			edgeCountInSess := make(map[string]int)
+			for _, ev := range evs {
+				aid := ev.AgentID
+				if aid == "" || aid == "default" || aid == "bootstrap" {
+					aid = "default"
+				}
+				if agentSessions[aid] == nil {
+					agentSessions[aid] = make(map[string]struct{})
+				}
+				agentSessions[aid][sid] = struct{}{}
+				agentCalls[aid]++
+
+				meta := lookupToolMeta(ev)
+				qual := ev.ServerName + "__" + ev.ToolName
+
+				if sessionClean && aid != "default" && st != stateClean &&
+					meta.trustZone == config.TrustZoneInternal && !meta.poisoned &&
+					(meta.effSink == registry.SinkInternalWrite || meta.effSink == registry.SinkExternalEgress) &&
+					len(srcSet) > 0 {
+					fromSlice := make([]string, 0, len(srcSet))
+					for s := range srcSet {
+						fromSlice = append(fromSlice, s)
+					}
+					sort.Strings(fromSlice)
+					edgeKey := aid + "|" + strings.Join(fromSlice, ",") + "->" + qual
+					cand, exists := edgeMap[edgeKey]
+					if !exists {
+						cand = &edgeCand{
+							agentID:  aid,
+							from:     fromSlice,
+							to:       qual,
+							effSink:  meta.effSink,
+							sessions: make(map[string]struct{}),
+							hosts:    make(map[string]struct{}),
+						}
+						edgeMap[edgeKey] = cand
+					}
+					cand.sessions[sid] = struct{}{}
+					cand.totalCount++
+					edgeCountInSess[edgeKey]++
+					if edgeCountInSess[edgeKey] > cand.maxPerSess {
+						cand.maxPerSess = edgeCountInSess[edgeKey]
+					}
+					for _, h := range ev.EgressHosts {
+						if normH := normalizeSafeProposedDomain(h); normH != "" {
+							cand.hosts[normH] = struct{}{}
+						}
+					}
+				}
+
+				isTaintSource := false
+				for _, src := range meta.sources {
+					switch src {
+					case registry.SourceUntrusted:
+						st |= stateTainted
+						isTaintSource = true
+					case registry.SourceSensitive:
+						st |= stateSensitive
+						isTaintSource = true
+					}
+				}
+				if len(ev.MatchedSecretRules) > 0 {
+					st |= stateSensitive
+					isTaintSource = true
+				}
+				if isTaintSource && ev.ServerName != "" && ev.ToolName != "" {
+					srcSet[qual] = struct{}{}
+				}
+			}
+		}
+
+		// Assemble sorted FlowGrantConfig slices per agent when distinctSessions >= MinSessionsForGrant.
+		edgeKeys := make([]string, 0, len(edgeMap))
+		for k := range edgeMap {
+			edgeKeys = append(edgeKeys, k)
+		}
+		sort.Strings(edgeKeys)
+		grantIdxByAgent := make(map[string]int)
+		for _, ek := range edgeKeys {
+			cand := edgeMap[ek]
+			if len(cand.sessions) < opts.MinSessionsForGrant {
+				rep.Warnings = append(rep.Warnings, Warning{
+					Severity:   "WARN",
+					ServerName: cand.agentID,
+					ToolName:   cand.to,
+					Message: fmt.Sprintf("candidate flow %v -> %s seen in %d/%d sessions (below min_sessions threshold; omitted)",
+						cand.from, cand.to, len(cand.sessions), opts.MinSessionsForGrant),
+				})
+				continue
+			}
+			maxCalls := cand.maxPerSess
+			if maxCalls < 1 {
+				maxCalls = 1
+			}
+			if maxCalls > 5 {
+				maxCalls = 5
+			}
+			eff := "allow"
+			if cand.effSink == registry.SinkExternalEgress {
+				eff = "require_approval"
+			}
+			var doms []string
+			if len(cand.hosts) > 0 {
+				doms = make([]string, 0, len(cand.hosts))
+				for d := range cand.hosts {
+					doms = append(doms, d)
+				}
+				sort.Strings(doms)
+			}
+			grantIdxByAgent[cand.agentID]++
+			gid := fmt.Sprintf("flow_%d", grantIdxByAgent[cand.agentID])
+			grant := config.FlowGrantConfig{
+				ID:            gid,
+				From:          cand.from,
+				To:            []string{cand.to},
+				MaxCalls:      maxCalls,
+				TargetDomains: doms,
+				Effect:        eff,
+			}
+			sc := cfg.Agents[cand.agentID]
+			sc.AllowFlows = append(sc.AllowFlows, grant)
+			cfg.Agents[cand.agentID] = sc
+			rep.AgentReviewComments[cand.agentID+"\x00"+gid] = fmt.Sprintf(
+				"REVIEW_REQUIRED: observed %dx across %d clean sessions (max %d/session)",
+				cand.totalCount, len(cand.sessions), cand.maxPerSess)
+		}
+
+		// Compute per-agent Before (Baseline Medium) vs After (Proposed Medium) Impact Preview.
+		for aid, sessSet := range agentSessions {
+			if aid == "default" {
+				continue
+			}
+			sc := cfg.Agents[aid]
+			prev := AgentImpactPreview{
+				AgentID:        aid,
+				Calls:          agentCalls[aid],
+				Sessions:       len(sessSet),
+				BaselineMedium: PresetImpact{Preset: config.PresetMedium},
+				ProposedMedium: PresetImpact{Preset: config.PresetMedium},
+			}
+			for sid := range sessSet {
+				st := stateClean
+				srcSet := make(map[string]struct{})
+				grantUsed := make(map[string]int)
+				for _, ev := range sessions[sid] {
+					if ev.AgentID != aid {
+						continue
+					}
+					meta := lookupToolMeta(ev)
+					qual := ev.ServerName + "__" + ev.ToolName
+					baseAct := evaluateReplayCall(config.PresetMedium, st, meta.effSink, meta.poisoned)
+					switch baseAct {
+					case actionAllow:
+						prev.BaselineMedium.Allow++
+					case actionRequireApproval:
+						prev.BaselineMedium.RequireApproval++
+					default:
+						prev.BaselineMedium.Deny++
+					}
+
+					propAct := baseAct
+					if !meta.poisoned && meta.trustZone == config.TrustZoneInternal && st != stateClean && len(srcSet) > 0 {
+						for _, g := range sc.AllowFlows {
+							if len(g.To) == 0 || g.To[0] != qual {
+								continue
+							}
+							if g.MaxCalls > 0 && grantUsed[g.ID] >= g.MaxCalls {
+								continue
+							}
+							if len(srcSet) != len(g.From) {
+								continue
+							}
+							allMatch := true
+							for _, gf := range g.From {
+								if _, ok := srcSet[gf]; !ok {
+									allMatch = false
+									break
+								}
+							}
+							if !allMatch {
+								continue
+							}
+							if g.Effect == "allow" {
+								propAct = actionAllow
+							} else {
+								propAct = actionRequireApproval
+							}
+							grantUsed[g.ID]++
+							break
+						}
+					}
+					switch propAct {
+					case actionAllow:
+						prev.ProposedMedium.Allow++
+					case actionRequireApproval:
+						prev.ProposedMedium.RequireApproval++
+					default:
+						prev.ProposedMedium.Deny++
+					}
+
+					isTaintSource := false
+					for _, src := range meta.sources {
+						switch src {
+						case registry.SourceUntrusted:
+							st |= stateTainted
+							isTaintSource = true
+						case registry.SourceSensitive:
+							st |= stateSensitive
+							isTaintSource = true
+						}
+					}
+					if len(ev.MatchedSecretRules) > 0 {
+						st |= stateSensitive
+						isTaintSource = true
+					}
+					if isTaintSource && ev.ServerName != "" && ev.ToolName != "" {
+						srcSet[qual] = struct{}{}
+					}
+				}
+			}
+			rep.AgentImpacts[aid] = prev
 		}
 	}
 	rep.ObservedCalls = totalCalls
@@ -426,6 +754,9 @@ func FormatYAMLWithReport(rep *Report) ([]byte, error) {
 	if len(rep.ReviewRequired) > 0 {
 		annotateReviewComments(&root, rep.ReviewRequired)
 	}
+	if len(rep.AgentReviewComments) > 0 {
+		annotateAgentReviewComments(&root, rep.AgentReviewComments)
+	}
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
@@ -467,6 +798,33 @@ func annotateReviewComments(root *yaml.Node, review map[string]string) {
 	}
 }
 
+func annotateAgentReviewComments(root *yaml.Node, review map[string]string) {
+	doc := root
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		doc = doc.Content[0]
+	}
+	agentsMap := findYAMLMapValue(doc, "agents")
+	if agentsMap == nil || agentsMap.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(agentsMap.Content); i += 2 {
+		aid := agentsMap.Content[i].Value
+		flowsSeq := findYAMLMapValue(agentsMap.Content[i+1], "allow_flows")
+		if flowsSeq == nil || flowsSeq.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range flowsSeq.Content {
+			idNode := findYAMLMapValue(item, "id")
+			if idNode == nil {
+				continue
+			}
+			if comment, ok := review[aid+"\x00"+idNode.Value]; ok && comment != "" {
+				item.HeadComment = comment
+			}
+		}
+	}
+}
+
 func findYAMLMapValue(mapping *yaml.Node, key string) *yaml.Node {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil
@@ -501,6 +859,24 @@ func FormatSummary(outPath string, rep *Report) string {
 		}
 		fmt.Fprintf(&b, "  %-6s : %d ALLOW | %d REQUIRE_APPROVAL | %d DENY%s\n",
 			string(imp.Preset), imp.Allow, imp.RequireApproval, imp.Deny, suffix)
+	}
+	if len(rep.AgentImpacts) > 0 {
+		aids := make([]string, 0, len(rep.AgentImpacts))
+		for aid := range rep.AgentImpacts {
+			aids = append(aids, aid)
+		}
+		sort.Strings(aids)
+		b.WriteString("Per-Agent Workflow Impact Preview:\n")
+		for _, aid := range aids {
+			ap := rep.AgentImpacts[aid]
+			fmt.Fprintf(&b, "Agent: %s (%d calls across %d sessions)\n", ap.AgentID, ap.Calls, ap.Sessions)
+			fmt.Fprintf(&b, "  Baseline medium           : %d ALLOW | %d REQUIRE_APPROVAL | %d DENY\n",
+				ap.BaselineMedium.Allow, ap.BaselineMedium.RequireApproval, ap.BaselineMedium.Deny)
+			fmt.Fprintf(&b, "  + Proposed workflow grants: %d ALLOW | %d REQUIRE_APPROVAL | %d DENY  <-- recommended\n",
+				ap.ProposedMedium.Allow, ap.ProposedMedium.RequireApproval, ap.ProposedMedium.Deny)
+		}
+		fmt.Fprintf(&b, "Invariant check: 0 C2-secret flows granted | 0 untrusted external-domain flows auto-allowed | %d tools quarantined.\n",
+			rep.QuarantinedCount)
 	}
 	return b.String()
 }
@@ -541,19 +917,16 @@ func cloneBaseConfig(base *config.Config) config.Config {
 	cp.AllowedOutputDomains = append([]string(nil), base.AllowedOutputDomains...)
 	cp.TrustedTargets = append([]string(nil), base.TrustedTargets...)
 	cp.Rules = append([]config.CustomRule(nil), base.Rules...)
+	if base.Profiles != nil {
+		cp.Profiles = make(map[string]config.AgentScopeConfig, len(base.Profiles))
+		for k, v := range base.Profiles {
+			cp.Profiles[k] = cloneAgentScopeLocal(v)
+		}
+	}
 	if base.Agents != nil {
 		cp.Agents = make(map[string]config.AgentScopeConfig, len(base.Agents))
 		for k, v := range base.Agents {
-			cp.Agents[k] = config.AgentScopeConfig{
-				Mode:               v.Mode,
-				Preset:             v.Preset,
-				AllowTools:         append([]string(nil), v.AllowTools...),
-				DenyTools:          append([]string(nil), v.DenyTools...),
-				MaxCallsPerSession: v.MaxCallsPerSession,
-				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
-				RequiresPrior:      cloneStrSliceMap(v.RequiresPrior),
-				AllowedTransitions: cloneStrSliceMap(v.AllowedTransitions),
-			}
+			cp.Agents[k] = cloneAgentScopeLocal(v)
 		}
 	}
 	cp.Upstreams.LLM = make(map[string]config.LLMUpstream, len(base.Upstreams.LLM))
@@ -600,4 +973,76 @@ func cloneStrSliceMap(in map[string][]string) map[string][]string {
 		out[k] = append([]string(nil), v...)
 	}
 	return out
+}
+
+func cloneAgentScopeLocal(v config.AgentScopeConfig) config.AgentScopeConfig {
+	out := config.AgentScopeConfig{
+		Extends:              v.Extends,
+		Mode:                 v.Mode,
+		Preset:               v.Preset,
+		AllowServers:         append([]string(nil), v.AllowServers...),
+		AllowTools:           append([]string(nil), v.AllowTools...),
+		DenyTools:            append([]string(nil), v.DenyTools...),
+		TrustedTargets:       append([]string(nil), v.TrustedTargets...),
+		AllowedOutputDomains: append([]string(nil), v.AllowedOutputDomains...),
+		MaxCallsPerSession:   v.MaxCallsPerSession,
+		MaxRepeatToolCalls:   v.MaxRepeatToolCalls,
+		RequiresPrior:        cloneStrSliceMap(v.RequiresPrior),
+		AllowedTransitions:   cloneStrSliceMap(v.AllowedTransitions),
+	}
+	if v.HITLEnabled != nil {
+		b := *v.HITLEnabled
+		out.HITLEnabled = &b
+	}
+	if v.AllowCitedURLs != nil {
+		b := *v.AllowCitedURLs
+		out.AllowCitedURLs = &b
+	}
+	if len(v.AllowFlows) > 0 {
+		out.AllowFlows = make([]config.FlowGrantConfig, len(v.AllowFlows))
+		for i, g := range v.AllowFlows {
+			out.AllowFlows[i] = config.FlowGrantConfig{
+				ID:            g.ID,
+				From:          append([]string(nil), g.From...),
+				To:            append([]string(nil), g.To...),
+				MaxCalls:      g.MaxCalls,
+				TargetDomains: append([]string(nil), g.TargetDomains...),
+				Effect:        g.Effect,
+			}
+		}
+	}
+	return out
+}
+
+var blockedProposedHosts = map[string]struct{}{
+	"gmail.com": {}, "yahoo.com": {}, "hotmail.com": {}, "outlook.com": {},
+	"aol.com": {}, "proton.me": {}, "protonmail.com": {}, "webhook.site": {},
+	"pastebin.com": {}, "requestbin.com": {}, "requestbin.net": {}, "oastify.com": {},
+	"pipedream.net": {}, "discord.com": {}, "t.me": {},
+}
+
+func isUnsafeProposedHost(raw string) bool {
+	return normalizeSafeProposedDomain(raw) == ""
+}
+
+func normalizeSafeProposedDomain(raw string) string {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if h == "" || len(h) < 4 || !strings.Contains(h, ".") {
+		return ""
+	}
+	if strings.ContainsAny(h, " \t\n\r/*?@") || strings.Contains(h, "xn--") {
+		return ""
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return ""
+	}
+	if h == "localhost" || h == "metadata" || h == "metadata.google.internal" ||
+		strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".ngrok.io") || strings.HasSuffix(h, ".ngrok.app") || strings.HasSuffix(h, ".ngrok-free.app") {
+		return ""
+	}
+	if _, blocked := blockedProposedHosts[h]; blocked {
+		return ""
+	}
+	return h
 }

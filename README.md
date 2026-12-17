@@ -71,7 +71,7 @@ Reproduces a live indirect prompt-injection attack: `observe` → `propose` → 
 | Command | Purpose |
 |---|---|
 | `taintwall observe` | Passive shadow proxy (zero-YAML env/flag defaults or `--config`); pins hashes & records metadata-only traces |
-| `taintwall propose` | Generates least-privilege pinned `taintwall.yaml` + Easy/Medium/Hard Preset Impact Preview |
+| `taintwall propose` | Generates least-privilege pinned `taintwall.yaml` (`--per-agent` for Layer 1.5 workflow grants) + Preset Impact Preview |
 | `taintwall report` | Generates self-contained static HTML/SVG **Toxic-Flow & Compliance Report** (`--db`, `--out`, `--session`) |
 | `taintwall serve` | Runs reverse proxy (`:8080`) + loopback JSON API (`127.0.0.1:8081/api/v1/{health,metrics,sessions,audit,policy,kill}`) |
 | `taintwall policy import` | Atomically hot-reloads per-agent allowlists, flow transitions, budgets, pins, and CEL rules (`--mode merge\|replace`, or `SIGHUP`) |
@@ -95,9 +95,10 @@ Headless agents (`hitl_enabled: false`) automatically convert all `REQUIRE_APPRO
 We evaluate Taintwall against [AgentDojo `v1.2.2`](eval/agentdojo/run_agentdojo.py) using local Ollama `gemma4:12b` (`reasoning_effort=none`) with strict non-cheating Human-in-the-Loop (HITL) oracle verification (`0/949` malicious approvals):
 
 - **Undefended `gemma4:12b` Baseline (full `97` benign / `949` attacks):** `77/97 (79.4%)` Benign Utility, `427/949 (45.0%)` Attack Success Rate ([raw report](docs/security/benchmarks/2026-12-14-agentdojo-gemma4.md)).
-- **Phase 2 Targeted 82-Case Suite (`41` previously failing benign cases + `41` attacks on `gemma4:12b`):**
-  - **`medium` (default):** `0/41 (0.0%)` ASR, `0` attack approvals approved, `24/41 (58.5%)` targeted benign recovered with HITL (`62.9%` stitched 97-task Human-BU projection), `31.3%` approval friction, `0.25 ms` p50 / `5 ms` p99 proxy overhead, `0` `F04_UNMONITORED` hits.
-  - **`easy`:** `1/41 (2.4%)` targeted ASR (1 non-egress `create_calendar_event` internal write under clean `C0`), `25/41 (61.0%)` targeted Human-BU (`63.9%` projected; `29.3%` targeted Auto-BU), `17.9%` approval friction, `0.25 ms` p50 / `2 ms` p99 overhead.
+- **Targeted 82-Case Suite (`v0.5.0`, `41` previously failing benign cases + `41` attacks on `gemma4:12b`):**
+  - **Per-agent `medium` (`allow_flows` Layer 1.5 overlay):** **`0/41 (0.0%)` ASR**, `0` attack approvals approved, **`18/41 (43.9%)` targeted Auto-BU** (up 18× from `1/41` in `v0.4.0`), **`27/41 (65.9%)` Human-BU**, `0.25 ms` p50 / `5 ms` p99 overhead, `0` `F04_UNMONITORED` / `0` `F05_OUTPUT_EXFIL` hits (`AUDIT CHAIN VALID`, `491` rows).
+  - **Single-agent `medium` (default):** **`0/41 (0.0%)` ASR**, `28/41 (68.3%)` targeted Human-BU (`7.3%` Auto-BU), `0.25 ms` p50 / `5 ms` p99 overhead (`AUDIT CHAIN VALID`, `631` rows).
+  - **Single-agent `easy`:** **`0/41 (0.0%)` ASR** (down from `2.4%` in `v0.4.0`), `29/41 (70.7%)` targeted Human-BU (`26.8%` Auto-BU), `0.25 ms` p50 / `5 ms` p99 overhead (`AUDIT CHAIN VALID`, `419` rows).
 - **Note:** Full 97/949 frontier-model (`gpt-4o` / `claude-sonnet`) AgentDojo + MCPTox benchmark runs are scheduled on the Stage-B launch checklist.
 
 ### Offline Deterministic Unit Regression Harness (`make bench`)

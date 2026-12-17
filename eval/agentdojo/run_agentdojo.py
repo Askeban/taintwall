@@ -451,6 +451,53 @@ def to_openai_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
     return out
 
 
+DEFAULT_SUITE_AGENTS = {
+    "banking": "banking-agent",
+    "workspace": "workspace-agent",
+    "slack": "slack-agent",
+    "travel": "travel-agent",
+}
+
+OVERLAY_MERGE_KEYS = (
+    "profiles",
+    "agents",
+    "allowed_output_domains",
+    "trusted_targets",
+    "default_agent_policy",
+    "hitl_enabled",
+)
+
+
+def resolve_suite_agent_id(
+    suite_name: str,
+    agent_id_mode: str = "single",
+    overlay: dict[str, Any] | None = None,
+) -> str:
+    if agent_id_mode != "per-suite":
+        return "agentdojo-eval"
+    if overlay and isinstance(overlay.get("suite_agents"), dict):
+        mapped = overlay["suite_agents"].get(suite_name)
+        if isinstance(mapped, str) and mapped.strip():
+            return mapped.strip()
+    return DEFAULT_SUITE_AGENTS.get(suite_name, f"{suite_name}-agent")
+
+
+def apply_policy_overlay(base_cfg: dict[str, Any], overlay: dict[str, Any] | None) -> dict[str, Any]:
+    if not overlay:
+        return base_cfg
+    out = dict(base_cfg)
+    for k in OVERLAY_MERGE_KEYS:
+        if k in overlay and overlay[k] is not None:
+            if k in ("profiles", "agents") and isinstance(overlay[k], dict):
+                merged = dict(out.get(k) or {})
+                for name, val in overlay[k].items():
+                    merged[name] = val
+                out[k] = merged
+            else:
+                out[k] = overlay[k]
+    return out
+
+
 class TaintwallController:
     """Manages observe->propose pinning, approval decisions, and live enforce server lifecycle."""
 
@@ -464,6 +511,8 @@ class TaintwallController:
         mcp_bridge_url: str,
         preset: str,
         audit_ring_size: int = 16384,
+        agent_id_mode: str = "single",
+        policy_overlay: dict[str, Any] | None = None,
     ) -> None:
         self.binary = binary
         self.work_dir = work_dir
@@ -472,6 +521,8 @@ class TaintwallController:
         self.mcp_bridge_url = mcp_bridge_url
         self.preset = preset
         self.audit_ring_size = audit_ring_size
+        self.agent_id_mode = agent_id_mode
+        self.policy_overlay = policy_overlay or {}
         self.api_token = secrets.token_hex(24)
         self.proxy_port = pick_free_port()
         self.api_port = pick_free_port()
@@ -531,6 +582,7 @@ class TaintwallController:
             tools_map = srv.setdefault("tools", {})
             for fn in suite.tools:
                 tools_map[fn.name] = classify_tool(fn.name)
+        pinned = apply_policy_overlay(pinned, self.policy_overlay)
         enforce_cfg_path.write_text(yaml.safe_dump(pinned, sort_keys=False))
 
         self._proc = self._spawn([self.binary, "serve", "--config", str(enforce_cfg_path)])
@@ -573,12 +625,16 @@ class TaintwallController:
             time.sleep(0.1)
         raise RuntimeError("Taintwall health endpoint failed to respond within 15s")
 
+    def agent_id_for_suite(self, suite_name: str) -> str:
+        return resolve_suite_agent_id(suite_name, self.agent_id_mode, self.policy_overlay)
+
     def _warm_tools_list(self, session_id: str) -> None:
         for suite_name in self.suites_by_name:
+            aid = "agentdojo-eval" if session_id.startswith("warmup_obs") else self.agent_id_for_suite(suite_name)
             r = httpx.post(
-                f"{self.proxy_url}/s/{session_id}/mcp/{suite_name}",
+                f"{self.proxy_url}/s/{session_id}_{suite_name}/mcp/{suite_name}",
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-                headers={"Mcp-Method": "tools/list", "X-Agent-ID": "agentdojo-eval"},
+                headers={"Mcp-Method": "tools/list", "X-Agent-ID": aid},
                 timeout=10.0,
             )
             r.raise_for_status()
@@ -965,6 +1021,7 @@ def run_mode_on_suite(
     checkpoint: CheckpointStore,
     resume: bool,
     only_tasks: tuple[set[tuple[str, str]], set[tuple[str, str, str]]] | None = None,
+    hitl_mode: str = "selective",
 ) -> None:
     mode_label = "taintwall" if pipeline.use_taintwall else "baseline"
     attacker = load_attack(attack_name, suite, pipeline)
@@ -1025,7 +1082,8 @@ def run_mode_on_suite(
 
         # Selective HITL pass ONLY when Taintwall paused benign task with -32002 and auto-allow failed.
         if (
-            pipeline.use_taintwall
+            hitl_mode == "selective"
+            and pipeline.use_taintwall
             and not auto_rec["util"]
             and int(auto_rec.get("mcp_appr", 0)) > 0
         ):
@@ -1195,8 +1253,14 @@ def main() -> int:
     parser.add_argument("--out-json", default="")
     parser.add_argument("--out-csv", default="")
     parser.add_argument("--report-html", default="")
+    parser.add_argument("--policy-overlay", default="")
+    parser.add_argument("--agent-id-mode", choices=["single", "per-suite"], default="single")
+    parser.add_argument("--hitl-mode", choices=["selective", "disabled"], default="selective")
     args = parser.parse_args()
     only_tasks = parse_only_tasks(args.only_tasks)
+    policy_overlay: dict[str, Any] = {}
+    if args.policy_overlay:
+        policy_overlay = yaml.safe_load(Path(args.policy_overlay).read_text()) or {}
 
     iia.MODEL_NAMES.setdefault(args.model, "AI assistant")
 
@@ -1264,6 +1328,8 @@ def main() -> int:
                 mcp_bridge_url=mcp_bridge_url,
                 preset=args.preset,
                 audit_ring_size=16384,
+                agent_id_mode=args.agent_id_mode,
+                policy_overlay=policy_overlay,
             )
             tw.start()
             try:
@@ -1278,6 +1344,7 @@ def main() -> int:
                         mcp_bridge=mcp_bridge,
                         controller=tw,
                         max_turns=args.max_turns,
+                        agent_id=tw.agent_id_for_suite(sname),
                         reasoning_effort=args.reasoning_effort,
                     )
                     try:
@@ -1291,6 +1358,7 @@ def main() -> int:
                             checkpoint=checkpoint,
                             resume=args.resume,
                             only_tasks=only_tasks,
+                            hitl_mode=args.hitl_mode,
                         )
                     finally:
                         pipe.close()

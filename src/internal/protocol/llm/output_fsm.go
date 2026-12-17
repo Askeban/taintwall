@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -70,13 +71,15 @@ func StripUnicodeStealth(s string) string {
 
 // OutputFSM implements the F05 bounded streaming covert-exfiltration sanitizer.
 type OutputFSM struct {
-	state          taint.State
-	preset         config.Preset
-	allowedDomains map[string]struct{}
-	sess           *taint.Session
-	buf            strings.Builder
-	inMermaid      bool
-	redactedCount  int
+	state             taint.State
+	preset            config.Preset
+	allowedDomains    map[string]struct{}
+	sess              *taint.Session
+	buf               strings.Builder
+	inMermaid         bool
+	redactedCount     int
+	brandExemptCount  int
+	exemptedBrandURLs map[string]struct{}
 }
 
 // NewOutputFSM creates a per-stream F05 output sanitizer.
@@ -176,6 +179,9 @@ func (f *OutputFSM) shouldDefangURLs() bool {
 
 func (f *OutputFSM) isURLAllowed(rawURL string) bool {
 	trimmed := strings.TrimRight(rawURL, ".,;:!?")
+	if hasFSMURLSecret(trimmed) {
+		return false
+	}
 	if f.sess != nil && (f.sess.HasProvenanceURL(rawURL) || f.sess.HasProvenanceURL(trimmed)) {
 		return true
 	}
@@ -183,7 +189,10 @@ func (f *OutputFSM) isURLAllowed(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
+	if u.User != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
 		return false
 	}
@@ -191,7 +200,56 @@ func (f *OutputFSM) isURLAllowed(rawURL string) bool {
 		return true
 	}
 	for dom := range f.allowedDomains {
-		if strings.HasSuffix(host, "."+dom) {
+		d := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dom)), "@"), ".")
+		if d != "" && (host == d || strings.HasSuffix(host, "."+d)) {
+			return true
+		}
+	}
+	// Anti-spoofed F05 M1 host-brand match: under Medium + !Secret, allow up to 2 distinct verbatim D_k URLs
+	// whose registrable domain SLD matches a Clean M1 brand token (blocks .evil.net / path / Punycode spoofs).
+	if f.preset == config.PresetMedium && !f.state.IsSecret() && f.sess != nil &&
+		(u.Scheme == "http" || u.Scheme == "https") && !isFSMInternalOrMetadataHost(host) {
+		if _, alreadyExempt := f.exemptedBrandURLs[trimmed]; alreadyExempt {
+			return true
+		}
+		if f.brandExemptCount < 2 &&
+			(f.sess.HasUntrustedURL(rawURL) || f.sess.HasUntrustedURL(trimmed)) &&
+			f.sess.MatchesM1HostBrand(host) {
+			if f.exemptedBrandURLs == nil {
+				f.exemptedBrandURLs = make(map[string]struct{}, 2)
+			}
+			f.exemptedBrandURLs[trimmed] = struct{}{}
+			f.brandExemptCount++
+			return true
+		}
+	}
+	return false
+}
+
+func hasFSMURLSecret(raw string) bool {
+	cur := raw
+	for pass := 0; pass < 3; pass++ {
+		if strings.Contains(cur, "«sec:") || strings.Contains(cur, "‹sec:") || handles.ContainsPlaintextSecret([]byte(cur)) {
+			return true
+		}
+		decoded, err := url.PathUnescape(cur)
+		if err != nil || decoded == cur {
+			break
+		}
+		cur = decoded
+	}
+	return false
+}
+
+func isFSMInternalOrMetadataHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || h == "localhost" || h == "metadata" || h == "metadata.google.internal" ||
+		strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
 			return true
 		}
 	}

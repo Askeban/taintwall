@@ -12,15 +12,16 @@ import (
 )
 
 type runtimePolicy struct {
-	cfg            config.Config
-	eng            *policy.Engine
-	allowedDomains map[string]struct{}
+	cfg                 config.Config
+	eng                 *policy.Engine
+	allowedDomains      map[string]struct{}
+	agentAllowedDomains map[string]map[string]struct{}
 }
 
 func compileAllowedDomains(domains []string) map[string]struct{} {
 	doms := make(map[string]struct{}, len(domains))
 	for _, d := range domains {
-		d = strings.ToLower(strings.TrimSpace(d))
+		d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
 		if d != "" {
 			doms[d] = struct{}{}
 		}
@@ -28,15 +29,51 @@ func compileAllowedDomains(domains []string) map[string]struct{} {
 	return doms
 }
 
+func buildRuntimePolicy(cfg config.Config, eng *policy.Engine) *runtimePolicy {
+	globalSet := compileAllowedDomains(cfg.AllowedOutputDomains)
+	var agentSets map[string]map[string]struct{}
+	if len(cfg.Agents) > 0 {
+		agentSets = make(map[string]map[string]struct{}, len(cfg.Agents))
+		for id := range cfg.Agents {
+			if sc, err := cfg.ResolveAgentScope(id); err == nil && len(sc.AllowedOutputDomains) > 0 {
+				merged := make(map[string]struct{}, len(globalSet)+len(sc.AllowedOutputDomains))
+				for k := range globalSet {
+					merged[k] = struct{}{}
+				}
+				for _, d := range sc.AllowedOutputDomains {
+					if norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); norm != "" {
+						merged[norm] = struct{}{}
+					}
+				}
+				agentSets[id] = merged
+			}
+		}
+	}
+	return &runtimePolicy{
+		cfg:                 cfg,
+		eng:                 eng,
+		allowedDomains:      globalSet,
+		agentAllowedDomains: agentSets,
+	}
+}
+
+func (rp *runtimePolicy) allowedDomainsForAgent(agentID string) map[string]struct{} {
+	if rp == nil {
+		return nil
+	}
+	if agentID != "" {
+		if m, ok := rp.agentAllowedDomains[agentID]; ok {
+			return m
+		}
+	}
+	return rp.allowedDomains
+}
+
 func (p *Proxy) currentSnapshot() *runtimePolicy {
 	if snap := p.policySnap.Load(); snap != nil {
 		return snap
 	}
-	return &runtimePolicy{
-		cfg:            p.cfg,
-		eng:            p.policyEngine,
-		allowedDomains: compileAllowedDomains(p.cfg.AllowedOutputDomains),
-	}
+	return buildRuntimePolicy(p.cfg, p.policyEngine)
 }
 
 // PolicyReloadResult is returned by POST /api/v1/policy/import and SIGHUP reloads.
@@ -61,20 +98,27 @@ type PolicySummary struct {
 	MaxRepeatToolCalls   int                                `json:"max_repeat_tool_calls"`
 	TrustedTargets       []string                           `json:"trusted_targets,omitempty"`
 	AllowedOutputDomains []string                           `json:"allowed_output_domains,omitempty"`
+	Profiles             map[string]config.AgentScopeConfig `json:"profiles,omitempty"`
 	Agents               map[string]config.AgentScopeConfig `json:"agents,omitempty"`
 	RulesCount           int                                `json:"rules_count"`
 }
 
 type agentScopePatch struct {
-	Mode               *config.Mode         `yaml:"mode"`
-	Preset             *config.Preset       `yaml:"preset"`
-	HITLEnabled        *bool                `yaml:"hitl_enabled"`
-	AllowTools         *[]string            `yaml:"allow_tools"`
-	DenyTools          *[]string            `yaml:"deny_tools"`
-	MaxCallsPerSession *int                 `yaml:"max_calls_per_session"`
-	MaxRepeatToolCalls *int                 `yaml:"max_repeat_tool_calls"`
-	RequiresPrior      *map[string][]string `yaml:"requires_prior"`
-	AllowedTransitions *map[string][]string `yaml:"allowed_transitions"`
+	Extends              *string                  `yaml:"extends"`
+	Mode                 *config.Mode             `yaml:"mode"`
+	Preset               *config.Preset           `yaml:"preset"`
+	HITLEnabled          *bool                    `yaml:"hitl_enabled"`
+	AllowServers         *[]string                `yaml:"allow_servers"`
+	AllowTools           *[]string                `yaml:"allow_tools"`
+	DenyTools            *[]string                `yaml:"deny_tools"`
+	TrustedTargets       *[]string                `yaml:"trusted_targets"`
+	AllowedOutputDomains *[]string                `yaml:"allowed_output_domains"`
+	AllowCitedURLs       *bool                    `yaml:"allow_cited_urls"`
+	MaxCallsPerSession   *int                     `yaml:"max_calls_per_session"`
+	MaxRepeatToolCalls   *int                     `yaml:"max_repeat_tool_calls"`
+	RequiresPrior        *map[string][]string     `yaml:"requires_prior"`
+	AllowedTransitions   *map[string][]string     `yaml:"allowed_transitions"`
+	AllowFlows           *[]config.FlowGrantConfig `yaml:"allow_flows"`
 }
 
 // policyPatch represents a partial YAML/JSON policy update for mode=merge.
@@ -86,6 +130,8 @@ type policyPatch struct {
 	MaxRepeatToolCalls   *int                       `yaml:"max_repeat_tool_calls"`
 	AllowedOutputDomains *[]string                  `yaml:"allowed_output_domains"`
 	TrustedTargets       *[]string                  `yaml:"trusted_targets"`
+	Profiles             map[string]agentScopePatch `yaml:"profiles"`
+	RemoveProfiles       []string                   `yaml:"remove_profiles"`
 	Agents               map[string]agentScopePatch `yaml:"agents"`
 	RemoveAgents         []string                   `yaml:"remove_agents"`
 	Rules                *[]config.CustomRule       `yaml:"rules"`
@@ -112,21 +158,18 @@ func (p *Proxy) PolicySummary() PolicySummary {
 	if eng != nil {
 		ver = eng.PolicyVersion()
 	}
+	var profilesCopy map[string]config.AgentScopeConfig
+	if len(cfg.Profiles) > 0 {
+		profilesCopy = make(map[string]config.AgentScopeConfig, len(cfg.Profiles))
+		for k, v := range cfg.Profiles {
+			profilesCopy[k] = cloneAgentScopeConfig(v)
+		}
+	}
 	var agentsCopy map[string]config.AgentScopeConfig
 	if len(cfg.Agents) > 0 {
 		agentsCopy = make(map[string]config.AgentScopeConfig, len(cfg.Agents))
 		for k, v := range cfg.Agents {
-			agentsCopy[k] = config.AgentScopeConfig{
-				Mode:               v.Mode,
-				Preset:             v.Preset,
-				HITLEnabled:        cloneBoolPtr(v.HITLEnabled),
-				AllowTools:         append([]string(nil), v.AllowTools...),
-				DenyTools:          append([]string(nil), v.DenyTools...),
-				MaxCallsPerSession: v.MaxCallsPerSession,
-				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
-				RequiresPrior:      cloneStringSliceMap(v.RequiresPrior),
-				AllowedTransitions: cloneStringSliceMap(v.AllowedTransitions),
-			}
+			agentsCopy[k] = cloneAgentScopeConfig(v)
 		}
 	}
 	return PolicySummary{
@@ -137,6 +180,7 @@ func (p *Proxy) PolicySummary() PolicySummary {
 		MaxRepeatToolCalls:   cfg.MaxRepeatToolCalls,
 		TrustedTargets:       append([]string(nil), cfg.TrustedTargets...),
 		AllowedOutputDomains: append([]string(nil), cfg.AllowedOutputDomains...),
+		Profiles:             profilesCopy,
 		Agents:               agentsCopy,
 		RulesCount:           len(cfg.Rules),
 	}
@@ -195,6 +239,19 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 		if patch.Rules != nil {
 			nextCfg.Rules = append([]config.CustomRule(nil), (*patch.Rules)...)
 		}
+		if len(patch.RemoveProfiles) > 0 && nextCfg.Profiles != nil {
+			for _, pid := range patch.RemoveProfiles {
+				delete(nextCfg.Profiles, pid)
+			}
+		}
+		if len(patch.Profiles) > 0 {
+			if nextCfg.Profiles == nil {
+				nextCfg.Profiles = make(map[string]config.AgentScopeConfig, len(patch.Profiles))
+			}
+			for pid, sp := range patch.Profiles {
+				nextCfg.Profiles[pid] = applyAgentScopePatch(nextCfg.Profiles[pid], sp)
+			}
+		}
 		if len(patch.RemoveAgents) > 0 && nextCfg.Agents != nil {
 			for _, aid := range patch.RemoveAgents {
 				delete(nextCfg.Agents, aid)
@@ -205,35 +262,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 				nextCfg.Agents = make(map[string]config.AgentScopeConfig, len(patch.Agents))
 			}
 			for aid, sp := range patch.Agents {
-				mergedAgent := nextCfg.Agents[aid]
-				if sp.Mode != nil {
-					mergedAgent.Mode = *sp.Mode
-				}
-				if sp.Preset != nil {
-					mergedAgent.Preset = *sp.Preset
-				}
-				if sp.HITLEnabled != nil {
-					mergedAgent.HITLEnabled = cloneBoolPtr(sp.HITLEnabled)
-				}
-				if sp.AllowTools != nil {
-					mergedAgent.AllowTools = append([]string(nil), (*sp.AllowTools)...)
-				}
-				if sp.DenyTools != nil {
-					mergedAgent.DenyTools = append([]string(nil), (*sp.DenyTools)...)
-				}
-				if sp.MaxCallsPerSession != nil {
-					mergedAgent.MaxCallsPerSession = *sp.MaxCallsPerSession
-				}
-				if sp.MaxRepeatToolCalls != nil {
-					mergedAgent.MaxRepeatToolCalls = *sp.MaxRepeatToolCalls
-				}
-				if sp.RequiresPrior != nil {
-					mergedAgent.RequiresPrior = cloneStringSliceMap(*sp.RequiresPrior)
-				}
-				if sp.AllowedTransitions != nil {
-					mergedAgent.AllowedTransitions = cloneStringSliceMap(*sp.AllowedTransitions)
-				}
-				nextCfg.Agents[aid] = mergedAgent
+				nextCfg.Agents[aid] = applyAgentScopePatch(nextCfg.Agents[aid], sp)
 			}
 		}
 		if patch.Upstreams != nil && len(patch.Upstreams.MCP) > 0 {
@@ -328,11 +357,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 	}
 
 	// Atomic activation: never clears active session taint or F01 secret handles.
-	p.policySnap.Store(&runtimePolicy{
-		cfg:            nextCfg,
-		eng:            nextEng,
-		allowedDomains: compileAllowedDomains(nextCfg.AllowedOutputDomains),
-	})
+	p.policySnap.Store(buildRuntimePolicy(nextCfg, nextEng))
 	if !nextCfg.Auth.ModeBEnabled {
 		for aid, sc := range nextCfg.Agents {
 			if sc.Mode == config.ModeObserve {
@@ -370,20 +395,16 @@ func clonePolicyConfig(c config.Config) config.Config {
 	cp.TrustedTargets = append([]string(nil), c.TrustedTargets...)
 	cp.Rules = append([]config.CustomRule(nil), c.Rules...)
 
+	if c.Profiles != nil {
+		cp.Profiles = make(map[string]config.AgentScopeConfig, len(c.Profiles))
+		for k, v := range c.Profiles {
+			cp.Profiles[k] = cloneAgentScopeConfig(v)
+		}
+	}
 	if c.Agents != nil {
 		cp.Agents = make(map[string]config.AgentScopeConfig, len(c.Agents))
 		for k, v := range c.Agents {
-			cp.Agents[k] = config.AgentScopeConfig{
-				Mode:               v.Mode,
-				Preset:             v.Preset,
-				HITLEnabled:        cloneBoolPtr(v.HITLEnabled),
-				AllowTools:         append([]string(nil), v.AllowTools...),
-				DenyTools:          append([]string(nil), v.DenyTools...),
-				MaxCallsPerSession: v.MaxCallsPerSession,
-				MaxRepeatToolCalls: v.MaxRepeatToolCalls,
-				RequiresPrior:      cloneStringSliceMap(v.RequiresPrior),
-				AllowedTransitions: cloneStringSliceMap(v.AllowedTransitions),
-			}
+			cp.Agents[k] = cloneAgentScopeConfig(v)
 		}
 	}
 	if c.Upstreams.LLM != nil {
@@ -429,6 +450,99 @@ func cloneBoolPtr(p *bool) *bool {
 	}
 	v := *p
 	return &v
+}
+
+func cloneAgentScopeConfig(v config.AgentScopeConfig) config.AgentScopeConfig {
+	out := config.AgentScopeConfig{
+		Extends:              v.Extends,
+		Mode:                 v.Mode,
+		Preset:               v.Preset,
+		HITLEnabled:          cloneBoolPtr(v.HITLEnabled),
+		AllowServers:         append([]string(nil), v.AllowServers...),
+		AllowTools:           append([]string(nil), v.AllowTools...),
+		DenyTools:            append([]string(nil), v.DenyTools...),
+		TrustedTargets:       append([]string(nil), v.TrustedTargets...),
+		AllowedOutputDomains: append([]string(nil), v.AllowedOutputDomains...),
+		AllowCitedURLs:       cloneBoolPtr(v.AllowCitedURLs),
+		MaxCallsPerSession:   v.MaxCallsPerSession,
+		MaxRepeatToolCalls:   v.MaxRepeatToolCalls,
+		RequiresPrior:        cloneStringSliceMap(v.RequiresPrior),
+		AllowedTransitions:   cloneStringSliceMap(v.AllowedTransitions),
+	}
+	if len(v.AllowFlows) > 0 {
+		out.AllowFlows = make([]config.FlowGrantConfig, len(v.AllowFlows))
+		for i, g := range v.AllowFlows {
+			out.AllowFlows[i] = config.FlowGrantConfig{
+				ID:            g.ID,
+				From:          append([]string(nil), g.From...),
+				To:            append([]string(nil), g.To...),
+				MaxCalls:      g.MaxCalls,
+				TargetDomains: append([]string(nil), g.TargetDomains...),
+				Effect:        g.Effect,
+			}
+		}
+	}
+	return out
+}
+
+func applyAgentScopePatch(merged config.AgentScopeConfig, sp agentScopePatch) config.AgentScopeConfig {
+	if sp.Extends != nil {
+		merged.Extends = *sp.Extends
+	}
+	if sp.Mode != nil {
+		merged.Mode = *sp.Mode
+	}
+	if sp.Preset != nil {
+		merged.Preset = *sp.Preset
+	}
+	if sp.HITLEnabled != nil {
+		merged.HITLEnabled = cloneBoolPtr(sp.HITLEnabled)
+	}
+	if sp.AllowServers != nil {
+		merged.AllowServers = append([]string(nil), (*sp.AllowServers)...)
+	}
+	if sp.AllowTools != nil {
+		merged.AllowTools = append([]string(nil), (*sp.AllowTools)...)
+	}
+	if sp.DenyTools != nil {
+		merged.DenyTools = append([]string(nil), (*sp.DenyTools)...)
+	}
+	if sp.TrustedTargets != nil {
+		merged.TrustedTargets = append([]string(nil), (*sp.TrustedTargets)...)
+	}
+	if sp.AllowedOutputDomains != nil {
+		merged.AllowedOutputDomains = append([]string(nil), (*sp.AllowedOutputDomains)...)
+	}
+	if sp.AllowCitedURLs != nil {
+		merged.AllowCitedURLs = cloneBoolPtr(sp.AllowCitedURLs)
+	}
+	if sp.MaxCallsPerSession != nil {
+		merged.MaxCallsPerSession = *sp.MaxCallsPerSession
+	}
+	if sp.MaxRepeatToolCalls != nil {
+		merged.MaxRepeatToolCalls = *sp.MaxRepeatToolCalls
+	}
+	if sp.RequiresPrior != nil {
+		merged.RequiresPrior = cloneStringSliceMap(*sp.RequiresPrior)
+	}
+	if sp.AllowedTransitions != nil {
+		merged.AllowedTransitions = cloneStringSliceMap(*sp.AllowedTransitions)
+	}
+	if sp.AllowFlows != nil {
+		grants := make([]config.FlowGrantConfig, len(*sp.AllowFlows))
+		for i, g := range *sp.AllowFlows {
+			grants[i] = config.FlowGrantConfig{
+				ID:            g.ID,
+				From:          append([]string(nil), g.From...),
+				To:            append([]string(nil), g.To...),
+				MaxCalls:      g.MaxCalls,
+				TargetDomains: append([]string(nil), g.TargetDomains...),
+				Effect:        g.Effect,
+			}
+		}
+		merged.AllowFlows = grants
+	}
+	return merged
 }
 
 func cloneStringSliceMap(src map[string][]string) map[string][]string {

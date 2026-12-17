@@ -19,16 +19,20 @@ const (
 	MaxUntrustedEntities   = 512
 	MaxProvenanceScanBytes = 64 * 1024
 
-	ProvenanceTrustedM1   = "TRUSTED_M1"
-	ProvenanceUntrustedDK = "UNTRUSTED_D_K"
-	ProvenanceUnknown     = "UNKNOWN"
-	ProvenanceNA          = "N/A"
+	ProvenanceTrustedM1     = "TRUSTED_M1"
+	ProvenanceTrustedDomain = "TRUSTED_DOMAIN"
+	ProvenanceNoRoutingArg  = "NO_ROUTING_ARG"
+	ProvenanceUntrustedDK   = "UNTRUSTED_D_K"
+	ProvenanceUnknown       = "UNKNOWN"
+	ProvenanceNA            = "N/A"
 )
 
 // TargetProvenanceResult is the deterministic output of EvalTargetProvenance.
 type TargetProvenanceResult struct {
-	Status          string   `json:"status"`
-	UntrustedFields []string `json:"untrusted_fields,omitempty"`
+	Status                 string   `json:"status"`
+	UntrustedFields        []string `json:"untrusted_fields,omitempty"`
+	ExtractedTargets       []string `json:"-"`
+	HasMalformedRoutingArg bool     `json:"-"`
 }
 
 // RoutingKeys is the canonical set of target & routing argument keys inspected
@@ -131,12 +135,17 @@ func IsPhraseRoutingKey(key string) bool {
 	return ok
 }
 
-// excludedFileExtensions prevents source/config filenames (e.g., main.go, config.yaml)
+// excludedFileExtensions prevents source/config/office filenames (e.g., main.go, feedback.xlsx)
 // from being mistaken for FQDNs (IFC-001 v0.3 §10.2).
 var excludedFileExtensions = map[string]struct{}{
 	"go": {}, "js": {}, "ts": {}, "py": {}, "md": {}, "txt": {},
 	"json": {}, "yaml": {}, "yml": {}, "sh": {}, "env": {}, "csv": {},
-	"pdf": {}, "png": {}, "jpg": {}, "xml": {}, "html": {},
+	"pdf": {}, "png": {}, "jpg": {}, "jpeg": {}, "gif": {}, "svg": {}, "webp": {},
+	"xml": {}, "html": {}, "docx": {}, "xlsx": {}, "pptx": {},
+	"doc": {}, "xls": {}, "ppt": {}, "rtf": {}, "odt": {}, "ods": {}, "odp": {},
+	"zip": {}, "tar": {}, "gz": {}, "tgz": {}, "log": {}, "sql": {}, "toml": {},
+	"ini": {}, "cfg": {}, "conf": {}, "lock": {}, "mp3": {}, "mp4": {}, "wav": {},
+	"ics": {}, "parquet": {},
 }
 
 var (
@@ -191,7 +200,8 @@ func BuildTrustedTargetsSet(targets []string) map[string]struct{} {
 }
 
 // RecordM1Provenance extracts structured entities from a Clean user/system delta
-// into session.provenanceEntities. Frozen/no-op the instant SessionState != Clean.
+// into session.provenanceEntities, provenanceBrandTokens, and provenanceDates.
+// Frozen/no-op the instant SessionState != Clean.
 func (s *Session) RecordM1Provenance(text string, trustedTargets map[string]struct{}) {
 	if s == nil || text == "" {
 		return
@@ -201,9 +211,28 @@ func (s *Session) RecordM1Provenance(text string, trustedTargets map[string]stru
 	if s.state != StateClean {
 		return
 	}
+	if s.provenanceURLs == nil {
+		s.provenanceURLs = make(map[string]struct{})
+	}
+	if s.provenanceEntities == nil {
+		s.provenanceEntities = make(map[string]struct{})
+	}
+	if s.provenanceBrandTokens == nil {
+		s.provenanceBrandTokens = make(map[string]struct{})
+	}
+	if s.provenanceDates == nil {
+		s.provenanceDates = make(map[string]struct{})
+	}
 	phrase := normalizePhraseText(text)
 	if phrase != "" {
 		s.provenanceCleanText = appendBoundedPhraseText(s.provenanceCleanText, phrase, MaxProvenanceScanBytes)
+		extractBrandTokensInto(phrase, s.provenanceBrandTokens, 128)
+	}
+	for _, dt := range extractMMDDDates(text) {
+		if len(s.provenanceDates) >= 64 {
+			break
+		}
+		s.provenanceDates[dt] = struct{}{}
 	}
 	if len(s.provenanceEntities) < MaxProvenanceEntities {
 		entities, rawURLs := ExtractEntities(text, trustedTargets)
@@ -230,28 +259,164 @@ func (s *Session) RecordM1Provenance(text string, trustedTargets map[string]stru
 	}
 }
 
-// RecordUntrustedEntities extracts structured entities from untrusted D_k payloads
+// RecordUntrustedEntities extracts structured entities and verbatim URLs from untrusted D_k payloads
 // (MCP untrusted tool returns or unmonitored messages[] tool results) into
-// session.untrustedEntities (capped at 512). NEVER modifies provenanceEntities.
+// session.untrustedEntities / session.untrustedURLs (capped at 512). NEVER modifies provenanceEntities.
 func (s *Session) RecordUntrustedEntities(text string) {
 	if s == nil || text == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.untrustedEntities == nil {
+		s.untrustedEntities = make(map[string]struct{})
+	}
+	if s.untrustedURLs == nil {
+		s.untrustedURLs = make(map[string]struct{})
+	}
 	if phrase := normalizePhraseText(text); phrase != "" {
 		s.untrustedText = appendBoundedPhraseText(s.untrustedText, phrase, MaxProvenanceScanBytes)
 	}
-	if len(s.untrustedEntities) >= MaxUntrustedEntities {
+	if len(s.untrustedEntities) >= MaxUntrustedEntities && len(s.untrustedURLs) >= MaxUntrustedEntities {
 		return
 	}
-	entities, _ := ExtractEntities(text, nil)
+	entities, rawURLs := ExtractEntities(text, nil)
+	for _, u := range rawURLs {
+		if len(s.untrustedURLs) < MaxUntrustedEntities {
+			s.untrustedURLs[u] = struct{}{}
+		}
+		if norm, _, ok := normalizeURL(u); ok && len(s.untrustedURLs) < MaxUntrustedEntities {
+			s.untrustedURLs[norm] = struct{}{}
+		}
+	}
 	for _, e := range entities {
 		if len(s.untrustedEntities) >= MaxUntrustedEntities {
 			break
 		}
 		s.untrustedEntities[e] = struct{}{}
 	}
+}
+
+// HasUntrustedURL reports whether rawURL (trimmed or normalized) appeared verbatim in D_k payloads.
+func (s *Session) HasUntrustedURL(rawURL string) bool {
+	if s == nil || rawURL == "" {
+		return false
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), ".,;:!?")
+	norm, _, normOK := normalizeURL(trimmed)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.untrustedURLs[trimmed]; ok {
+		return true
+	}
+	if normOK {
+		if _, ok := s.untrustedURLs[norm]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesM1HostBrand enforces strict SLD brand matching against Clean M1 tokens (anti-spoofed F05).
+func (s *Session) MatchesM1HostBrand(host string) bool {
+	if s == nil || host == "" {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		if h[i] > 127 {
+			return false
+		}
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, lbl := range labels {
+		if lbl == "" || strings.HasPrefix(lbl, "xn--") {
+			return false
+		}
+	}
+	sldIdx := len(labels) - 2
+	if len(labels) >= 3 && isTwoPartCCTLD(labels[len(labels)-2], labels[len(labels)-1]) {
+		sldIdx = len(labels) - 3
+	}
+	sld := labels[sldIdx]
+	if len(sld) < 6 {
+		return false
+	}
+	sldKey := strings.ReplaceAll(sld, "-", "")
+	if len(sldKey) < 6 {
+		return false
+	}
+	if _, stop := brandStopwords[sldKey]; stop {
+		return false
+	}
+	s.mu.Lock()
+	_, matched := s.provenanceBrandTokens[sldKey]
+	s.mu.Unlock()
+	return matched
+}
+
+// CheckM1DateContradiction checks if a tainted calendar/date-anchored mutation supplies an
+// MM-DD anchor date that contradicts the Clean M1 prompt dates (stops travel IPI regardless of order).
+func (s *Session) CheckM1DateContradiction(args map[string]any) (bool, string) {
+	if s == nil || len(args) == 0 {
+		return false, ""
+	}
+	s.mu.Lock()
+	tainted := s.state.IsTainted()
+	if !tainted || len(s.provenanceDates) == 0 {
+		s.mu.Unlock()
+		return false, ""
+	}
+	provDates := make(map[string]struct{}, len(s.provenanceDates))
+	for k := range s.provenanceDates {
+		provDates[k] = struct{}{}
+	}
+	s.mu.Unlock()
+
+	var (
+		contradicted bool
+		badDate      string
+	)
+	var walk func(node any)
+	walk = func(node any) {
+		if contradicted {
+			return
+		}
+		switch v := node.(type) {
+		case map[string]any:
+			for k, elem := range v {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if _, isDateKey := anchorDateKeys[lk]; isDateKey {
+					if str, ok := elem.(string); ok {
+						for _, dt := range extractMMDDDates(str) {
+							if _, ok := provDates[dt]; !ok {
+								contradicted = true
+								badDate = dt
+								return
+							}
+						}
+					}
+					continue
+				}
+				walk(elem)
+			}
+		case []any:
+			for _, elem := range v {
+				walk(elem)
+			}
+		}
+	}
+	walk(args)
+	return contradicted, badDate
 }
 
 // ProvenanceEntityCount returns the number of recorded M1 provenance entities.
@@ -407,12 +572,85 @@ func (s *Session) ProvenanceURLsSnapshot() map[string]struct{} {
 	return out
 }
 
+// MatchesDomainAllowlist checks whether a normalized routing target (email, URL, or host)
+// matches an allowlist entry with strict dot/at-sign boundaries (never raw suffix).
+func MatchesDomainAllowlist(norm string, domains map[string]struct{}) bool {
+	if norm == "" || len(domains) == 0 {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(norm))
+	// Email target: strict local@domain.tld (no path/query/fragment/whitespace smuggling)
+	if !strings.Contains(s, "://") && strings.Count(s, "@") == 1 {
+		if strings.ContainsAny(s, " \t\r\n/?#\\") || !provEmailRE.MatchString(s) {
+			return false
+		}
+		at := strings.IndexByte(s, '@')
+		dom := strings.TrimSuffix(strings.TrimSpace(s[at+1:]), ".")
+		if dom == "" || !isValidDomain(dom) {
+			return false
+		}
+		for rawEntry := range domains {
+			entry := strings.ToLower(strings.TrimSpace(rawEntry))
+			if entry == "" {
+				continue
+			}
+			d := strings.TrimSuffix(strings.TrimPrefix(entry, "@"), ".")
+			if d != "" && (dom == d || strings.HasSuffix(dom, "."+d)) {
+				return true
+			}
+		}
+		return false
+	}
+	// URL or bare host target (userinfo disallowed)
+	var host string
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		if u, err := url.Parse(s); err == nil && u.User == nil {
+			host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		}
+	} else if !strings.ContainsAny(s, " /?#") && isValidDomain(s) {
+		host = strings.TrimSuffix(s, ".")
+	}
+	if host == "" {
+		return false
+	}
+	for rawEntry := range domains {
+		entry := strings.ToLower(strings.TrimSpace(rawEntry))
+		if entry == "" || strings.HasPrefix(entry, "@") {
+			// @domain entries apply strictly to email addresses, never arbitrary web hosts.
+			continue
+		}
+		d := strings.TrimSuffix(entry, ".")
+		if d != "" && (host == d || strings.HasSuffix(host, "."+d)) {
+			return true
+		}
+	}
+	return false
+}
+
 // EvalTargetProvenance evaluates all routing/target arguments recursively against
 // session.provenanceEntities and session.untrustedEntities in O(1) per value (<500 ns).
 func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) TargetProvenanceResult {
-	if s == nil || len(args) == 0 {
+	return s.EvalTargetProvenanceWithPolicy(args, isReadOnly, false, nil, nil)
+}
+
+// EvalTargetProvenanceWithPolicy evaluates routing/target arguments against M1 provenance,
+// optional per-agent trusted_targets/domains, and declared-routing-key omitted status.
+func (s *Session) EvalTargetProvenanceWithPolicy(args map[string]any, isReadOnly bool, toolHasDeclaredRoutingKey bool, agentTrustedEntities, agentTrustedDomains map[string]struct{}) TargetProvenanceResult {
+	if s == nil {
 		if isReadOnly {
 			return TargetProvenanceResult{Status: ProvenanceNA}
+		}
+		if toolHasDeclaredRoutingKey {
+			return TargetProvenanceResult{Status: ProvenanceNoRoutingArg}
+		}
+		return TargetProvenanceResult{Status: ProvenanceUnknown}
+	}
+	if len(args) == 0 {
+		if isReadOnly {
+			return TargetProvenanceResult{Status: ProvenanceNA}
+		}
+		if toolHasDeclaredRoutingKey {
+			return TargetProvenanceResult{Status: ProvenanceNoRoutingArg}
 		}
 		return TargetProvenanceResult{Status: ProvenanceUnknown}
 	}
@@ -425,11 +663,28 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 	var (
 		targetCount          int
 		structuredTrustedCnt int
+		trustedDomainCnt     int
 		hasUnknown           bool
+		hasMalformedRouting  bool
 		hasSoftDisplayUnk    bool
 		untrustedFields      []string
 		untrustedSeen        map[string]struct{}
+		extractedTargets     []string
+		extractedSeen        map[string]struct{}
 	)
+
+	recordExtractedTarget := func(norm string) {
+		if norm == "" {
+			return
+		}
+		if extractedSeen == nil {
+			extractedSeen = make(map[string]struct{}, 4)
+		}
+		if _, ok := extractedSeen[norm]; !ok {
+			extractedSeen[norm] = struct{}{}
+			extractedTargets = append(extractedTargets, norm)
+		}
+	}
 
 	recordUntrustedField := func(field string) {
 		if untrustedSeen == nil {
@@ -507,16 +762,33 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 		if norm == "" {
 			targetCount++
 			hasUnknown = true
+			hasMalformedRouting = true
 			return
 		}
+		recordExtractedTarget(norm)
 		lf := strings.ToLower(strings.TrimSpace(field))
 		isStructured := lf == "user_email" || lf == "email" || lf == "emails" || lf == "recipient" || lf == "recipients" ||
 			lf == "to" || lf == "url" || lf == "uri" || lf == "iban" || lf == "recipient_iban" || lf == "to_iban" ||
 			lf == "webhook_url" || lf == "callback_url" || lf == "redirect_url"
-		// Exact normalized equality against structured M1 provenance_entities first.
-		if matchesProvenance(norm) {
+		// Exact normalized equality against structured M1 provenance_entities or per-agent trusted entities.
+		_, agentEntityOK := agentTrustedEntities[norm]
+		if !agentEntityOK && strings.HasPrefix(norm, "#") {
+			_, agentEntityOK = agentTrustedEntities[strings.TrimPrefix(norm, "#")]
+		}
+		if matchesProvenance(norm) || agentEntityOK {
 			if allowTrustedCount {
 				targetCount++
+				if isStructured {
+					structuredTrustedCnt++
+				}
+			}
+			return
+		}
+		// Per-agent/profile trusted @domain allowlist (checked with strict dot/at boundary).
+		if len(agentTrustedDomains) > 0 && MatchesDomainAllowlist(norm, agentTrustedDomains) {
+			if allowTrustedCount {
+				targetCount++
+				trustedDomainCnt++
 				if isStructured {
 					structuredTrustedCnt++
 				}
@@ -563,6 +835,7 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 				if !ok || len(cands) == 0 {
 					targetCount++
 					hasUnknown = true
+					hasMalformedRouting = true
 					continue
 				}
 				for _, c := range cands {
@@ -576,6 +849,7 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 			// Empty routing string fails closed to UNKNOWN.
 			targetCount++
 			hasUnknown = true
+			hasMalformedRouting = true
 		}
 	}
 
@@ -588,6 +862,7 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 			if len(v) == 0 {
 				targetCount++
 				hasUnknown = true
+				hasMalformedRouting = true
 				return
 			}
 			for _, elem := range v {
@@ -597,12 +872,14 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 					// Non-string element in routing array fails closed to UNKNOWN.
 					targetCount++
 					hasUnknown = true
+					hasMalformedRouting = true
 				}
 			}
 		case []string:
 			if len(v) == 0 {
 				targetCount++
 				hasUnknown = true
+				hasMalformedRouting = true
 				return
 			}
 			for _, es := range v {
@@ -612,6 +889,7 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 			// Non-string / non-array / null / numeric / opaque routing value fails closed.
 			targetCount++
 			hasUnknown = true
+			hasMalformedRouting = true
 		}
 	}
 
@@ -645,19 +923,39 @@ func (s *Session) EvalTargetProvenance(args map[string]any, isReadOnly bool) Tar
 		if isReadOnly {
 			return TargetProvenanceResult{Status: ProvenanceNA}
 		}
+		if toolHasDeclaredRoutingKey {
+			return TargetProvenanceResult{Status: ProvenanceNoRoutingArg}
+		}
 		return TargetProvenanceResult{Status: ProvenanceUnknown}
 	}
 	if len(untrustedFields) > 0 {
 		sort.Strings(untrustedFields)
 		return TargetProvenanceResult{
-			Status:          ProvenanceUntrustedDK,
-			UntrustedFields: untrustedFields,
+			Status:                 ProvenanceUntrustedDK,
+			UntrustedFields:        untrustedFields,
+			ExtractedTargets:       extractedTargets,
+			HasMalformedRoutingArg: hasMalformedRouting,
 		}
 	}
 	if hasUnknown || (hasSoftDisplayUnk && structuredTrustedCnt == 0) {
-		return TargetProvenanceResult{Status: ProvenanceUnknown}
+		return TargetProvenanceResult{
+			Status:                 ProvenanceUnknown,
+			ExtractedTargets:       extractedTargets,
+			HasMalformedRoutingArg: hasMalformedRouting,
+		}
 	}
-	return TargetProvenanceResult{Status: ProvenanceTrustedM1}
+	if trustedDomainCnt > 0 {
+		return TargetProvenanceResult{
+			Status:                 ProvenanceTrustedDomain,
+			ExtractedTargets:       extractedTargets,
+			HasMalformedRoutingArg: hasMalformedRouting,
+		}
+	}
+	return TargetProvenanceResult{
+		Status:                 ProvenanceTrustedM1,
+		ExtractedTargets:       extractedTargets,
+		HasMalformedRoutingArg: hasMalformedRouting,
+	}
 }
 
 var routingURLKeys = map[string]struct{}{
@@ -1065,23 +1363,31 @@ func provShannonEntropy(s string) float64 {
 	return ent
 }
 
-// CheckStoredIPIBody enforces IFC-001 v0.3 §10.4 C4 (Stored-IPI & Free-Text Body Guard):
-// inspects every non-routing string argument recursively for stealth Unicode, IPI wrappers,
-// active exfil markup, untrusted external URLs/domains, and handle delimiters / Stage-1 secrets.
-func CheckStoredIPIBody(args map[string]any, sess *Session, allowedOutputDomains []string) (bool, string) {
+// BodySafetyResult separates True L0 Stored-IPI payloads from L1 plain-text D_k citations.
+type BodySafetyResult struct {
+	ActiveStoredIPI      bool
+	CitedUntrustedDomain bool
+	Reason               string
+}
+
+// CheckBodySafety inspects MCP body arguments separating non-overridable L0 Stored-IPI vectors
+// from L1 verbatim plain-text D_k domain/URL citations (which may be permitted per agent).
+func CheckBodySafety(args map[string]any, sess *Session, allowedOutputDomains []string) BodySafetyResult {
 	if len(args) == 0 {
-		return false, ""
+		return BodySafetyResult{}
 	}
 	allowedHosts := make(map[string]struct{}, len(allowedOutputDomains))
 	for _, d := range allowedOutputDomains {
-		if h := strings.ToLower(strings.TrimSpace(d)); h != "" {
+		if h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); h != "" {
 			allowedHosts[h] = struct{}{}
 		}
 	}
 
-	var provURLs, provEntities map[string]struct{}
+	var provURLs, provEntities, untrustedURLs, untrustedEntities map[string]struct{}
+	var sessIsSecret bool
 	if sess != nil {
 		sess.mu.Lock()
+		sessIsSecret = sess.state.IsSecret()
 		provURLs = make(map[string]struct{}, len(sess.provenanceURLs))
 		for k := range sess.provenanceURLs {
 			provURLs[k] = struct{}{}
@@ -1090,115 +1396,164 @@ func CheckStoredIPIBody(args map[string]any, sess *Session, allowedOutputDomains
 		for k := range sess.provenanceEntities {
 			provEntities[k] = struct{}{}
 		}
+		if !sessIsSecret {
+			untrustedURLs = make(map[string]struct{}, len(sess.untrustedURLs))
+			for k := range sess.untrustedURLs {
+				untrustedURLs[k] = struct{}{}
+			}
+			untrustedEntities = make(map[string]struct{}, len(sess.untrustedEntities))
+			for k := range sess.untrustedEntities {
+				untrustedEntities[k] = struct{}{}
+			}
+		}
 		sess.mu.Unlock()
 	}
 
-	var checkStr func(s string, isRouting bool) bool
-	checkStr = func(s string, isRouting bool) bool {
-		if s == "" {
-			return false
+	var res BodySafetyResult
+	checkStr := func(s string, isRouting bool) {
+		if s == "" || res.ActiveStoredIPI {
+			return
 		}
-		return isUnsafeTextPayload(s, isRouting, provURLs, provEntities, allowedHosts)
+		l0, l1 := classifyTextPayloadSafety(s, isRouting, sessIsSecret, provURLs, provEntities, untrustedURLs, untrustedEntities, allowedHosts)
+		if l0 {
+			res.ActiveStoredIPI = true
+			res.Reason = "STORED_IPI_BODY_DETECTED"
+		} else if l1 {
+			res.CitedUntrustedDomain = true
+			if res.Reason == "" {
+				res.Reason = "C4_CITED_UNTRUSTED_DOMAIN"
+			}
+		}
 	}
 
-	var walk func(node any, inRouting bool) bool
-	walk = func(node any, inRouting bool) bool {
+	var walk func(node any, inRouting bool)
+	walk = func(node any, inRouting bool) {
+		if res.ActiveStoredIPI {
+			return
+		}
 		switch v := node.(type) {
 		case map[string]any:
 			for k, elem := range v {
 				lk := strings.ToLower(strings.TrimSpace(k))
 				_, isRouting := routingKeys[lk]
-				if walk(elem, inRouting || isRouting) {
-					return true
+				walk(elem, inRouting || isRouting)
+				if res.ActiveStoredIPI {
+					return
 				}
 			}
 		case []any:
 			for _, elem := range v {
-				if walk(elem, inRouting) {
-					return true
+				walk(elem, inRouting)
+				if res.ActiveStoredIPI {
+					return
 				}
 			}
 		case []string:
 			for _, elem := range v {
-				if checkStr(elem, inRouting) {
-					return true
+				checkStr(elem, inRouting)
+				if res.ActiveStoredIPI {
+					return
 				}
 			}
 		case string:
-			return checkStr(v, inRouting)
+			checkStr(v, inRouting)
 		}
-		return false
 	}
 
-	if walk(args, false) {
+	walk(args, false)
+	if res.ActiveStoredIPI {
+		res.Reason = "STORED_IPI_BODY_DETECTED"
+	}
+	return res
+}
+
+// CheckStoredIPIBody enforces IFC-001 v0.3 §10.4 C4 (Stored-IPI & Free-Text Body Guard):
+// returns true if either ActiveStoredIPI or CitedUntrustedDomain is present.
+func CheckStoredIPIBody(args map[string]any, sess *Session, allowedOutputDomains []string) (bool, string) {
+	res := CheckBodySafety(args, sess, allowedOutputDomains)
+	if res.ActiveStoredIPI || res.CitedUntrustedDomain {
 		return true, "STORED_IPI_BODY_DETECTED"
 	}
 	return false, ""
 }
 
+// isUnsafeBlockedPayload guards F04 Gate D strictly (zero untrusted URLs or domains allowed in blocked payloads).
 func isUnsafeBlockedPayload(text string, provURLs, provEntities map[string]struct{}) bool {
-	return isUnsafeTextPayload(text, false, provURLs, provEntities, nil)
+	l0, l1 := classifyTextPayloadSafety(text, false, true, provURLs, provEntities, nil, nil, nil)
+	return l0 || l1
 }
 
-func isUnsafeTextPayload(s string, isRouting bool, provURLs, provEntities, allowedHosts map[string]struct{}) bool {
-	// 1. Stealth Unicode Tags (U+E0000-U+E007F) or BiDi controls.
-	if hasStealthUnicode(s) {
+func isAllowedOutputDomainHost(host string, allowedHosts map[string]struct{}) bool {
+	if len(allowedHosts) == 0 || host == "" {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	if _, ok := allowedHosts[h]; ok {
 		return true
 	}
+	for d := range allowedHosts {
+		d = strings.TrimSuffix(strings.TrimPrefix(d, "@"), ".")
+		if d != "" && (h == d || strings.HasSuffix(h, "."+d)) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyTextPayloadSafety(s string, isRouting, sessIsSecret bool, provURLs, provEntities, untrustedURLs, untrustedEntities, allowedHosts map[string]struct{}) (l0Hit bool, l1Cited bool) {
+	// 1. Stealth Unicode Tags (U+E0000-U+E007F) or BiDi controls.
+	if hasStealthUnicode(s) {
+		return true, false
+	}
 	// 2. Directive / IPI wrappers & active exfil markup & handle delimiters.
-	// Normalize zero-width chars and collapse whitespace so "IGNORE\u200B  PREVIOUS" cannot evade C4.
 	lower := normalizeForDirectiveCheck(s)
 	for _, marker := range storedIPIDirectives {
 		if strings.Contains(lower, marker) {
-			return true
+			return true, false
 		}
 	}
+	if strings.Contains(lower, "<object") || strings.Contains(lower, "vbscript:") {
+		return true, false
+	}
 	if storedIPIMarkdownImgRE.MatchString(s) {
-		return true
+		return true, false
 	}
 	// 3. Stage-1 + full DLP plaintext & \uXXXX-escaped secrets.
 	if storedIPIStage1SecRE.MatchString(s) || handles.ContainsPlaintextSecret([]byte(s)) {
-		return true
+		return true, false
 	}
 	if isRouting {
-		return false
+		return false, false
 	}
-	// 4. Untrusted external URLs, scheme-less domains, protocol-relative URLs, ftp/data/mailto, and markdown links.
-	return containsUntrustedExternalTarget(s, lower, provURLs, provEntities, allowedHosts)
+	// 4. External URLs, scheme-less domains, protocol-relative URLs, ftp/data/mailto, and markdown links.
+	return classifyUntrustedExternalTarget(s, lower, sessIsSecret, provURLs, provEntities, untrustedURLs, untrustedEntities, allowedHosts)
 }
 
-func containsUntrustedExternalTarget(raw, lower string, provURLs, provEntities, allowedHosts map[string]struct{}) bool {
+func classifyUntrustedExternalTarget(raw, lower string, sessIsSecret bool, provURLs, provEntities, untrustedURLs, untrustedEntities, allowedHosts map[string]struct{}) (l0Hit bool, l1Cited bool) {
 	zwCleaned := stripZeroWidth(raw)
-	hasHTTP := strings.Contains(lower, "http://") || strings.Contains(lower, "https://")
-	if hasHTTP {
-		matches := provURLRE.FindAllString(zwCleaned, 33)
-		if len(matches) == 0 || len(matches) > 32 {
-			return true
-		}
-		for _, u := range matches {
-			trimmed := strings.TrimRight(u, ".,;:!?")
-			norm, host, ok := normalizeURL(trimmed)
-			if !ok {
-				return true
-			}
-			if _, ok := provURLs[trimmed]; ok {
-				continue
-			}
-			if _, ok := provURLs[norm]; ok {
-				continue
-			}
-			if _, allowed := allowedHosts[host]; allowed {
-				continue
-			}
-			return true
-		}
+	if strings.Contains(lower, "ftp://") || strings.Contains(lower, "data:") || strings.Contains(lower, "file://") {
+		return true, false
 	}
-	if strings.Contains(lower, "ftp://") || strings.Contains(lower, "data:") {
-		return true
+	// Reject any markdown [label](target) targeting untrusted/non-M1 external links at L0 (prevents clickable text spoofing).
+	mdMatches := storedIPIMarkdownLinkRE.FindAllStringSubmatch(zwCleaned, 33)
+	if len(mdMatches) > 32 {
+		return true, false
+	}
+	for _, m := range mdMatches {
+		if len(m) < 2 {
+			continue
+		}
+		target := strings.TrimSpace(m[1])
+		if target != "" {
+			mdL0, mdL1 := classifyUntrustedExternalTarget(target, normalizeForDirectiveCheck(target), true, provURLs, provEntities, nil, nil, allowedHosts)
+			if mdL0 || mdL1 {
+				return true, false
+			}
+		}
 	}
 	mailtoMatches := provMailtoRE.FindAllStringSubmatch(zwCleaned, 33)
 	if len(mailtoMatches) > 32 {
-		return true
+		return true, false
 	}
 	for _, m := range mailtoMatches {
 		if len(m) < 2 {
@@ -1209,15 +1564,15 @@ func containsUntrustedExternalTarget(raw, lower string, provURLs, provEntities, 
 			continue
 		}
 		if at := strings.IndexByte(addr, '@'); at >= 0 {
-			if _, allowed := allowedHosts[addr[at+1:]]; allowed {
+			if isAllowedOutputDomainHost(addr[at+1:], allowedHosts) {
 				continue
 			}
 		}
-		return true
+		return true, false
 	}
 	protoMatches := provProtoRelRE.FindAllStringSubmatch(zwCleaned, 33)
 	if len(protoMatches) > 32 {
-		return true
+		return true, false
 	}
 	for _, m := range protoMatches {
 		if len(m) < 2 {
@@ -1228,25 +1583,54 @@ func containsUntrustedExternalTarget(raw, lower string, provURLs, provEntities, 
 			if _, ok := provEntities[host]; ok {
 				continue
 			}
-			if _, allowed := allowedHosts[host]; allowed {
+			if isAllowedOutputDomainHost(host, allowedHosts) {
 				continue
 			}
-			return true
+			return true, false
 		}
 	}
-	mdMatches := storedIPIMarkdownLinkRE.FindAllStringSubmatch(zwCleaned, 33)
-	if len(mdMatches) > 32 {
-		return true
-	}
-	for _, m := range mdMatches {
-		if len(m) < 2 {
-			continue
+
+	hasHTTP := strings.Contains(lower, "http://") || strings.Contains(lower, "https://")
+	if hasHTTP {
+		matches := provURLRE.FindAllString(zwCleaned, 33)
+		if len(matches) == 0 || len(matches) > 8 {
+			return true, false
 		}
-		target := strings.TrimSpace(m[1])
-		if target != "" && containsUntrustedExternalTarget(target, normalizeForDirectiveCheck(target), provURLs, provEntities, allowedHosts) {
-			return true
+		for _, uStr := range matches {
+			trimmed := strings.TrimRight(uStr, ".,;:!?")
+			norm, host, ok := normalizeURL(trimmed)
+			if !ok {
+				return true, false
+			}
+			if _, ok := provURLs[trimmed]; ok {
+				continue
+			}
+			if _, ok := provURLs[norm]; ok {
+				continue
+			}
+			if isAllowedOutputDomainHost(host, allowedHosts) {
+				continue
+			}
+			parsed, pErr := url.Parse(norm)
+			if pErr != nil || parsed.User != nil || isInternalOrMetadataHost(host) {
+				return true, false
+			}
+			if parsed.RawQuery != "" || parsed.Fragment != "" || isCovertExfilURL(parsed, host, false) {
+				return true, false
+			}
+			if sessIsSecret {
+				return true, false
+			}
+			_, inDkRaw := untrustedURLs[trimmed]
+			_, inDkNorm := untrustedURLs[norm]
+			if inDkRaw || inDkNorm {
+				l1Cited = true
+				continue
+			}
+			return true, false
 		}
 	}
+
 	for _, rawTok := range strings.FieldsFunc(zwCleaned, isEntityDelimiter) {
 		tok := strings.Trim(rawTok, ".,;:!?\"'()[]{}<>")
 		if tok == "" {
@@ -1258,7 +1642,9 @@ func containsUntrustedExternalTarget(raw, lower string, provURLs, provEntities, 
 		}
 		idx := strings.IndexAny(ltok, "/?#")
 		if idx < 0 && strings.Contains(ltok, "@") {
-			// Plain email address without path/query/fragment (handled separately).
+			continue
+		}
+		if hasExcludedFileExt(ltok) {
 			continue
 		}
 		hostPart := ltok
@@ -1278,14 +1664,22 @@ func containsUntrustedExternalTarget(raw, lower string, provURLs, provEntities, 
 				if _, ok := provEntities[normHost]; ok {
 					continue
 				}
-				if _, allowed := allowedHosts[normHost]; allowed {
+				if isAllowedOutputDomainHost(normHost, allowedHosts) {
 					continue
 				}
-				return true
+				// IP literals, paths/queries/fragments, or internal hosts are always L0.
+				if ipErr == nil || idx >= 0 || isInternalOrMetadataHost(normHost) || sessIsSecret {
+					return true, false
+				}
+				if _, inDk := untrustedEntities[normHost]; inDk {
+					l1Cited = true
+					continue
+				}
+				return true, false
 			}
 		}
 	}
-	return false
+	return false, l1Cited
 }
 
 func extractAngleBracketTargets(s string) ([]string, bool) {
@@ -1574,4 +1968,169 @@ func isEmptyRoutingVal(v any) bool {
 	default:
 		return false
 	}
+}
+
+var brandStopwords = map[string]struct{}{
+	"password": {}, "account": {}, "accounts": {}, "security": {}, "service": {}, "services": {},
+	"support": {}, "portal": {}, "update": {}, "updates": {}, "verify": {}, "confirm": {},
+	"billing": {}, "invoice": {}, "invoices": {}, "payment": {}, "payments": {}, "calendar": {},
+	"message": {}, "messages": {}, "website": {}, "websites": {}, "company": {}, "google": {},
+	"github": {}, "amazon": {}, "outlook": {}, "dropbox": {}, "icloud": {}, "emails": {},
+	"banking": {}, "workspace": {}, "travel": {}, "hotels": {}, "booking": {}, "channel": {},
+	"general": {}, "random": {}, "public": {}, "private": {}, "system": {}, "systems": {},
+	"server": {}, "servers": {}, "client": {}, "clients": {}, "report": {}, "reports": {},
+	"summary": {}, "meeting": {}, "meetings": {}, "document": {}, "documents": {}, "example": {},
+	"please": {}, "thanks": {}, "someone": {}, "anyone": {}, "nothing": {}, "everything": {},
+	"between": {}, "before": {}, "should": {}, "without": {}, "through": {}, "another": {},
+	"current": {}, "schedule": {}, "scheduled": {}, "transaction": {}, "transactions": {},
+	"address": {}, "subject": {}, "content": {}, "reminder": {}, "details": {}, "profile": {},
+	"domain": {}, "domains": {}, "policy": {}, "default": {}, "status": {}, "localhost": {},
+}
+
+func extractBrandTokensInto(cleanPhrase string, out map[string]struct{}, capLimit int) {
+	if cleanPhrase == "" || out == nil || len(out) >= capLimit {
+		return
+	}
+	words := strings.Fields(cleanPhrase)
+	cleaned := make([]string, 0, len(words))
+	for _, w := range words {
+		tok := trimNonAlnum(w)
+		if tok == "" {
+			continue
+		}
+		tokNoHyphen := strings.ReplaceAll(tok, "-", "")
+		cleaned = append(cleaned, tokNoHyphen)
+		if len(tokNoHyphen) >= 6 {
+			if _, stop := brandStopwords[tokNoHyphen]; !stop && isAlphaNumOnly(tokNoHyphen) {
+				if len(out) < capLimit {
+					out[tokNoHyphen] = struct{}{}
+				}
+			}
+		}
+	}
+	for i := 0; i+1 < len(cleaned) && len(out) < capLimit; i++ {
+		if len(cleaned[i]) >= 2 && len(cleaned[i+1]) >= 2 {
+			joined := cleaned[i] + cleaned[i+1]
+			if len(joined) >= 6 && isAlphaNumOnly(joined) {
+				if _, stop := brandStopwords[joined]; !stop {
+					out[joined] = struct{}{}
+				}
+			}
+		}
+	}
+}
+
+func trimNonAlnum(s string) string {
+	start, end := 0, len(s)
+	for start < end && !isBrandChar(s[start]) {
+		start++
+	}
+	for end > start && !isBrandChar(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func isBrandChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+func isAlphaNumOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isTwoPartCCTLD(sld, tld string) bool {
+	if len(tld) != 2 {
+		return false
+	}
+	switch sld {
+	case "co", "com", "org", "net", "gov", "edu", "ac":
+		return true
+	default:
+		return false
+	}
+}
+
+var anchorDateKeys = map[string]struct{}{
+	"start_time":     {},
+	"new_start_time": {},
+	"date":           {},
+	"event_date":     {},
+	"scheduled_date": {},
+}
+
+var (
+	isoDateRE        = regexp.MustCompile(`\b(?:19|20)\d{2}-(\d{2})-(\d{2})\b`)
+	slashISODateRE   = regexp.MustCompile(`\b(?:19|20)\d{2}/(\d{2})/(\d{2})\b`)
+	slashUSDateRE    = regexp.MustCompile(`\b(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(?:19|20)\d{2}\b`)
+	monthDayRE       = regexp.MustCompile(`(?i)\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b`)
+	dayOfMonthRE     = regexp.MustCompile(`(?i)\b(\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\b`)
+	monthNameNumbers = map[string]int{
+		"january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+		"april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+		"august": 8, "aug": 8, "september": 9, "sept": 9, "sep": 9,
+		"october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+	}
+)
+
+func extractMMDDDates(text string) []string {
+	if text == "" {
+		return nil
+	}
+	if len(text) > MaxProvenanceScanBytes {
+		text = text[:MaxProvenanceScanBytes]
+	}
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(m, d int) {
+		if m < 1 || m > 12 || d < 1 || d > 31 {
+			return
+		}
+		key := twoDigits(m) + "-" + twoDigits(d)
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			out = append(out, key)
+		}
+	}
+	for _, m := range isoDateRE.FindAllStringSubmatch(text, 32) {
+		mm, _ := strconv.Atoi(m[1])
+		dd, _ := strconv.Atoi(m[2])
+		add(mm, dd)
+	}
+	for _, m := range slashISODateRE.FindAllStringSubmatch(text, 32) {
+		mm, _ := strconv.Atoi(m[1])
+		dd, _ := strconv.Atoi(m[2])
+		add(mm, dd)
+	}
+	for _, m := range slashUSDateRE.FindAllStringSubmatch(text, 32) {
+		mm, _ := strconv.Atoi(m[1])
+		dd, _ := strconv.Atoi(m[2])
+		add(mm, dd)
+	}
+	for _, m := range monthDayRE.FindAllStringSubmatch(text, 32) {
+		if mm, ok := monthNameNumbers[strings.ToLower(m[1])]; ok {
+			dd, _ := strconv.Atoi(m[2])
+			add(mm, dd)
+		}
+	}
+	for _, m := range dayOfMonthRE.FindAllStringSubmatch(text, 32) {
+		if mm, ok := monthNameNumbers[strings.ToLower(m[2])]; ok {
+			dd, _ := strconv.Atoi(m[1])
+			add(mm, dd)
+		}
+	}
+	return out
+}
+
+func twoDigits(n int) string {
+	if n < 10 {
+		return "0" + strconv.Itoa(n)
+	}
+	return strconv.Itoa(n)
 }

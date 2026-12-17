@@ -64,17 +64,34 @@ var (
 	validAgentName    = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 )
 
-// AgentScopeConfig declares per-agent mode/preset overrides, tool allow/deny lists, call budgets, and deterministic flow rules.
+// FlowGrantConfig declares a per-agent Layer 1.5 deterministic workflow grant.
+// C2_SECRET is hard-blocked at Layer 0 and can never be relaxed by allow_flows.
+type FlowGrantConfig struct {
+	ID            string   `yaml:"id,omitempty"`
+	From          []string `yaml:"from"`
+	To            []string `yaml:"to"`
+	MaxCalls      int      `yaml:"max_calls,omitempty"`
+	TargetDomains []string `yaml:"target_domains,omitempty"`
+	Effect        string   `yaml:"effect,omitempty"` // "" (default "allow") | "allow" | "require_approval"
+}
+
+// AgentScopeConfig declares per-agent mode/preset overrides, tool/server allow lists, trusted targets, call budgets, and workflow flow grants.
 type AgentScopeConfig struct {
-	Mode               Mode                `yaml:"mode,omitempty"`
-	Preset             Preset              `yaml:"preset,omitempty"`
-	HITLEnabled        *bool               `yaml:"hitl_enabled,omitempty"`
-	AllowTools         []string            `yaml:"allow_tools,omitempty"`
-	DenyTools          []string            `yaml:"deny_tools,omitempty"`
-	MaxCallsPerSession int                 `yaml:"max_calls_per_session,omitempty"`
-	MaxRepeatToolCalls int                 `yaml:"max_repeat_tool_calls,omitempty"`
-	RequiresPrior      map[string][]string `yaml:"requires_prior,omitempty"`
-	AllowedTransitions map[string][]string `yaml:"allowed_transitions,omitempty"`
+	Extends              string              `yaml:"extends,omitempty"`
+	Mode                 Mode                `yaml:"mode,omitempty"`
+	Preset               Preset              `yaml:"preset,omitempty"`
+	HITLEnabled          *bool               `yaml:"hitl_enabled,omitempty"`
+	AllowServers         []string            `yaml:"allow_servers,omitempty"`
+	AllowTools           []string            `yaml:"allow_tools,omitempty"`
+	DenyTools            []string            `yaml:"deny_tools,omitempty"`
+	TrustedTargets       []string            `yaml:"trusted_targets,omitempty"`
+	AllowedOutputDomains []string            `yaml:"allowed_output_domains,omitempty"`
+	AllowCitedURLs       *bool               `yaml:"allow_cited_urls,omitempty"`
+	MaxCallsPerSession   int                 `yaml:"max_calls_per_session,omitempty"`
+	MaxRepeatToolCalls   int                 `yaml:"max_repeat_tool_calls,omitempty"`
+	RequiresPrior        map[string][]string `yaml:"requires_prior,omitempty"`
+	AllowedTransitions   map[string][]string `yaml:"allowed_transitions,omitempty"`
+	AllowFlows           []FlowGrantConfig   `yaml:"allow_flows,omitempty"`
 }
 
 // Config is the top-level taintwall.yaml schema.
@@ -103,6 +120,7 @@ type Config struct {
 	Auth                 AuthConfig                  `yaml:"auth,omitempty"`
 	Handles              HandlesConfig               `yaml:"handles,omitempty"`
 	Upstreams            UpstreamsConfig             `yaml:"upstreams"`
+	Profiles             map[string]AgentScopeConfig `yaml:"profiles,omitempty"`
 	Agents               map[string]AgentScopeConfig `yaml:"agents,omitempty"`
 	Rules                []CustomRule                `yaml:"rules,omitempty"`
 }
@@ -349,29 +367,24 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("otel_endpoint: %w", err)
 		}
 	}
+	for profName, scope := range c.Profiles {
+		if !validAgentName.MatchString(profName) {
+			return fmt.Errorf("profiles[%q]: profile name must match ^[a-zA-Z0-9._-]{1,64}$", profName)
+		}
+		if err := validateAgentScopeFields(fmt.Sprintf("profiles[%q]", profName), scope, true); err != nil {
+			return err
+		}
+	}
+
 	for agentName, scope := range c.Agents {
 		if !validAgentName.MatchString(agentName) {
 			return fmt.Errorf("agents[%q]: agent id must match ^[a-zA-Z0-9._-]{1,64}$", agentName)
 		}
-		if scope.Mode != "" {
-			switch scope.Mode {
-			case ModeObserve, ModeEnforce:
-			default:
-				return fmt.Errorf("agents[%q].mode %q invalid: must be observe or enforce", agentName, scope.Mode)
-			}
+		if err := validateAgentScopeFields(fmt.Sprintf("agents[%q]", agentName), scope, false); err != nil {
+			return err
 		}
-		if scope.Preset != "" {
-			switch scope.Preset {
-			case PresetEasy, PresetMedium, PresetHard:
-			default:
-				return fmt.Errorf("agents[%q].preset %q invalid: must be easy, medium, or hard", agentName, scope.Preset)
-			}
-		}
-		if scope.MaxCallsPerSession < 0 {
-			return fmt.Errorf("agents[%q].max_calls_per_session must be >= 0", agentName)
-		}
-		if scope.MaxRepeatToolCalls < 0 {
-			return fmt.Errorf("agents[%q].max_repeat_tool_calls must be >= 0", agentName)
+		if _, err := c.ResolveAgentScope(agentName); err != nil {
+			return err
 		}
 	}
 
@@ -455,6 +468,217 @@ func (c *Config) ApplyUpstreamOverrides(openaiURL, anthropicURL, mcpSpec string)
 			c.Upstreams.MCP[name] = srv
 		}
 	}
+}
+
+// ResolveAgentScope resolves single-level profile inheritance (extends) for an agent.
+func (c *Config) ResolveAgentScope(agentID string) (AgentScopeConfig, error) {
+	if c == nil {
+		return AgentScopeConfig{}, nil
+	}
+	agent, ok := c.Agents[agentID]
+	if !ok {
+		return AgentScopeConfig{}, nil
+	}
+	ext := strings.TrimSpace(agent.Extends)
+	if ext == "" {
+		return cloneAgentScope(agent), nil
+	}
+	if ext == agentID && c.Profiles == nil {
+		return AgentScopeConfig{}, fmt.Errorf("agents[%q].extends: profile cycle %q", agentID, ext)
+	}
+	prof, ok := c.Profiles[ext]
+	if !ok {
+		return AgentScopeConfig{}, fmt.Errorf("agents[%q].extends: unknown profile %q", agentID, ext)
+	}
+	if strings.TrimSpace(prof.Extends) != "" {
+		return AgentScopeConfig{}, fmt.Errorf("profiles[%q].extends: single-level profile inheritance only (cycles/chaining prohibited)", ext)
+	}
+	return mergeAgentScopes(prof, agent), nil
+}
+
+func mergeAgentScopes(parent, child AgentScopeConfig) AgentScopeConfig {
+	out := cloneAgentScope(parent)
+	out.Extends = strings.TrimSpace(child.Extends)
+
+	if child.Mode != "" {
+		out.Mode = child.Mode
+	}
+	if child.Preset != "" {
+		out.Preset = child.Preset
+	}
+	if child.HITLEnabled != nil {
+		v := *child.HITLEnabled
+		out.HITLEnabled = &v
+	}
+	if child.AllowCitedURLs != nil {
+		v := *child.AllowCitedURLs
+		out.AllowCitedURLs = &v
+	}
+	if child.MaxCallsPerSession != 0 {
+		out.MaxCallsPerSession = child.MaxCallsPerSession
+	}
+	if child.MaxRepeatToolCalls != 0 {
+		out.MaxRepeatToolCalls = child.MaxRepeatToolCalls
+	}
+
+	// Narrowing scopes: child overrides if non-empty.
+	if len(child.AllowServers) > 0 {
+		out.AllowServers = append([]string(nil), child.AllowServers...)
+	}
+	if len(child.AllowTools) > 0 {
+		out.AllowTools = append([]string(nil), child.AllowTools...)
+	}
+	if len(child.RequiresPrior) > 0 {
+		out.RequiresPrior = cloneStringSliceMap(child.RequiresPrior)
+	}
+	if len(child.AllowedTransitions) > 0 {
+		out.AllowedTransitions = cloneStringSliceMap(child.AllowedTransitions)
+	}
+
+	// Additive lists: parent + child.
+	if len(child.DenyTools) > 0 {
+		out.DenyTools = append(out.DenyTools, child.DenyTools...)
+	}
+	if len(child.TrustedTargets) > 0 {
+		out.TrustedTargets = append(out.TrustedTargets, child.TrustedTargets...)
+	}
+	if len(child.AllowedOutputDomains) > 0 {
+		out.AllowedOutputDomains = append(out.AllowedOutputDomains, child.AllowedOutputDomains...)
+	}
+	for _, g := range child.AllowFlows {
+		out.AllowFlows = append(out.AllowFlows, cloneFlowGrant(g))
+	}
+	return out
+}
+
+func cloneAgentScope(in AgentScopeConfig) AgentScopeConfig {
+	out := AgentScopeConfig{
+		Extends:              strings.TrimSpace(in.Extends),
+		Mode:                 in.Mode,
+		Preset:               in.Preset,
+		AllowServers:         append([]string(nil), in.AllowServers...),
+		AllowTools:           append([]string(nil), in.AllowTools...),
+		DenyTools:            append([]string(nil), in.DenyTools...),
+		TrustedTargets:       append([]string(nil), in.TrustedTargets...),
+		AllowedOutputDomains: append([]string(nil), in.AllowedOutputDomains...),
+		MaxCallsPerSession:   in.MaxCallsPerSession,
+		MaxRepeatToolCalls:   in.MaxRepeatToolCalls,
+		RequiresPrior:        cloneStringSliceMap(in.RequiresPrior),
+		AllowedTransitions:   cloneStringSliceMap(in.AllowedTransitions),
+	}
+	if in.HITLEnabled != nil {
+		v := *in.HITLEnabled
+		out.HITLEnabled = &v
+	}
+	if in.AllowCitedURLs != nil {
+		v := *in.AllowCitedURLs
+		out.AllowCitedURLs = &v
+	}
+	if len(in.AllowFlows) > 0 {
+		out.AllowFlows = make([]FlowGrantConfig, len(in.AllowFlows))
+		for i, g := range in.AllowFlows {
+			out.AllowFlows[i] = cloneFlowGrant(g)
+		}
+	}
+	return out
+}
+
+func cloneFlowGrant(g FlowGrantConfig) FlowGrantConfig {
+	return FlowGrantConfig{
+		ID:            g.ID,
+		From:          append([]string(nil), g.From...),
+		To:            append([]string(nil), g.To...),
+		MaxCalls:      g.MaxCalls,
+		TargetDomains: append([]string(nil), g.TargetDomains...),
+		Effect:        g.Effect,
+	}
+}
+
+func cloneStringSliceMap(m map[string][]string) map[string][]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(m))
+	for k, v := range m {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func validateAgentScopeFields(prefix string, scope AgentScopeConfig, isProfile bool) error {
+	if isProfile && strings.TrimSpace(scope.Extends) != "" {
+		return fmt.Errorf("%s.extends: single-level profile inheritance only (profiles cannot extend profiles)", prefix)
+	}
+	if scope.Mode != "" {
+		switch scope.Mode {
+		case ModeObserve, ModeEnforce:
+		default:
+			return fmt.Errorf("%s.mode %q invalid: must be observe or enforce", prefix, scope.Mode)
+		}
+	}
+	if scope.Preset != "" {
+		switch scope.Preset {
+		case PresetEasy, PresetMedium, PresetHard:
+		default:
+			return fmt.Errorf("%s.preset %q invalid: must be easy, medium, or hard", prefix, scope.Preset)
+		}
+	}
+	if scope.MaxCallsPerSession < 0 {
+		return fmt.Errorf("%s.max_calls_per_session must be >= 0", prefix)
+	}
+	if scope.MaxRepeatToolCalls < 0 {
+		return fmt.Errorf("%s.max_repeat_tool_calls must be >= 0", prefix)
+	}
+	for _, srv := range scope.AllowServers {
+		if !validUpstreamName.MatchString(strings.TrimSpace(srv)) {
+			return fmt.Errorf("%s.allow_servers: invalid server name %q", prefix, srv)
+		}
+	}
+	for i, grant := range scope.AllowFlows {
+		if len(grant.From) == 0 {
+			return fmt.Errorf("%s.allow_flows[%d].from must not be empty", prefix, i)
+		}
+		for _, f := range grant.From {
+			if strings.TrimSpace(f) == "" {
+				return fmt.Errorf("%s.allow_flows[%d].from contains empty pattern", prefix, i)
+			}
+		}
+		if len(grant.To) == 0 {
+			return fmt.Errorf("%s.allow_flows[%d].to must not be empty", prefix, i)
+		}
+		for _, t := range grant.To {
+			tt := strings.TrimSpace(t)
+			if tt == "" || tt == "*" || tt == "*__*" {
+				return fmt.Errorf("%s.allow_flows[%d].to %q invalid: must not be empty or bare wildcard '*'", prefix, i, t)
+			}
+		}
+		if grant.MaxCalls < 0 {
+			return fmt.Errorf("%s.allow_flows[%d].max_calls must be >= 0", prefix, i)
+		}
+		switch strings.ToLower(strings.TrimSpace(grant.Effect)) {
+		case "", "allow", "require_approval":
+		default:
+			return fmt.Errorf("%s.allow_flows[%d].effect %q invalid: must be allow or require_approval", prefix, i, grant.Effect)
+		}
+		for _, dom := range grant.TargetDomains {
+			if err := validateTargetDomain(dom); err != nil {
+				return fmt.Errorf("%s.allow_flows[%d].target_domains[%q]: %w", prefix, i, dom, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateTargetDomain(raw string) error {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "@")
+	if len(s) < 4 || !strings.Contains(s, ".") {
+		return fmt.Errorf("must be a valid domain or @domain")
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.ContainsAny(s, " \t\n\r/*?@") {
+		return fmt.Errorf("contains invalid domain characters")
+	}
+	return nil
 }
 
 func validateHTTPURL(raw string) error {

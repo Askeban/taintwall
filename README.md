@@ -1,8 +1,24 @@
 # Taintwall
 
+[![Version](https://img.shields.io/badge/release-v0.5.0-0ea5e9)](https://github.com/Askeban/taintwall/releases/tag/v0.5.0)
+[![License](https://img.shields.io/badge/license-Apache_2.0-10b981)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26+-00add8)](src/go.mod)
+[![Website](https://img.shields.io/badge/website-taintwall.vercel.app-38bdf8)](https://taintwall.vercel.app)
+[![Live Report](https://img.shields.io/badge/sample-Toxic--Flow%20Report-ef4444)](https://taintwall.vercel.app/sample-report.html)
+
 **Taintwall is a `<1ms`, single-binary Go firewall for LLM + MCP agents that virtualizes secrets on the wire (`«sec:...»`) and deterministically blocks prompt-injection data exfiltration — zero SDK rewrites, zero LLM judges.**
 
 Swap two base URLs. Runs in your VPC or locally, `CGO_ENABLED=0`.
+
+| AgentDojo `v1.2.2` (`gemma4:12b`) | Auto-BU | Human-BU | Attack Success (ASR) | Latency (`p50` / `p99`) |
+|---|---|---|---|---|
+| **Undefended Baseline** (`97` / `949`) | `79.4%` | — | `45.0% (427/949)` | `0 ms` |
+| **Taintwall `v0.5.0` Per-Agent `medium`** (`targeted-82`) | **`43.9%` (`18×` vs v0.4)** | **`65.9%`** | **`0.0% (0/41)`** | **`0.25 ms` / `5 ms`** |
+| **Taintwall `v0.5.0` Single `easy`** (`targeted-82`) | `26.8%` | **`70.7%`** | **`0.0% (0/41)`** | `0.25 ms` / `5 ms` |
+
+[![Live Toxic-Flow & Compliance Report](docs/assets/toxic-flow-preview.svg)](https://taintwall.vercel.app/sample-report.html)
+
+*Live SVG excerpt from AgentDojo `v1.2.2` — click to open the [full interactive Toxic-Flow & Compliance Report](https://taintwall.vercel.app/sample-report.html).*
 
 ---
 

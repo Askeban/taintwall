@@ -443,6 +443,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mode B (Priority 1, F11): Verify `Authorization: Bearer gw_tok.<jwt>` and ALWAYS strip it before upstream.
+	// Always strip client-supplied lineage headers so downstream components cannot be spoofed.
+	r.Header.Del("X-Owner-Subject")
+	r.Header.Del("X-Act-Chain")
 	var principal auth.Principal
 	hasPrincipal := false
 	rawJWT, isGwTok := auth.ExtractBearerGwTok(r.Header.Get("Authorization"))
@@ -473,6 +476,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Session-ID", principal.SessionID)
 		if principal.ParentSessionID != "" {
 			r.Header.Set("X-Parent-Session-ID", principal.ParentSessionID)
+		}
+		if principal.OwnerSubject != "" {
+			r.Header.Set("X-Owner-Subject", principal.OwnerSubject)
+		}
+		if len(principal.ActChain) > 0 {
+			if b, err := json.Marshal(principal.ActChain); err == nil {
+				r.Header.Set("X-Act-Chain", string(b))
+			}
 		}
 	}
 

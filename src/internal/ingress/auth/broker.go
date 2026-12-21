@@ -26,6 +26,8 @@ type Principal struct {
 	AgentID         string
 	SessionID       string
 	ParentSessionID string
+	OwnerSubject    string
+	ActChain        []string
 	AllowedScopes   []string
 	TokenJTI        string
 	ExpiresAt       time.Time

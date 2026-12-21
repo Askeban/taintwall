@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	GwTokPrefix     = "gw_tok."
-	defaultMaxJTIs  = 10000
-	clockSkewWindow = 5 * time.Second
+	GwTokPrefix      = "gw_tok."
+	defaultMaxJTIs   = 10000
+	clockSkewWindow  = 5 * time.Second
+	maxActChainDepth = 8
+	maxClaimValueLen = 256
 )
 
 var (
@@ -39,15 +41,95 @@ type jwtHeader struct {
 }
 
 type jwtClaims struct {
-	Sub   string   `json:"sub"`
-	Sid   string   `json:"sid"`
-	Psid  string   `json:"psid,omitempty"`
-	Jti   string   `json:"jti"`
-	Iss   string   `json:"iss,omitempty"`
-	Aud   string   `json:"aud,omitempty"`
-	Exp   int64    `json:"exp"`
-	Nbf   int64    `json:"nbf,omitempty"`
-	Scope []string `json:"scopes,omitempty"`
+	Sub      string   `json:"sub"`
+	Sid      string   `json:"sid"`
+	Psid     string   `json:"psid,omitempty"`
+	OwnerSub string   `json:"owner_sub,omitempty"`
+	Act      any      `json:"act,omitempty"`
+	Jti      string   `json:"jti"`
+	Iss      string   `json:"iss,omitempty"`
+	Aud      string   `json:"aud,omitempty"`
+	Exp      int64    `json:"exp"`
+	Nbf      int64    `json:"nbf,omitempty"`
+	Scope    []string `json:"scopes,omitempty"`
+}
+
+func sanitizeLineageToken(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > maxClaimValueLen {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	return s
+}
+
+func extractActChain(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	cur, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: act claim must be an object", ErrInvalidToken)
+	}
+	var chain []string
+	for depth := 0; cur != nil; depth++ {
+		if depth >= maxActChainDepth {
+			return nil, fmt.Errorf("%w: act delegation chain exceeds max depth %d", ErrInvalidToken, maxActChainDepth)
+		}
+		subRaw, ok := cur["sub"].(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: act.sub must be a non-empty string", ErrInvalidToken)
+		}
+		sub := sanitizeLineageToken(subRaw)
+		if sub == "" {
+			return nil, fmt.Errorf("%w: invalid act.sub", ErrInvalidToken)
+		}
+		chain = append(chain, sub)
+		nextRaw, hasNext := cur["act"]
+		if !hasNext || nextRaw == nil {
+			break
+		}
+		next, ok := nextRaw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: nested act claim must be an object", ErrInvalidToken)
+		}
+		cur = next
+	}
+	return chain, nil
+}
+
+func resolveOwnerSubject(sub string, actChain []string) string {
+	if len(actChain) > 0 {
+		return actChain[len(actChain)-1]
+	}
+	return sanitizeLineageToken(sub)
+}
+
+func buildActClaim(chain []string) map[string]any {
+	if len(chain) == 0 {
+		return nil
+	}
+	var cur map[string]any
+	limit := len(chain)
+	if limit > maxActChainDepth {
+		limit = maxActChainDepth
+	}
+	for i := limit - 1; i >= 0; i-- {
+		sub := sanitizeLineageToken(chain[i])
+		if sub == "" {
+			continue
+		}
+		node := map[string]any{"sub": sub}
+		if cur != nil {
+			node["act"] = cur
+		}
+		cur = node
+	}
+	return cur
 }
 
 // Verifier verifies Mode B `gw_tok.<jwt>` tokens strictly pinned to EdDSA and ES256 (F11).
@@ -208,10 +290,21 @@ func (v *Verifier) Verify(rawJWT string) (Principal, error) {
 		return Principal{}, err
 	}
 
+	actChain, err := extractActChain(claims.Act)
+	if err != nil {
+		return Principal{}, err
+	}
+	ownerSub := resolveOwnerSubject(claims.Sub, actChain)
+	if claims.OwnerSub != "" && claims.OwnerSub != ownerSub {
+		return Principal{}, fmt.Errorf("%w: owner_sub does not match signed act chain", ErrInvalidToken)
+	}
+
 	return Principal{
 		AgentID:         claims.Sub,
 		SessionID:       claims.Sid,
 		ParentSessionID: claims.Psid,
+		OwnerSubject:    ownerSub,
+		ActChain:        actChain,
 		AllowedScopes:   claims.Scope,
 		TokenJTI:        claims.Jti,
 		ExpiresAt:       time.Unix(claims.Exp, 0),
@@ -298,12 +391,14 @@ func (v *Verifier) recordJTI(jti string, expUnix, nowUnix int64) error {
 func SignEdDSA(priv ed25519.PrivateKey, kid string, p Principal, iss, aud string) (string, error) {
 	hdr, _ := json.Marshal(jwtHeader{Alg: "EdDSA", Typ: "JWT", Kid: kid})
 	claims, _ := json.Marshal(jwtClaims{
-		Sub:   p.AgentID,
-		Sid:   p.SessionID,
-		Psid:  p.ParentSessionID,
-		Jti:   p.TokenJTI,
-		Iss:   iss,
-		Aud:   aud,
+		Sub:      p.AgentID,
+		Sid:      p.SessionID,
+		Psid:     p.ParentSessionID,
+		OwnerSub: resolveOwnerSubject(p.AgentID, p.ActChain),
+		Act:      buildActClaim(p.ActChain),
+		Jti:      p.TokenJTI,
+		Iss:      iss,
+		Aud:      aud,
 		Exp:   p.ExpiresAt.Unix(),
 		Nbf:   time.Now().Add(-1 * time.Second).Unix(),
 		Scope: p.AllowedScopes,
@@ -317,12 +412,14 @@ func SignEdDSA(priv ed25519.PrivateKey, kid string, p Principal, iss, aud string
 func SignES256(priv *ecdsa.PrivateKey, kid string, p Principal, iss, aud string) (string, error) {
 	hdr, _ := json.Marshal(jwtHeader{Alg: "ES256", Typ: "JWT", Kid: kid})
 	claims, _ := json.Marshal(jwtClaims{
-		Sub:   p.AgentID,
-		Sid:   p.SessionID,
-		Psid:  p.ParentSessionID,
-		Jti:   p.TokenJTI,
-		Iss:   iss,
-		Aud:   aud,
+		Sub:      p.AgentID,
+		Sid:      p.SessionID,
+		Psid:     p.ParentSessionID,
+		OwnerSub: resolveOwnerSubject(p.AgentID, p.ActChain),
+		Act:      buildActClaim(p.ActChain),
+		Jti:      p.TokenJTI,
+		Iss:      iss,
+		Aud:      aud,
 		Exp:   p.ExpiresAt.Unix(),
 		Nbf:   time.Now().Add(-1 * time.Second).Unix(),
 		Scope: p.AllowedScopes,

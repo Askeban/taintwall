@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -313,12 +314,37 @@ func (s *Store) InsertDecision(ctx context.Context, rec DecisionRecord) error {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", nextSeq, prevHash, string(recJSON))))
 	entryHash := hex.EncodeToString(sum[:])
 
+	var sigKeyID, sigB64 string
+	var signedAtMs int64
+	s.signerMu.RLock()
+	priv := s.signer
+	s.signerMu.RUnlock()
+	if len(priv) == ed25519.PrivateKeySize {
+		signedAtMs = time.Now().UnixMilli()
+		sr, sErr := SignReceipt(priv, ReceiptPayload{
+			ReceiptVersion: ReceiptVersion,
+			Alg:            ReceiptAlg,
+			EphemeralKey:   false,
+			ChainSeq:       nextSeq,
+			PrevHash:       prevHash,
+			EntryHash:      entryHash,
+			SignedAtMs:     signedAtMs,
+			Decision:       json.RawMessage(recJSON),
+		})
+		if sErr != nil {
+			return fmt.Errorf("inline sign decision receipt: %w", sErr)
+		}
+		sigKeyID = sr.Payload.KeyID
+		sigB64 = sr.SignatureB64
+	}
+
 	_, err = conn.ExecContext(ctx, `
 INSERT INTO decisions (
     decision_id, session_id, agent_id, trace_id, seq, prev_hash, entry_hash,
     ts_ms, turn, action, rule_layer, rule_id,
-    trifecta_legs, prr_bps, target_arg_provenance, record_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    trifecta_legs, prr_bps, target_arg_provenance, record_json,
+    sig_key_id, signed_at_ms, signature_b64
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		rec.DecisionID,
 		rec.SessionID,
@@ -336,6 +362,9 @@ INSERT INTO decisions (
 		prrBps,
 		provStatus,
 		string(recJSON),
+		sigKeyID,
+		signedAtMs,
+		sigB64,
 	)
 	if err != nil {
 		return err
@@ -634,15 +663,24 @@ func (s *Store) ToxicSinkLabels(ctx context.Context, sessionFilter string) (map[
 	return out, rows.Err()
 }
 
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // VerifyDecisionChain verifies the SHA-256 hash chain AND SQL column parity over all `decisions` rows.
 func (s *Store) VerifyDecisionChain(ctx context.Context) (ChainVerifyResult, error) {
-	res := ChainVerifyResult{Valid: true}
 	if s == nil || s.db == nil {
-		return res, nil
+		return ChainVerifyResult{Valid: true}, nil
 	}
+	return verifyDecisionChainQueryer(ctx, s.db)
+}
+
+func verifyDecisionChainQueryer(ctx context.Context, q sqlQueryer) (ChainVerifyResult, error) {
+	res := ChainVerifyResult{Valid: true}
 
 	var negCount int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq < 0`).Scan(&negCount); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq < 0`).Scan(&negCount); err != nil {
 		return ChainVerifyResult{}, fmt.Errorf("count negative seq decisions: %w", err)
 	}
 	if negCount > 0 {
@@ -652,7 +690,7 @@ func (s *Store) VerifyDecisionChain(ctx context.Context) (ChainVerifyResult, err
 	}
 
 	var taintedLegacy int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq = 0 AND (entry_hash != '' OR prev_hash != '')`).Scan(&taintedLegacy); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq = 0 AND (entry_hash != '' OR prev_hash != '')`).Scan(&taintedLegacy); err != nil {
 		return ChainVerifyResult{}, fmt.Errorf("check seq=0 hash fields: %w", err)
 	}
 	if taintedLegacy > 0 {
@@ -661,13 +699,31 @@ func (s *Store) VerifyDecisionChain(ctx context.Context) (ChainVerifyResult, err
 		return res, nil
 	}
 
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq = 0`).Scan(&res.LegacyRows); err != nil {
+	var partialSig int
+	if err := q.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM decisions
+WHERE (sig_key_id != '' OR signature_b64 != '' OR signed_at_ms != 0)
+  AND NOT (sig_key_id != '' AND signature_b64 != '' AND signed_at_ms > 0)
+`).Scan(&partialSig); err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("check inline signature metadata: %w", err)
+	}
+	if partialSig > 0 {
+		res.Valid = false
+		res.Reason = fmt.Sprintf("found %d row(s) with corrupted partial inline signature metadata", partialSig)
+		return res, nil
+	}
+
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE seq = 0`).Scan(&res.LegacyRows); err != nil {
 		return ChainVerifyResult{}, fmt.Errorf("count legacy decisions: %w", err)
 	}
 
 	var minChainedRowID, maxLegacyRowID int64
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(rowid), 0) FROM decisions WHERE seq > 0`).Scan(&minChainedRowID)
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM decisions WHERE seq = 0`).Scan(&maxLegacyRowID)
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(MIN(rowid), 0) FROM decisions WHERE seq > 0`).Scan(&minChainedRowID); err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("query min chained rowid: %w", err)
+	}
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM decisions WHERE seq = 0`).Scan(&maxLegacyRowID); err != nil {
+		return ChainVerifyResult{}, fmt.Errorf("query max legacy rowid: %w", err)
+	}
 	if minChainedRowID > 0 && maxLegacyRowID > minChainedRowID {
 		res.Valid = false
 		res.Reason = "found seq=0 row inserted or demoted after chained rows"
@@ -675,9 +731,9 @@ func (s *Store) VerifyDecisionChain(ctx context.Context) (ChainVerifyResult, err
 		return res, nil
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
-SELECT decision_id, session_id, agent_id, trace_id, ts_ms, action, rule_layer, rule_id,
-       trifecta_legs, seq, prev_hash, entry_hash, record_json
+	rows, err := q.QueryContext(ctx, `
+SELECT decision_id, session_id, agent_id, trace_id, ts_ms, turn, action, rule_layer, rule_id,
+       trifecta_legs, prr_bps, target_arg_provenance, seq, prev_hash, entry_hash, record_json
 FROM decisions
 WHERE seq > 0
 ORDER BY seq ASC, rowid ASC`)
@@ -689,11 +745,11 @@ ORDER BY seq ASC, rowid ASC`)
 	expectedSeq := int64(1)
 	expectedPrev := decisionGenesisHash
 	for rows.Next() {
-		var decID, sessID, agentID, traceID, action, ruleLayer, ruleID, prevHash, entryHash, rawJSON string
+		var decID, sessID, agentID, traceID, action, ruleLayer, ruleID, provStatus, prevHash, entryHash, rawJSON string
 		var tsMs, seq int64
-		var trifectaLegs int
-		if err := rows.Scan(&decID, &sessID, &agentID, &traceID, &tsMs, &action, &ruleLayer, &ruleID,
-			&trifectaLegs, &seq, &prevHash, &entryHash, &rawJSON); err != nil {
+		var turn, trifectaLegs, prrBps int
+		if err := rows.Scan(&decID, &sessID, &agentID, &traceID, &tsMs, &turn, &action, &ruleLayer, &ruleID,
+			&trifectaLegs, &prrBps, &provStatus, &seq, &prevHash, &entryHash, &rawJSON); err != nil {
 			return ChainVerifyResult{}, fmt.Errorf("scan decision chain: %w", err)
 		}
 		res.ChainedRows++
@@ -732,15 +788,22 @@ ORDER BY seq ASC, rowid ASC`)
 			res.TotalRows = res.ChainedRows + res.LegacyRows
 			return res, nil
 		}
+		expectedProv := parsed.TargetArgProvenance.Status
+		if expectedProv == "" {
+			expectedProv = "N/A"
+		}
 		if parsed.DecisionID != decID ||
 			parsed.SessionID != sessID ||
 			parsed.AgentID != agentID ||
 			parsed.TraceID != traceID ||
 			parsed.TimestampMs != tsMs ||
+			parsed.Turn != turn ||
 			parsed.Action != action ||
 			parsed.RuleLayer != ruleLayer ||
 			parsed.RuleID != ruleID ||
-			parsed.TrifectaLegs.Count != trifectaLegs {
+			parsed.TrifectaLegs.Count != trifectaLegs ||
+			int(parsed.PrivilegeReductionRatio*10000) != prrBps ||
+			expectedProv != provStatus {
 			res.Valid = false
 			res.BrokenSeq = seq
 			res.BrokenDecisionID = decID

@@ -115,6 +115,8 @@ type Config struct {
 	ApprovalTTL          time.Duration               `yaml:"approval_ttl,omitempty"`
 	AuditRingSize        int                         `yaml:"audit_ring_size,omitempty"`
 	AuditOverflow        AuditOverflowPolicy         `yaml:"audit_overflow"`
+	AuditSigningKey      string                      `yaml:"audit_signing_key,omitempty"`
+	AuditSigningKeyEnv   string                      `yaml:"audit_signing_key_env,omitempty"`
 	AllowedOutputDomains []string                    `yaml:"allowed_output_domains"`
 	TrustedTargets       []string                    `yaml:"trusted_targets,omitempty"`
 	Auth                 AuthConfig                  `yaml:"auth,omitempty"`
@@ -361,6 +363,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxRepeatToolCalls < 0 {
 		return fmt.Errorf("max_repeat_tool_calls must be >= 0, got %d", c.MaxRepeatToolCalls)
+	}
+	if strings.TrimSpace(c.AuditSigningKey) != "" && strings.TrimSpace(c.AuditSigningKeyEnv) != "" {
+		return fmt.Errorf("audit_signing_key and audit_signing_key_env are mutually exclusive")
 	}
 	if strings.TrimSpace(c.OtelEndpoint) != "" {
 		if err := validateHTTPURL(c.OtelEndpoint); err != nil {

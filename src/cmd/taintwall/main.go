@@ -26,7 +26,7 @@ import (
 	"github.com/sec-company/taintwall/internal/report"
 )
 
-var version = "0.5.0"
+var version = "0.6.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -64,8 +64,16 @@ func main() {
 			log.Fatalf("taintwall report: %v", err)
 		}
 	case "demo":
-		if err := runDemo(); err != nil {
+		if err := runDemo(os.Args[2:]); err != nil {
 			log.Fatalf("taintwall demo: %v", err)
+		}
+	case "check":
+		code, err := runCheck(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "taintwall check: %v\n", err)
+		}
+		if code != 0 {
+			os.Exit(code)
 		}
 	case "version", "--version", "-v":
 		fmt.Printf("taintwall %s\n", version)
@@ -147,6 +155,19 @@ func runServe(args []string, forcedMode config.Mode) error {
 		return fmt.Errorf("open audit db: %w", err)
 	}
 	defer func() { _ = store.Close() }()
+
+	if strings.TrimSpace(cfg.AuditSigningKey) != "" || strings.TrimSpace(cfg.AuditSigningKeyEnv) != "" {
+		priv, kErr := loadSigningKeyFromSources(cfg.AuditSigningKey, cfg.AuditSigningKeyEnv)
+		if kErr != nil {
+			return fmt.Errorf("load audit signing key: %w", kErr)
+		}
+		if sErr := store.SetSigner(priv); sErr != nil {
+			clear(priv)
+			return fmt.Errorf("configure audit signing key: %w", sErr)
+		}
+		clear(priv)
+		logger.Printf("INFO inline Ed25519 audit receipt signing enabled key_id=%s", shortHash(store.SignerKeyID()))
+	}
 
 	proxy, err := httpproxy.NewProxy(cfg, logger, nil, httpproxy.WithAuditStore(store))
 	if err != nil {
@@ -282,6 +303,16 @@ func runPropose(args []string) error {
 }
 
 func runAudit(args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "keygen":
+			return runAuditKeygen(args[1:])
+		case "export-receipts":
+			return runAuditExportReceipts(args[1:])
+		case "verify-receipt":
+			return runAuditVerifyReceipt(args[1:])
+		}
+	}
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
 	dbPath := fs.String("db", config.DefaultDBPath, "path to SQLite database")
 	lastFlag := fs.Bool("last", false, "render only the most recent decision")
@@ -703,7 +734,11 @@ Usage:
   taintwall policy import --file <policy.yaml> [--mode merge|replace] [--api http://127.0.0.1:8081] [--token <tok>]
   taintwall kill [--session <id>] [--agent <id>] [--reason "..."] [--api http://127.0.0.1:8081] [--token <tok>]
   taintwall audit [--db taintwall.db] [--last] [--verify] [--session <id>] [--agent <id>] [--json] [--approve <id>] [--api <url>] [--token <tok>]
+  taintwall audit keygen [--out taintwall-audit.key] [--pub taintwall-audit.key.pub] [--force] [--json]
+  taintwall audit export-receipts [--db taintwall.db] [--out receipts|bundle.json|-] [--session <id>] [--key priv.pem|--key-env ENV] [--resign] [--write-pubkey pub.pem]
+  taintwall audit verify-receipt <file|dir> --pubkey <public.pem> [--strict-chain=true|false] [--reject-ephemeral] [--json]
+  taintwall check [--text <str|->] [--url <url|->] [--tool-desc <str>] [--tool-schema <json>] [--allowed-domains <csv>] [--json]  (static single-payload scan; not stateful multi-turn IFC)
   taintwall report [--db taintwall.db] [--out toxic-flow-report.html] [--session <id>]
-  taintwall demo      (offline <10s Lethal Trifecta + opaque handle demo)
+  taintwall demo [--report demo.html] [--receipts-dir ./receipts]  (offline <10s Lethal Trifecta + opaque handle demo)
   taintwall version`)
 }

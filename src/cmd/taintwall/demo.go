@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -17,9 +18,20 @@ import (
 	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/propose"
+	"github.com/sec-company/taintwall/internal/report"
 )
 
-func runDemo() error {
+func runDemo(args []string) error {
+	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
+	reportPath := fs.String("report", "", "optional output path for standalone HTML/SVG Toxic-Flow Report")
+	receiptsDir := fs.String("receipts-dir", "", "optional directory to export ephemeral Ed25519-signed receipts + signer.pub")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
 	start := time.Now()
 	tmpDir, err := os.MkdirTemp("", "taintwall-demo-*")
 	if err != nil {
@@ -127,6 +139,45 @@ func runDemo() error {
 	if recs, _ := store.ListDecisions(context.Background(), sid, 1); len(recs) > 0 {
 		fmt.Print(renderDecisionASCII(recs[0]))
 	}
+
+	if rp := strings.TrimSpace(*reportPath); rp != "" {
+		htmlBytes, err := report.GenerateHTML(context.Background(), store, "")
+		if err != nil {
+			return fmt.Errorf("generate demo report: %w", err)
+		}
+		if dir := filepath.Dir(rp); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return fmt.Errorf("create report dir %q: %w", dir, err)
+			}
+		}
+		if err := os.WriteFile(rp, htmlBytes, 0o600); err != nil {
+			return fmt.Errorf("write demo report %q: %w", rp, err)
+		}
+		fmt.Printf("\nReport written: %s (%d bytes)\n", rp, len(htmlBytes))
+	}
+
+	if rd := strings.TrimSpace(*receiptsDir); rd != "" {
+		pub, priv, err := audit.GenerateKeypair()
+		if err != nil {
+			return fmt.Errorf("generate ephemeral demo keypair: %w", err)
+		}
+		bundle, _, err := audit.ExportReceiptsToDir(context.Background(), store, rd, audit.ExportOptions{
+			Signer:       priv,
+			EphemeralKey: true,
+		})
+		if err != nil {
+			return fmt.Errorf("export demo receipts: %w", err)
+		}
+		pubPath := filepath.Join(rd, "signer.pub")
+		if err := audit.WritePublicKeyFile(pubPath, pub); err != nil {
+			return fmt.Errorf("write demo public key: %w", err)
+		}
+		fmt.Printf("\nSigned receipts written: %s (%d receipts, ephemeral_key=true, key_id=%s)\n",
+			rd, bundle.Count, shortHash(bundle.KeyID))
+		fmt.Printf("NOTE: Demo receipts use an ephemeral in-memory key (not persisted) — for production use `taintwall audit keygen`.\n")
+		fmt.Printf("Verify offline:\n  taintwall audit verify-receipt %s --pubkey %s\n", rd, pubPath)
+	}
+
 	fmt.Printf("\nDemo completed in %v (exit 0)\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }

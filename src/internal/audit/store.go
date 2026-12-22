@@ -9,6 +9,7 @@ package audit
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -100,7 +101,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     trifecta_legs         INTEGER NOT NULL DEFAULT 0,
     prr_bps               INTEGER NOT NULL DEFAULT 0,
     target_arg_provenance TEXT NOT NULL DEFAULT 'N/A',
-    record_json           TEXT NOT NULL
+    record_json           TEXT NOT NULL,
+    sig_key_id            TEXT NOT NULL DEFAULT '',
+    signed_at_ms          INTEGER NOT NULL DEFAULT 0,
+    signature_b64         TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_session ON decisions(session_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_decisions_agent ON decisions(agent_id, ts_ms);
@@ -165,10 +169,55 @@ type ObservedEvent struct {
 
 // Store wraps Taintwall's pure-Go SQLite WAL database.
 type Store struct {
-	db      *sql.DB
-	writeMu sync.Mutex
-	seqMu   sync.Mutex
-	seqMap  map[string]int64
+	db       *sql.DB
+	writeMu  sync.Mutex
+	seqMu    sync.Mutex
+	seqMap   map[string]int64
+	signerMu sync.RWMutex
+	signer   ed25519.PrivateKey
+}
+
+// SetSigner configures an optional Ed25519 private key for inline decision receipt signing.
+// Passing nil or an empty slice disables inline signing; malformed non-empty keys fail closed.
+func (s *Store) SetSigner(priv ed25519.PrivateKey) error {
+	if s == nil {
+		return nil
+	}
+	if len(priv) == 0 {
+		s.signerMu.Lock()
+		clear(s.signer)
+		s.signer = nil
+		s.signerMu.Unlock()
+		return nil
+	}
+	if len(priv) != ed25519.PrivateKeySize {
+		return fmt.Errorf("invalid Ed25519 private key length %d (expected %d)", len(priv), ed25519.PrivateKeySize)
+	}
+	cp := make(ed25519.PrivateKey, len(priv))
+	copy(cp, priv)
+	s.signerMu.Lock()
+	clear(s.signer)
+	s.signer = cp
+	s.signerMu.Unlock()
+	return nil
+}
+
+// SignerKeyID returns the active inline signing key_id (or "" when inline signing is disabled).
+func (s *Store) SignerKeyID() string {
+	if s == nil {
+		return ""
+	}
+	s.signerMu.RLock()
+	priv := s.signer
+	s.signerMu.RUnlock()
+	if len(priv) != ed25519.PrivateKeySize {
+		return ""
+	}
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		return ""
+	}
+	return KeyID(pub)
 }
 
 // Open opens (or creates) a SQLite WAL database at dbPath with busy_timeout=5000
@@ -219,6 +268,9 @@ func Open(dbPath string) (*Store, error) {
 		{"decisions", "seq", "INTEGER NOT NULL DEFAULT 0"},
 		{"decisions", "prev_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"decisions", "entry_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"decisions", "sig_key_id", "TEXT NOT NULL DEFAULT ''"},
+		{"decisions", "signed_at_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"decisions", "signature_b64", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "agent_id", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "ancestor_agent_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"session_states", "total_tool_calls", "INTEGER NOT NULL DEFAULT 0"},
@@ -243,9 +295,16 @@ func Open(dbPath string) (*Store, error) {
 	}, nil
 }
 
-// Close closes the underlying SQLite connection cleanly.
+// Close closes the underlying SQLite connection cleanly and zeroes any in-memory signing key.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	s.signerMu.Lock()
+	clear(s.signer)
+	s.signer = nil
+	s.signerMu.Unlock()
+	if s.db == nil {
 		return nil
 	}
 	return s.db.Close()

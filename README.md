@@ -21,15 +21,23 @@
 
 ---
 
-## Verify It Yourself (10-Second Offline Demo)
+## Verify It Yourself (10-Second Offline Demo & Receipt Proof)
 
-No API keys, no Go toolchain, and no external servers required. Download the prebuilt static binary for your OS and run the offline attack → block walkthrough:
+No API keys, no Go toolchain, and no external servers required. Download the prebuilt static binary for your OS, scan a payload, run the offline attack → block demo, and cryptographically verify the signed audit receipts offline:
 
 ```bash
 # macOS (Apple Silicon) — swap darwin-arm64 for darwin-amd64, linux-amd64, or linux-arm64
-curl -fsSL -o taintwall https://github.com/Askeban/taintwall/releases/download/v0.5.0/taintwall-v0.5.0-darwin-arm64
+curl -fsSL -o taintwall https://github.com/Askeban/taintwall/releases/download/v0.6.0/taintwall-v0.6.0-darwin-arm64
 chmod +x taintwall
-./taintwall demo
+
+# 1. Zero-config static payload check (secrets, SSRF, Stored-IPI, poisoned MCP tools)
+./taintwall check --url "http://169.254.169.254/latest/meta-data/" --json
+
+# 2. Offline Lethal Trifecta demo -> HTML/SVG report + Ed25519 signed receipts
+./taintwall demo --report demo-report.html --receipts-dir ./demo-receipts
+
+# 3. Verify the Ed25519 audit receipts completely offline (zero DB, zero network)
+./taintwall audit verify-receipt ./demo-receipts --pubkey ./demo-receipts/signer.pub
 ```
 
 <details>
@@ -37,13 +45,13 @@ chmod +x taintwall
 
 ```bash
 # Optional SHA-256 verification against the GitHub Release manifest
-curl -fsSL -O https://github.com/Askeban/taintwall/releases/download/v0.5.0/sha256sums.txt
-grep taintwall-v0.5.0-darwin-arm64 sha256sums.txt
+curl -fsSL -O https://github.com/Askeban/taintwall/releases/download/v0.6.0/sha256sums.txt
+grep taintwall-v0.6.0-darwin-arm64 sha256sums.txt
 
 # Or build from source (CGO_ENABLED=0)
 git clone https://github.com/Askeban/taintwall.git && cd taintwall
 cd src && CGO_ENABLED=0 go build -o ../taintwall ./cmd/taintwall && cd ..
-./taintwall demo
+./taintwall demo --report demo-report.html --receipts-dir ./demo-receipts
 
 # Or run via Docker Compose
 TAINTWALL_MCP_UPSTREAM="corp=http://host.docker.internal:9001/mcp" docker compose up
@@ -109,7 +117,7 @@ Different agent-security tools solve different parts of the boundary. Here is an
 | **LLM-Hop Control** | MCP only | Egress / MCP boundary | Post-hoc or inline text scan | **Dual Enforcement:** MCP `-32001` **+ raw-byte LLM `tools[]` strip** |
 | **Cross-Turn Intent / Provenance** | Stateless per call | Pattern + chain rules | Probabilistic (`100–300 ms`) | **Deterministic Turn-0 `M1` target provenance + `L1.5` DAG grants (`0.25 ms`)** |
 | **Local IDE `stdio` / TLS MITM** | Varies | **Yes (strong)** | No | **No** *(explicit v1 non-goal: zero-CA HTTP/SSE VPC proxy)* |
-| **Audit Evidence (OSS)** | Logs / OTLP | **Ed25519 signed receipts + Rekor** | Logs | **SHA-256 hash-chained SQLite WAL** (`audit --verify`) + OWASP `ASI01–10` + OTLP |
+| **Audit Evidence (OSS)** | Logs / OTLP | **Ed25519 signed receipts + Rekor** | Logs | **SHA-256 hash-chained SQLite WAL + offline/inline Ed25519 signed receipts** (`verify-receipt`) + OWASP `ASI01–10` + OTLP |
 
 ---
 
@@ -119,7 +127,8 @@ Different agent-security tools solve different parts of the boundary. Here is an
 - **What it does NOT stop:**
   - **Out-of-proxy execution:** Local `bash`/host subprocesses or direct HTTP sockets that bypass the proxy (Taintwall's F04 tail scanner detects unmonitored tool results *on the next LLM turn* and taints the session, but cannot stop an out-of-band socket before it fires).
   - **Prose-only hijacks with zero tool calls:** If an injected document convinces the model to return misleading text without calling any tool or emitting an untrusted URL/secret, deterministic IFC does not judge semantic truthfulness.
-  - **Benchmark & crypto scope:** Live AgentDojo runs above used local `gemma4:12b` (frontier OpenRouter runs are next). OSS audit logs are SHA-256 hash-chained on disk (proving tamper-evidence, not operator-independent Ed25519 signing).
+  - **Benchmark & crypto scope:** Live AgentDojo runs above used local `gemma4:12b` (frontier OpenRouter runs are next). OSS supports offline & optional inline Ed25519 signed audit receipts (`taintwall.receipt.v1`) with strict chain verification; KMS/HSM key custody and Rekor transparency-log anchoring are enterprise roadmap items.
+  - **Static vs. runtime scanning:** `taintwall check` is a zero-config `static-single-payload` scanner (secrets, SSRF, Stored-IPI, Day-0 tool poisoning); multi-turn Lethal Trifecta enforcement requires proxying live traffic through `taintwall serve`.
 - **Utility trade-off:** Strict coarse taint adds HITL friction until you either use Turn-0 `M1` target provenance or compile per-agent `allow_flows` via `observe → propose --per-agent`.
 
 <details>
@@ -174,8 +183,9 @@ Copy-paste SDK guides: [OpenAI SDK](docs/quickstarts/openai.md) | [Anthropic SDK
 | `taintwall serve` | Runs reverse proxy (`:8080`) + loopback JSON API (`127.0.0.1:8081/api/v1/{health,metrics,sessions,audit,policy,kill}`) |
 | `taintwall policy import` | Atomically hot-reloads per-agent allowlists, flow transitions, `allow_flows`, budgets, pins, and CEL rules (`--mode merge\|replace`, or `SIGHUP`) |
 | `taintwall kill` | One-click emergency session/agent revocation (`--session`, `--agent`, `--reason`) clearing handles & pending HITL |
-| `taintwall audit` | Prints causal Decision-Reason trees (`--last`, `--session`, `--agent`, `--json`), handles `--approve <id>`, or verifies SHA-256 hash chains (`--verify`) |
-| `taintwall demo` | `<10s` offline Lethal Trifecta + opaque handle demo |
+| `taintwall audit` | Prints causal Decision-Reason trees (`--last`, `--session`, `--agent`, `--json`), handles `--approve <id>`, verifies SHA-256 chains (`--verify`), and manages offline Ed25519 receipts (`keygen`, `export-receipts`, `verify-receipt`) |
+| `taintwall check` | Zero-config `static-single-payload` scanner (`--text`, `--url`, `--tool-desc`, `--tool-schema`, `--allowed-domains`, `--json`; exit `0` clean, `2` blocked, never echoes raw secrets) |
+| `taintwall demo` | `<10s` offline Lethal Trifecta + opaque handle demo (`--report demo.html`, `--receipts-dir ./receipts`) |
 | `taintwall version` | Prints binary version |
 
 | Preset | `C0` Internal Write | `C0` Egress | `C1` Context Egress-Capable (`internal`) | `C2` Secret / `3rd-Party` / `SSRF` / `C4` |

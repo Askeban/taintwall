@@ -2,6 +2,21 @@
 
 All notable changes to **Taintwall** are documented in this file.
 
+## [0.6.0] - 2026-12-23
+
+OSS Ed25519 offline/inline audit receipts, `taintwall demo --report --receipts-dir`, and the zero-config `taintwall check` static payload scanner (zero new Go module dependencies).
+
+### Added & Hardened
+- **Ed25519-Signed Offline & Inline Audit Receipts (`src/internal/audit/receipt.go`, `receipt_export.go`, `store.go`, `store_slice3.go`, `src/cmd/taintwall/audit_receipts_cli.go`):**
+  - Added `taintwall audit keygen` (atomic `0600` PKCS#8 private key / `0644` PKIX public key), `taintwall audit export-receipts` (per-receipt directory, single `.json` bundle, or `-` stdout; `--session`, `--key` / `--key-env`, `--resign`, `--write-pubkey`), and pure-offline `taintwall audit verify-receipt <file|dir> --pubkey <pub.pem>` (`--strict-chain`, `--reject-ephemeral`, `--json`, zero DB/network).
+  - Enforces RFC 8785 JCS canonicalization, `"taintwall.receipt.v1\n"` domain separation, strict 32-byte Ed25519 public keys / canonical 64-byte base64 signatures, exact-case JSON key allowlists, duplicate-key/trailing-token rejection, `entry_hash` decision binding, single read-only SQLite snapshot exports, fail-closed mixed signed/unsigned detection, open-FD `0600` + regular-file verification, and default `strict_chain=true` on bundles (preventing unsigned scope downgrade).
+  - Added optional inline signing in `taintwall serve` via `audit_signing_key` / `audit_signing_key_env` (mutually exclusive, `0µs` HTTP proxy hot-path delta, additive `ensureColumn` migration for v0.5.0 SQLite DBs, key bytes zeroed on `Store.Close()`).
+- **One-Command Demo Report & Ephemeral Receipts (`src/cmd/taintwall/demo.go`):**
+  - Added `taintwall demo --report <path>` (`0600` standalone HTML/SVG Toxic-Flow Report) and `--receipts-dir <dir>` (ephemeral in-memory Ed25519-signed receipts stamped `ephemeral_key=true` + `signer.pub` + exact 1-line `verify-receipt` command).
+- **Zero-Config Static Payload Scanner (`src/cmd/taintwall/check.go`):**
+  - Added `taintwall check` (`--text [str|-]`, `--url [url|-]`, `--tool-desc`, `--tool-schema`, `--tool-name`, `--allowed-domains`, `--json`) reusing Taintwall's F07 secret scanner, C4 Stored-IPI body guard, F05 SSRF/URL guard, and L0 Day-0 tool-poisoning scanner (`exit 0` clean, `exit 2` blocked, `exit 1` usage; emits `scope=static-single-payload`; handles `\uXXXX`-escaped secrets + IPI cleanly; never echoes raw secrets or CLI args).
+- **Verification:** Full `go vet`, `go test -count=1 ./...`, `go test -race -count=1 ./...`, and E2E suite ([v06_receipts_check_demo_test.go](src/tests/v06_receipts_check_demo_test.go)) pass (`~62 µs/receipt` offline verify; `16 ms` full demo + report + receipts).
+
 ## [0.5.0] - 2026-12-17
 
 Stage 1 AgentDojo/runtime fixes and Stage 2 Layer 1.5 Per-Agent Workflow Grants (`taintwall propose --per-agent`).

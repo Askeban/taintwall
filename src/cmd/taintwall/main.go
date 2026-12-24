@@ -563,7 +563,9 @@ func runPolicy(args []string) error {
 			}
 			fmt.Printf("imported %d Gitleaks RE2 rules to %s (%d skipped PCRE/invalid)\n", len(rep.Imported), *outPath, len(rep.Skipped))
 		} else {
-			fmt.Print(string(yamlBytes))
+			if _, err := os.Stdout.Write(yamlBytes); err != nil {
+				return fmt.Errorf("write stdout: %w", err)
+			}
 			fmt.Fprintf(os.Stderr, "# imported=%d skipped=%d\n", len(rep.Imported), len(rep.Skipped))
 		}
 		for _, w := range rep.Warnings {

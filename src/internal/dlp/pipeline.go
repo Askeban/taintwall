@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -199,6 +200,12 @@ type jsonLeafRef struct {
 	end   int
 }
 
+type nestedJSONFrame struct {
+	root  *any
+	set   func(any)
+	dirty bool
+}
+
 func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest, root any) PipelineResult {
 	res := PipelineResult{
 		Bytes:                 req.PayloadBytes,
@@ -207,14 +214,31 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 	enforce := req.Mode == string(config.ModeEnforce)
 
 	var leaves []*jsonLeafRef
-	var collect func(v any, depth, nestedDepth int, setFn func(any))
-	collect = func(v any, depth, nestedDepth int, setFn func(any)) {
+	var nestedFrames []*nestedJSONFrame
+	leafModified := false
+
+	var collect func(v any, depth, nestedDepth int, setFn func(any), ownerFrame *nestedJSONFrame)
+	collect = func(v any, depth, nestedDepth int, setFn func(any), ownerFrame *nestedJSONFrame) {
 		if depth > maxJSONWalkDepth {
 			return
 		}
 		switch typed := v.(type) {
 		case string:
-			// Unconditionally escape spoofed «sec:...» handles on decoded strings (fixes H6).
+			// Stage-2 parity: descend into serialized JSON strings BEFORE running RevirtualizeEchoes
+			// so large 64-bit integers inside nested JSON are preserved via json.Decoder.UseNumber().
+			if nestedDepth < maxNestedJSONUnescape {
+				if inner, ok := decodeJSONStrict([]byte(typed)); ok {
+					innerRoot := inner
+					frame := &nestedJSONFrame{root: &innerRoot, set: setFn}
+					startLeafIdx := len(leaves)
+					collect(innerRoot, depth+1, nestedDepth+1, func(nv any) { innerRoot = nv }, frame)
+					if len(leaves) > startLeafIdx {
+						nestedFrames = append(nestedFrames, frame)
+						return
+					}
+				}
+			}
+			// Unconditionally escape spoofed «sec:...» handles on final decoded strings (fixes H6).
 			clean := string(handles.EscapeUntrustedHandles([]byte(typed)))
 			if enforce && p != nil && p.handleStore != nil {
 				rev, echoCount := p.handleStore.RevirtualizeEchoes(req.SessionID, []byte(clean))
@@ -223,50 +247,21 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 					res.VirtualizedCount += echoCount
 				}
 			}
-			// Stage-2 parity: if this string leaf is itself a serialized JSON object/array,
-			// descend up to maxNestedJSONUnescape levels so double-encoded `\uXXXX` secrets are caught.
-			if nestedDepth < maxNestedJSONUnescape {
-				if inner, ok := decodeJSONStrict([]byte(clean)); ok {
-					innerRoot := inner
-					startLeafIdx := len(leaves)
-					collect(innerRoot, depth+1, nestedDepth+1, func(nv any) { innerRoot = nv })
-					if len(leaves) > startLeafIdx {
-						// Wrap leaf setters so any mutation inside nested JSON re-encodes into parent string.
-						for i := startLeafIdx; i < len(leaves); i++ {
-							origSet := leaves[i].set
-							leaves[i].set = func(ns string) {
-								origSet(ns)
-								var nb bytes.Buffer
-								nenc := json.NewEncoder(&nb)
-								nenc.SetEscapeHTML(false)
-								if nenc.Encode(innerRoot) == nil {
-									encStr := strings.TrimSuffix(nb.String(), "\n")
-									if setFn != nil {
-										setFn(encStr)
-									}
-								}
-							}
-						}
-						if clean != typed && enforce && setFn != nil {
-							var nb bytes.Buffer
-							nenc := json.NewEncoder(&nb)
-							nenc.SetEscapeHTML(false)
-							if nenc.Encode(innerRoot) == nil {
-								setFn(strings.TrimSuffix(nb.String(), "\n"))
-							}
-						}
-						return
-					}
-				}
-			}
 			if clean != typed && enforce && setFn != nil {
 				setFn(clean)
+				leafModified = true
+				if ownerFrame != nil {
+					ownerFrame.dirty = true
+				}
 			}
 			ref := &jsonLeafRef{
 				val: clean,
 				set: func(s string) {
 					if setFn != nil {
 						setFn(s)
+					}
+					if ownerFrame != nil {
+						ownerFrame.dirty = true
 					}
 				},
 			}
@@ -276,25 +271,62 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 				idx := i
 				collect(typed[idx], depth+1, nestedDepth, func(nv any) {
 					typed[idx] = nv
-				})
+				}, ownerFrame)
 			}
 		case map[string]any:
 			keys := make([]string, 0, len(typed))
 			for k := range typed {
 				keys = append(keys, k)
 			}
-			sortStrings(keys)
+			sort.Strings(keys)
 			for _, k := range keys {
-				key := k
-				collect(typed[key], depth+1, nestedDepth, func(nv any) {
-					typed[key] = nv
-				})
+				curKey := k
+				// Inspect object property names too (RFC-002 key-inspection requirement).
+				cleanKey := string(handles.EscapeUntrustedHandles([]byte(curKey)))
+				if enforce && p != nil && p.handleStore != nil {
+					rev, echoCount := p.handleStore.RevirtualizeEchoes(req.SessionID, []byte(cleanKey))
+					if echoCount > 0 {
+						cleanKey = string(rev)
+						res.VirtualizedCount += echoCount
+					}
+				}
+				if cleanKey != curKey && enforce {
+					val := typed[curKey]
+					delete(typed, curKey)
+					typed[cleanKey] = val
+					curKey = cleanKey
+					leafModified = true
+					if ownerFrame != nil {
+						ownerFrame.dirty = true
+					}
+				}
+				keyName := curKey
+				keyRef := &jsonLeafRef{
+					val: keyName,
+					set: func(newKey string) {
+						if newKey == keyName {
+							return
+						}
+						if val, exists := typed[keyName]; exists {
+							delete(typed, keyName)
+							typed[newKey] = val
+							keyName = newKey
+						}
+						if ownerFrame != nil {
+							ownerFrame.dirty = true
+						}
+					},
+				}
+				leaves = append(leaves, keyRef)
+				collect(typed[keyName], depth+1, nestedDepth, func(nv any) {
+					typed[keyName] = nv
+				}, ownerFrame)
 			}
 		}
 	}
 
 	rootVal := root
-	collect(rootVal, 0, 0, func(nv any) { rootVal = nv })
+	collect(rootVal, 0, 0, func(nv any) { rootVal = nv }, nil)
 
 	// Coalesce all decoded string leaves into a single newline-delimited buffer so Tier-2/3
 	// external providers perform a SINGLE HTTP/UDS round-trip per MCP response.
@@ -350,7 +382,7 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 		}
 	}
 
-	modified := res.VirtualizedCount > 0 || !bytes.Equal(handles.EscapeUntrustedHandles(req.PayloadBytes), req.PayloadBytes)
+	modified := leafModified || res.VirtualizedCount > 0
 	for li, lf := range leaves {
 		if len(leafSpans[li]) == 0 {
 			continue
@@ -371,6 +403,19 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 		if changed {
 			lf.set(string(newVal))
 			modified = true
+		}
+	}
+
+	// Re-encode modified nested JSON strings ONCE each in bottom-up order.
+	for _, nf := range nestedFrames {
+		if !nf.dirty || nf.set == nil {
+			continue
+		}
+		var nb bytes.Buffer
+		nenc := json.NewEncoder(&nb)
+		nenc.SetEscapeHTML(false)
+		if err := nenc.Encode(*nf.root); err == nil {
+			nf.set(strings.TrimSuffix(nb.String(), "\n"))
 		}
 	}
 
@@ -502,12 +547,18 @@ func (p *Pipeline) runAllTiers(ctx context.Context, req DLPInspectRequest, work 
 				}
 			}
 		} else {
-			// In observe mode, scrub active session echoes on the outbound external copy (fixes H5).
-			egressBase := work
+			// Mask Tier-0/1 secrets in the original coordinate space first (preserves 1:1 byte offsets).
+			// In observe mode, also scrub any active-session echoes on the outbound external copy
+			// (observe never splices returned spans back into work, so echo scrubbing cannot misalign wire bytes).
+			maskedWork := maskTier01Secrets(work, allSpans)
+			observeEchoShifted := false
 			if !enforce && p.handleStore != nil {
-				egressBase, _ = p.handleStore.RevirtualizeEchoes(req.SessionID, work)
+				scrubbed, echoCount := p.handleStore.RevirtualizeEchoes(req.SessionID, maskedWork)
+				if echoCount > 0 {
+					maskedWork = scrubbed
+					observeEchoShifted = true
+				}
 			}
-			maskedWork := maskTier01Secrets(egressBase, allSpans)
 			extReq := req
 			extReq.PayloadBytes = maskedWork
 			for _, prov := range p.providers {
@@ -515,8 +566,8 @@ func (p *Pipeline) runAllTiers(ctx context.Context, req DLPInspectRequest, work 
 					continue
 				}
 				pRes, err := prov.Inspect(ctx, extReq)
-				if err == nil {
-					// Re-validate spans against original unmasked `work` so multi-byte runes cannot be split (fixes H5b).
+				if err == nil && !observeEchoShifted {
+					// Re-validate spans against original unmasked `work` so multi-byte runes cannot be split.
 					err = ValidateSpans(work, pRes.Spans)
 				}
 				if err != nil {
@@ -554,6 +605,12 @@ func (p *Pipeline) runAllTiers(ctx context.Context, req DLPInspectRequest, work 
 }
 
 func (p *Pipeline) applyPairedVeilgateHeaders(req DLPInspectRequest, rawPayload []byte, localSpanCount int, res *PipelineResult) {
+	// RFC-002 confidentiality fallback: elevate sensitivity on literal "[REDACTED]" sentinel
+	// even when paired_veilgate is disabled or no attested X-DLP-Hits header was received.
+	hasRedactedSentinel := bytes.Contains(rawPayload, []byte("[REDACTED]"))
+	if hasRedactedSentinel {
+		res.ElevateSensitive = true
+	}
 	if p == nil || !p.cfg.PairedVeilgate.Enabled || req.UpstreamHeaders == nil {
 		return
 	}
@@ -579,7 +636,7 @@ func (p *Pipeline) applyPairedVeilgateHeaders(req DLPInspectRequest, rawPayload 
 	res.ElevateSensitive = true
 	// Fail closed (C2_SECRET) if Veilgate flagged DLP hits and either bytes were pre-redacted
 	// OR Taintwall found 0 local spans (e.g., custom Veilgate pattern or custom replacement string).
-	if localSpanCount == 0 || bytes.Contains(rawPayload, []byte("[REDACTED]")) {
+	if localSpanCount == 0 || hasRedactedSentinel {
 		res.ElevateSecret = true
 		res.AllSecretsVirtualized = false
 	}
@@ -720,16 +777,9 @@ func collectJSONStrings(v any, depth, nestedDepth int, out *[]string) {
 			collectJSONStrings(elem, depth+1, nestedDepth, out)
 		}
 	case map[string]any:
-		for _, val := range typed {
+		for k, val := range typed {
+			*out = append(*out, k)
 			collectJSONStrings(val, depth+1, nestedDepth, out)
-		}
-	}
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
 }

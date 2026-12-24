@@ -226,7 +226,8 @@ func (e *CustomRuleEngine) Inspect(_ context.Context, req DLPInspectRequest) (DL
 		if rule.contexts != nil && !rule.contexts[req.ContentContext] {
 			continue
 		}
-		locs := rule.re.FindAllIndex(req.PayloadBytes, -1)
+		remaining := MaxSpansPerResponse - len(spans)
+		locs := rule.re.FindAllIndex(req.PayloadBytes, remaining+1)
 		for _, loc := range locs {
 			if loc[1] <= loc[0] {
 				continue // skip zero-length matches

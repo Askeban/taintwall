@@ -1102,9 +1102,12 @@ func (ic *Interceptor) FinalizeCalls(ctx context.Context, sess *taint.Session, p
 
 // VirtualizeSSECallData runs F01 EscapeUntrustedHandles + Reverse Secret Trie +
 // F07 secret virtualization + RFC-002 DLP on an SSE-framed MCP tools/call data event.
-func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Session, plan *RequestPlan, data []byte, upstreamHeaders map[string]string) ([]byte, int, bool) {
+func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Session, plan *RequestPlan, data []byte, upstreamHeaders map[string]string, contentCtx dlp.ContentContext) ([]byte, int, bool) {
 	if sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
 		return data, 0, true
+	}
+	if contentCtx == "" {
+		contentCtx = dlp.ContextMCPResponse
 	}
 	effMode := ic.planMode(plan)
 	var isUntrusted bool
@@ -1119,28 +1122,31 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 		sess.RecordUntrustedEntities(string(data))
 	}
 	if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
+		snap := sess.Snapshot()
 		dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
 			PayloadBytes:    data,
-			ContentContext:  dlp.ContextMCPResponse,
+			ContentContext:  contentCtx,
 			Mode:            string(effMode),
-			SessionID:       sess.Snapshot().SessionID,
+			SessionID:       snap.SessionID,
 			Server:          plan.ActiveCalls[0].Server,
 			Tool:            plan.ActiveCalls[0].ToolName,
 			UpstreamHeaders: upstreamHeaders,
 		}, isUntrusted)
+		if effMode == config.ModeObserve && ic.store != nil && len(dlpRes.MatchedRuleIDs) > 0 {
+			_ = ic.store.RecordObservedEvent(ctx, audit.ObservedEvent{
+				SessionID:          snap.SessionID,
+				AgentID:            plan.AgentID,
+				EventType:          "mcp_dlp_observe",
+				ServerName:         plan.ActiveCalls[0].Server,
+				ToolName:           plan.ActiveCalls[0].ToolName,
+				MatchedSecretRules: dlpRes.MatchedRuleIDs,
+			})
+		}
 		if dlpRes.Blocked {
 			if ic.dag != nil {
 				ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, false, dlpRes.ElevateSecret)
 			}
-			errObj := map[string]any{
-				"jsonrpc": "2.0",
-				"error": map[string]any{
-					"code":    ErrCodePolicyDenied,
-					"message": fmt.Sprintf("DLP blocked response (%s)", dlpRes.BlockedRuleID),
-				},
-			}
-			b, _ := json.Marshal(errObj)
-			return b, dlpRes.VirtualizedCount, false
+			return buildBlockedSSEJSON(data, dlpRes.BlockedRuleID), dlpRes.VirtualizedCount, false
 		}
 		if (dlpRes.ElevateSensitive || dlpRes.ElevateSecret) && ic.dag != nil {
 			ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, dlpRes.VirtualizedCount > 0 && dlpRes.AllSecretsVirtualized && !dlpRes.ElevateSecret, dlpRes.ElevateSecret)
@@ -1155,6 +1161,45 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 		return data, vc, allVirt
 	}
 	return ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, data, isUntrusted)
+}
+
+func buildBlockedSSEJSON(origData []byte, ruleID string) []byte {
+	msg := fmt.Sprintf("DLP blocked response (%s)", ruleID)
+	trimmed := bytes.TrimSpace(origData)
+	// Preserve JSON-RPC id(s) for single or batch payloads so callers can correlate errors.
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var items []map[string]any
+		if json.Unmarshal(trimmed, &items) == nil && len(items) > 0 {
+			errs := make([]map[string]any, 0, len(items))
+			for _, it := range items {
+				errs = append(errs, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      it["id"],
+					"error": map[string]any{
+						"code":    ErrCodePolicyDenied,
+						"message": msg,
+					},
+				})
+			}
+			b, _ := json.Marshal(errs)
+			return b
+		}
+	}
+	var single map[string]any
+	var rpcID any
+	if json.Unmarshal(trimmed, &single) == nil {
+		rpcID = single["id"]
+	}
+	errObj := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rpcID,
+		"error": map[string]any{
+			"code":    ErrCodePolicyDenied,
+			"message": msg,
+		},
+	}
+	b, _ := json.Marshal(errObj)
+	return b
 }
 
 // ProcessCallResponse runs the Slice 4 F01 Reverse Secret Trie (both results & errors),
@@ -1198,15 +1243,26 @@ func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess 
 	elevateSecret := false
 	if sess != nil && len(respBody) > 0 {
 		if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
+			snap := sess.Snapshot()
 			dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
 				PayloadBytes:    respBody,
 				ContentContext:  contentCtx,
 				Mode:            string(effMode),
-				SessionID:       sess.Snapshot().SessionID,
+				SessionID:       snap.SessionID,
 				Server:          plan.ActiveCalls[0].Server,
 				Tool:            plan.ActiveCalls[0].ToolName,
 				UpstreamHeaders: upstreamHeaders,
 			}, isUntrusted)
+			if effMode == config.ModeObserve && ic.store != nil && len(dlpRes.MatchedRuleIDs) > 0 {
+				_ = ic.store.RecordObservedEvent(ctx, audit.ObservedEvent{
+					SessionID:          snap.SessionID,
+					AgentID:            plan.AgentID,
+					EventType:          "mcp_dlp_observe",
+					ServerName:         plan.ActiveCalls[0].Server,
+					ToolName:           plan.ActiveCalls[0].ToolName,
+					MatchedSecretRules: dlpRes.MatchedRuleIDs,
+				})
+			}
 			if dlpRes.Blocked {
 				if ic.dag != nil {
 					ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, false, dlpRes.ElevateSecret)

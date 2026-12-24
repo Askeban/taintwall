@@ -140,13 +140,6 @@ func executeCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) (int
 				if sp.EngineID == "taintwall.stage1" {
 					continue // already reported in step 1 above
 				}
-				if sp.StartByte >= 0 && sp.EndByte <= len(textInput) && sp.StartByte < sp.EndByte {
-					customMatches = append(customMatches, handles.SecretMatch{
-						RuleID: sp.RuleID,
-						Start:  sp.StartByte,
-						End:    sp.EndByte,
-					})
-				}
 				if sp.SensitivityTier == dlp.TierC1Context && sp.Action == dlp.ActionAnnotate {
 					warnings = append(warnings, checkFinding{
 						Category: "dlp_custom",
@@ -156,6 +149,13 @@ func executeCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) (int
 						Span:     fmt.Sprintf("%d:%d", sp.StartByte, sp.EndByte),
 					})
 					continue
+				}
+				if sp.StartByte >= 0 && sp.EndByte <= len(textInput) && sp.StartByte < sp.EndByte {
+					customMatches = append(customMatches, handles.SecretMatch{
+						RuleID: sp.RuleID,
+						Start:  sp.StartByte,
+						End:    sp.EndByte,
+					})
 				}
 				sev := "critical"
 				if sp.SensitivityTier == dlp.TierC1Context {

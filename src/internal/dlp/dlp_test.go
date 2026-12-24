@@ -353,7 +353,7 @@ func TestPipeline_JSONStage2UnicodeAndBreakoutSafety(t *testing.T) {
 		t.Fatalf("DB password not virtualized: %s", firstObj["text"])
 	}
 
-	// 3. H6 regression: partial \u0073ec spoofed handle must be escaped unconditionally
+	// 3. H6 regression: partial \u0073ec spoofed handle must be escaped unconditionally (verify decoded value!)
 	spoofPayload := []byte(`{"text":"«\u0073ec:0123456789abcdef0123456789abcdef»"}`)
 	res3 := pipe.ProcessPayload(context.Background(), DLPInspectRequest{
 		PayloadBytes:   spoofPayload,
@@ -361,8 +361,30 @@ func TestPipeline_JSONStage2UnicodeAndBreakoutSafety(t *testing.T) {
 		Mode:           string(config.ModeEnforce),
 		SessionID:      "sess_u03",
 	}, false)
-	if bytes.Contains(res3.Bytes, []byte("«sec:0123456789abcdef0123456789abcdef»")) {
-		t.Fatalf("spoofed partial-unicode handle not escaped: %s", string(res3.Bytes))
+	var parsed3 map[string]string
+	if err := json.Unmarshal(res3.Bytes, &parsed3); err != nil {
+		t.Fatalf("spoof payload invalid JSON: %v", err)
+	}
+	if strings.Contains(parsed3["text"], "«sec:0123456789abcdef0123456789abcdef»") {
+		t.Fatalf("spoofed partial-unicode handle survived JSON decode: %q", parsed3["text"])
+	}
+	if !strings.Contains(parsed3["text"], "0123456789abcdef0123456789abcdef") {
+		t.Fatalf("expected escaped handle body to remain, got %q", parsed3["text"])
+	}
+
+	// 4. JSON object property name (key) secret virtualization regression
+	keyPayload := []byte(`{"AKIA7X9K2M4P6Q8R1T3V":"ok","bigInt":9007199254740993}`)
+	res4 := pipe.ProcessPayload(context.Background(), DLPInspectRequest{
+		PayloadBytes:   keyPayload,
+		ContentContext: ContextMCPResponse,
+		Mode:           string(config.ModeEnforce),
+		SessionID:      "sess_u04",
+	}, true)
+	if bytes.Contains(res4.Bytes, []byte("AKIA7X9K2M4P6Q8R1T3V")) || res4.VirtualizedCount != 1 {
+		t.Fatalf("JSON object key secret was not virtualized: count=%d out=%s", res4.VirtualizedCount, string(res4.Bytes))
+	}
+	if !bytes.Contains(res4.Bytes, []byte("9007199254740993")) {
+		t.Fatalf("64-bit integer precision lost during JSON re-encoding: %s", string(res4.Bytes))
 	}
 }
 

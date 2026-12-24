@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -151,7 +152,11 @@ func NewHTTPProvider(cfg config.DLPProviderConfig) (*HTTPProvider, error) {
 		IdleConnTimeout:     60 * time.Second,
 	}
 	endpointURL := strings.TrimSpace(cfg.Endpoint)
-	if strings.EqualFold(strings.TrimSpace(cfg.Transport), "unix") {
+	trMode := strings.ToLower(strings.TrimSpace(cfg.Transport))
+	if trMode == "" {
+		trMode = "http"
+	}
+	if trMode == "unix" {
 		sockPath := endpointURL
 		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
@@ -162,6 +167,18 @@ func NewHTTPProvider(cfg config.DLPProviderConfig) (*HTTPProvider, error) {
 			endpointURL = "http://unix/analyze"
 		default:
 			endpointURL = "http://unix/v1/inspect"
+		}
+	} else {
+		parsedURL, err := url.Parse(endpointURL)
+		if err != nil || parsedURL == nil || !strings.EqualFold(parsedURL.Scheme, trMode) {
+			return nil, fmt.Errorf("dlp provider %q: transport %q does not match endpoint %q", cfg.ID, trMode, endpointURL)
+		}
+		if trMode == "http" && strings.TrimSpace(cfg.APIKey) != "" {
+			host := strings.ToLower(parsedURL.Hostname())
+			ip := net.ParseIP(host)
+			if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+				return nil, fmt.Errorf("dlp provider %q: api_key forbidden over non-loopback plaintext http", cfg.ID)
+			}
 		}
 	}
 

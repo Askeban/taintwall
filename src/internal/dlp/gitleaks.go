@@ -3,6 +3,7 @@ package dlp
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/sec-company/taintwall/internal/config"
@@ -32,12 +33,14 @@ var (
 // inline comments, and nested `[rules.allowlist]` isolation with zero external dependencies.
 func TranslateGitleaksTOML(tomlData []byte) GitleaksImportReport {
 	type rawRule struct {
-		id       string
-		regex    string
-		keywords []string
+		id              string
+		regex           string
+		keywords        []string
+		unsupportedOpts []string
 	}
 	var parsed []rawRule
 	var cur *rawRule
+	var lastRuleIdx = -1
 
 	s := string(tomlData)
 	pos := 0
@@ -235,13 +238,18 @@ func TranslateGitleaksTOML(tomlData []byte) GitleaksImportReport {
 			if headerLine == "[[rules]]" {
 				if cur != nil {
 					parsed = append(parsed, *cur)
+					lastRuleIdx = len(parsed) - 1
 				}
 				cur = &rawRule{}
 			} else {
 				// Nested table like [rules.allowlist] or [[rules.allowlists]] -> finalize current rule header capture
 				if cur != nil {
 					parsed = append(parsed, *cur)
+					lastRuleIdx = len(parsed) - 1
 					cur = nil
+				}
+				if strings.Contains(headerLine, "allowlist") && lastRuleIdx >= 0 {
+					parsed[lastRuleIdx].unsupportedOpts = append(parsed[lastRuleIdx].unsupportedOpts, "allowlist")
 				}
 			}
 			continue
@@ -281,6 +289,9 @@ func TranslateGitleaksTOML(tomlData []byte) GitleaksImportReport {
 				cur.keywords = parseTOMLArray()
 			}
 			skipToEOL()
+		case "entropy", "path", "secretGroup", "allowlist", "allowlists":
+			cur.unsupportedOpts = append(cur.unsupportedOpts, key)
+			skipValue()
 		default:
 			skipValue()
 		}
@@ -319,6 +330,9 @@ func TranslateGitleaksTOML(tomlData []byte) GitleaksImportReport {
 			continue
 		}
 		seen[fullID] = true
+		if len(r.unsupportedOpts) > 0 {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("rule %s uses Gitleaks filter(s) %v not enforced by inline RE2 — review before enforce mode", fullID, r.unsupportedOpts))
+		}
 		report.Imported = append(report.Imported, config.DLPCustomRuleConfig{
 			ID:              fullID,
 			Prefixes:        r.keywords,
@@ -355,6 +369,22 @@ func decodeTOMLEscape(s string, pos *int) string {
 		return "\b"
 	case 'f':
 		return "\f"
+	case 'u':
+		if *pos+4 <= len(s) {
+			if v, err := strconv.ParseUint(s[*pos:*pos+4], 16, 32); err == nil {
+				*pos += 4
+				return string(rune(v))
+			}
+		}
+		return `\u`
+	case 'U':
+		if *pos+8 <= len(s) {
+			if v, err := strconv.ParseUint(s[*pos:*pos+8], 16, 32); err == nil && v <= 0x10FFFF {
+				*pos += 8
+				return string(rune(v))
+			}
+		}
+		return `\U`
 	default:
 		return `\` + string(c)
 	}

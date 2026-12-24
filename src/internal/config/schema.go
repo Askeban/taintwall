@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -529,6 +530,13 @@ func (c *Config) validateDLP() error {
 			if err := validateHTTPURL(p.Endpoint); err != nil {
 				return fmt.Errorf("dlp.providers[%d].endpoint: %w", i, err)
 			}
+			parsedURL, _ := url.Parse(strings.TrimSpace(p.Endpoint))
+			if parsedURL == nil || !strings.EqualFold(parsedURL.Scheme, tr) {
+				return fmt.Errorf("dlp.providers[%d]: transport %q does not match endpoint URL scheme", i, tr)
+			}
+			if tr == "http" && strings.TrimSpace(p.APIKey) != "" && !isLoopbackHost(parsedURL.Hostname()) {
+				return fmt.Errorf("dlp.providers[%d]: api_key over non-loopback plaintext http is forbidden (use https or unix)", i)
+			}
 		case "unix":
 			if strings.TrimSpace(p.Endpoint) == "" {
 				return fmt.Errorf("dlp.providers[%d].endpoint unix socket path is required", i)
@@ -590,6 +598,17 @@ func isValidDLPContext(ctxName string) bool {
 	default:
 		return false
 	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // BuildZeroYAMLConfig constructs a ready-to-run observe-mode Config without requiring a taintwall.yaml file.

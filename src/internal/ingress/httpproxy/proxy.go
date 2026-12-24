@@ -954,9 +954,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// Unconditionally strip all X-DLP-* response headers before replying to the Agent
+			// Unconditionally strip all X-DLP-* response headers and trailers before replying to the Agent
 			// across ALL response paths (LLM, MCP JSON, MCP SSE, non-JSON 2xx, and 4xx/5xx errors).
-			defer stripDLPHeaders(resp.Header)
+			defer func() {
+				stripDLPHeaders(resp.Header)
+				stripDLPHeaders(resp.Trailer)
+			}()
 
 			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
 			if route.Kind == RouteLLM && effMode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -1024,6 +1027,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				var sseVirtCount atomic.Int64
 				var sseHadUnvirt atomic.Bool
+				sseCtx := dlp.ContextMCPResponse
+				if resp.StatusCode >= 400 {
+					sseCtx = dlp.ContextMCPError
+				}
 				wrappedBody := newSSEEndpointRewriter(
 					resp.Body,
 					target,
@@ -1043,7 +1050,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							return nil, err
 						}
 						if mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
-							vOut, vc, allV := p.mcpInterceptor.VirtualizeSSECallData(r.Context(), sess, mcpPlan, out, attestedDLPHeaders)
+							vOut, vc, allV := p.mcpInterceptor.VirtualizeSSECallData(r.Context(), sess, mcpPlan, out, attestedDLPHeaders, sseCtx)
 							if vc > 0 {
 								sseVirtCount.Add(int64(vc))
 							}
@@ -1400,7 +1407,8 @@ func isAttestedPairedUpstream(resp *http.Response, cfg config.PairedVeilgateConf
 	}
 	u := resp.Request.URL
 	if strings.EqualFold(u.Scheme, "https") {
-		if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 || len(cfg.TrustedSPIFFEIDs) == 0 {
+		// Require a verified TLS connection and match SPIFFE URI SAN strictly against the leaf certificate (index 0).
+		if resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 || len(resp.TLS.PeerCertificates) == 0 || len(cfg.TrustedSPIFFEIDs) == 0 {
 			return false
 		}
 		allowed := make(map[string]struct{}, len(cfg.TrustedSPIFFEIDs))
@@ -1409,11 +1417,10 @@ func isAttestedPairedUpstream(resp *http.Response, cfg config.PairedVeilgateConf
 				allowed[s] = struct{}{}
 			}
 		}
-		for _, cert := range resp.TLS.PeerCertificates {
-			for _, uri := range cert.URIs {
-				if _, ok := allowed[uri.String()]; ok {
-					return true
-				}
+		leaf := resp.TLS.PeerCertificates[0]
+		for _, uri := range leaf.URIs {
+			if _, ok := allowed[uri.String()]; ok {
+				return true
 			}
 		}
 		return false
@@ -1428,12 +1435,30 @@ func isAttestedPairedUpstream(resp *http.Response, cfg config.PairedVeilgateConf
 	return false
 }
 
-// stripDLPHeaders removes all X-DLP-* response headers so internal DLP metadata
+// stripDLPHeaders removes all X-DLP-* headers and trailer announcements so internal DLP metadata
 // never leaks to the untrusted AI agent (RFC-002 §3.3).
 func stripDLPHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
 	for k := range h {
 		if strings.HasPrefix(strings.ToLower(k), "x-dlp-") {
 			h.Del(k)
+		}
+	}
+	if trailers := h.Values("Trailer"); len(trailers) > 0 {
+		var kept []string
+		for _, tv := range trailers {
+			for _, name := range strings.Split(tv, ",") {
+				n := strings.TrimSpace(name)
+				if n != "" && !strings.HasPrefix(strings.ToLower(n), "x-dlp-") {
+					kept = append(kept, n)
+				}
+			}
+		}
+		h.Del("Trailer")
+		if len(kept) > 0 {
+			h.Set("Trailer", strings.Join(kept, ", "))
 		}
 	}
 }

@@ -21,9 +21,11 @@ import (
 	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/dlp"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/propose"
 	"github.com/sec-company/taintwall/internal/report"
+	"gopkg.in/yaml.v3"
 )
 
 var version = "0.6.0"
@@ -527,18 +529,50 @@ func renderDecisionASCII(rec audit.DecisionRecord) string {
 
 func runPolicy(args []string) error {
 	if len(args) < 1 || args[0] != "import" {
-		return fmt.Errorf("usage: taintwall policy import --file <policy.yaml> [--mode merge|replace] [--api http://127.0.0.1:8081] [--token <tok>]")
+		return fmt.Errorf("usage: taintwall policy import --file <policy.yaml> [--mode merge|replace] | --from-gitleaks <gitleaks.toml> [--out rules.yaml]")
 	}
 	fs := flag.NewFlagSet("policy import", flag.ContinueOnError)
 	filePath := fs.String("file", "", "path to YAML/JSON policy patch or config file")
+	gitleaksPath := fs.String("from-gitleaks", "", "translate a Gitleaks TOML config into Taintwall dlp.custom_rules YAML (PCRE->RE2 validated)")
+	outPath := fs.String("out", "", "optional output file path when using --from-gitleaks (defaults to stdout)")
 	modeFlag := fs.String("mode", "merge", "import mode: merge or replace")
 	apiURL := fs.String("api", "http://"+config.DefaultAPIListen, "local API base URL")
 	tokenFlag := fs.String("token", "", "bearer token for admin API (or TAINTWALL_API_TOKEN)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
+	if strings.TrimSpace(*gitleaksPath) != "" {
+		rawToml, err := os.ReadFile(*gitleaksPath)
+		if err != nil {
+			return fmt.Errorf("read gitleaks file %q: %w", *gitleaksPath, err)
+		}
+		rep := dlp.TranslateGitleaksTOML(rawToml)
+		outDoc := struct {
+			DLP struct {
+				CustomRules []config.DLPCustomRuleConfig `yaml:"custom_rules"`
+			} `yaml:"dlp"`
+		}{}
+		outDoc.DLP.CustomRules = rep.Imported
+		yamlBytes, err := yaml.Marshal(&outDoc)
+		if err != nil {
+			return fmt.Errorf("marshal yaml: %w", err)
+		}
+		if strings.TrimSpace(*outPath) != "" {
+			if err := os.WriteFile(*outPath, yamlBytes, 0600); err != nil {
+				return fmt.Errorf("write %q: %w", *outPath, err)
+			}
+			fmt.Printf("imported %d Gitleaks RE2 rules to %s (%d skipped PCRE/invalid)\n", len(rep.Imported), *outPath, len(rep.Skipped))
+		} else {
+			fmt.Print(string(yamlBytes))
+			fmt.Fprintf(os.Stderr, "# imported=%d skipped=%d\n", len(rep.Imported), len(rep.Skipped))
+		}
+		for _, w := range rep.Warnings {
+			fmt.Fprintf(os.Stderr, "WARN: %s\n", w)
+		}
+		return nil
+	}
 	if strings.TrimSpace(*filePath) == "" {
-		return fmt.Errorf("--file is required")
+		return fmt.Errorf("--file or --from-gitleaks is required")
 	}
 	raw, err := os.ReadFile(*filePath)
 	if err != nil {

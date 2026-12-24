@@ -16,6 +16,7 @@ import (
 	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/dlp"
 	"github.com/sec-company/taintwall/internal/handles"
 	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
@@ -112,6 +113,11 @@ type mcpPolicyState struct {
 	engine *policy.Engine
 }
 
+var (
+	ErrDLPUnavailable = errors.New("DLP_UNAVAILABLE")
+	ErrDLPBlocked     = errors.New("DLP_BLOCKED")
+)
+
 // Interceptor enforces Slice 2 pinning/Day-0, Slice 3 IFC policy/F06/F10/F12,
 // and Slice 4 F01 Opaque Handle Capability Binding & F07 Secret Virtualization.
 type Interceptor struct {
@@ -127,6 +133,7 @@ type Interceptor struct {
 	ring              *audit.RingBuffer
 	metrics           *audit.Metrics
 	handleStore       *handles.Store
+	dlpPipeline       atomic.Pointer[dlp.Pipeline]
 	seenToolsMu       sync.Mutex
 	seenObservedTools map[string]struct{}
 }
@@ -173,6 +180,14 @@ func (ic *Interceptor) currentPolicy() (config.Config, *policy.Engine) {
 // ConfigureHandles attaches the Slice 4 F01 opaque handle vault.
 func (ic *Interceptor) ConfigureHandles(hs *handles.Store) {
 	ic.handleStore = hs
+}
+
+// ConfigureDLP atomically attaches or swaps the RFC-002 pluggable 3-tier DLP pipeline.
+func (ic *Interceptor) ConfigureDLP(pipe *dlp.Pipeline) {
+	if ic == nil {
+		return
+	}
+	ic.dlpPipeline.Store(pipe)
 }
 
 // InspectRequest evaluates an inbound MCP JSON-RPC request (single or batch)
@@ -1086,11 +1101,12 @@ func (ic *Interceptor) FinalizeCalls(ctx context.Context, sess *taint.Session, p
 }
 
 // VirtualizeSSECallData runs F01 EscapeUntrustedHandles + Reverse Secret Trie +
-// F07 secret virtualization on an SSE-framed MCP tools/call data event.
-func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestPlan, data []byte) ([]byte, int, bool) {
-	if ic.planMode(plan) != config.ModeEnforce || sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
+// F07 secret virtualization + RFC-002 DLP on an SSE-framed MCP tools/call data event.
+func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Session, plan *RequestPlan, data []byte, upstreamHeaders map[string]string) ([]byte, int, bool) {
+	if sess == nil || plan == nil || len(plan.ActiveCalls) == 0 || len(data) == 0 {
 		return data, 0, true
 	}
+	effMode := ic.planMode(plan)
 	var isUntrusted bool
 	for _, ac := range plan.ActiveCalls {
 		for _, src := range ac.Sources {
@@ -1099,8 +1115,40 @@ func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestP
 			}
 		}
 	}
-	if isUntrusted && sess != nil && len(data) > 0 {
+	if isUntrusted && len(data) > 0 {
 		sess.RecordUntrustedEntities(string(data))
+	}
+	if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
+		dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
+			PayloadBytes:    data,
+			ContentContext:  dlp.ContextMCPResponse,
+			Mode:            string(effMode),
+			SessionID:       sess.Snapshot().SessionID,
+			Server:          plan.ActiveCalls[0].Server,
+			Tool:            plan.ActiveCalls[0].ToolName,
+			UpstreamHeaders: upstreamHeaders,
+		}, isUntrusted)
+		if dlpRes.Blocked {
+			if ic.dag != nil {
+				ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, false, dlpRes.ElevateSecret)
+			}
+			errObj := map[string]any{
+				"jsonrpc": "2.0",
+				"error": map[string]any{
+					"code":    ErrCodePolicyDenied,
+					"message": fmt.Sprintf("DLP blocked response (%s)", dlpRes.BlockedRuleID),
+				},
+			}
+			b, _ := json.Marshal(errObj)
+			return b, dlpRes.VirtualizedCount, false
+		}
+		if (dlpRes.ElevateSensitive || dlpRes.ElevateSecret) && ic.dag != nil {
+			ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, dlpRes.VirtualizedCount > 0 && dlpRes.AllSecretsVirtualized && !dlpRes.ElevateSecret, dlpRes.ElevateSecret)
+		}
+		return dlpRes.Bytes, dlpRes.VirtualizedCount, dlpRes.AllSecretsVirtualized
+	}
+	if effMode != config.ModeEnforce {
+		return data, 0, true
 	}
 	if ic.handleStore == nil {
 		vc, allVirt := ic.detectUnvirtualizedSecrets(sess, plan, data)
@@ -1112,9 +1160,24 @@ func (ic *Interceptor) VirtualizeSSECallData(sess *taint.Session, plan *RequestP
 // ProcessCallResponse runs the Slice 4 F01 Reverse Secret Trie (both results & errors),
 // untrusted `«sec:` escaping, and F07 secret virtualization before applying F02 Two-Tier joins.
 func (ic *Interceptor) ProcessCallResponse(ctx context.Context, sess *taint.Session, plan *RequestPlan, respBody []byte) []byte {
+	out, _ := ic.ProcessCallResponseWithContext(ctx, sess, plan, respBody, nil, dlp.ContextMCPResponse)
+	return out
+}
+
+// ProcessCallResponseWithHeaders runs the full RFC-002 pluggable DLP + F01/F07 pipeline,
+// optionally consuming attested paired Veilgate response headers (`X-DLP-Hits`).
+func (ic *Interceptor) ProcessCallResponseWithHeaders(ctx context.Context, sess *taint.Session, plan *RequestPlan, respBody []byte, upstreamHeaders map[string]string) ([]byte, error) {
+	return ic.ProcessCallResponseWithContext(ctx, sess, plan, respBody, upstreamHeaders, dlp.ContextMCPResponse)
+}
+
+// ProcessCallResponseWithContext runs the full RFC-002 pluggable DLP + F01/F07 pipeline for
+// the given content context (`mcp_response` or `mcp_error`).
+// Returns wrapped ErrDLPUnavailable or ErrDLPBlocked on fail-closed denial.
+func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess *taint.Session, plan *RequestPlan, respBody []byte, upstreamHeaders map[string]string, contentCtx dlp.ContentContext) ([]byte, error) {
 	if plan == nil || len(plan.ActiveCalls) == 0 {
-		return respBody
+		return respBody, nil
 	}
+	effMode := ic.planMode(plan)
 	var isUntrusted bool
 	for _, ac := range plan.ActiveCalls {
 		for _, src := range ac.Sources {
@@ -1131,15 +1194,48 @@ func (ic *Interceptor) ProcessCallResponse(ctx context.Context, sess *taint.Sess
 	out := respBody
 	virtCount := 0
 	allVirt := false
-	if ic.planMode(plan) == config.ModeEnforce && sess != nil && len(respBody) > 0 {
-		if ic.handleStore != nil {
-			out, virtCount, allVirt = ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, respBody, isUntrusted)
-		} else {
-			virtCount, allVirt = ic.detectUnvirtualizedSecrets(sess, plan, respBody)
+	elevateSensitive := false
+	elevateSecret := false
+	if sess != nil && len(respBody) > 0 {
+		if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
+			dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
+				PayloadBytes:    respBody,
+				ContentContext:  contentCtx,
+				Mode:            string(effMode),
+				SessionID:       sess.Snapshot().SessionID,
+				Server:          plan.ActiveCalls[0].Server,
+				Tool:            plan.ActiveCalls[0].ToolName,
+				UpstreamHeaders: upstreamHeaders,
+			}, isUntrusted)
+			if dlpRes.Blocked {
+				if ic.dag != nil {
+					ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, false, dlpRes.ElevateSecret)
+				}
+				ic.FinalizeCallsWithVirtualization(ctx, sess, plan, 0, false)
+				if dlpRes.UnavailableErr != nil {
+					return nil, fmt.Errorf("%w (%s): %v", ErrDLPUnavailable, dlpRes.BlockedRuleID, dlpRes.UnavailableErr)
+				}
+				return nil, fmt.Errorf("%w (%s)", ErrDLPBlocked, dlpRes.BlockedRuleID)
+			}
+			out = dlpRes.Bytes
+			virtCount = dlpRes.VirtualizedCount
+			allVirt = dlpRes.AllSecretsVirtualized
+			elevateSensitive = dlpRes.ElevateSensitive
+			elevateSecret = dlpRes.ElevateSecret
+		} else if effMode == config.ModeEnforce {
+			if ic.handleStore != nil {
+				out, virtCount, allVirt = ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, respBody, isUntrusted)
+			} else {
+				virtCount, allVirt = ic.detectUnvirtualizedSecrets(sess, plan, respBody)
+			}
 		}
 	}
+	if (elevateSensitive || elevateSecret) && ic.dag != nil {
+		// Propagate C1_CONTEXT PII / explicit redact / pre-redacted sentinel into session taint monotonically.
+		ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, virtCount > 0 && allVirt && !elevateSecret, elevateSecret)
+	}
 	ic.FinalizeCallsWithVirtualization(ctx, sess, plan, virtCount, allVirt)
-	return out
+	return out, nil
 }
 
 // detectUnvirtualizedSecrets escalates ModeEnforce responses containing plaintext or JSON-\uXXXX secrets

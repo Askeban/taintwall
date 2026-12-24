@@ -8,6 +8,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/dlp"
 	"github.com/sec-company/taintwall/internal/policy"
 )
 
@@ -366,6 +367,9 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 		}
 	}
 	if p.mcpInterceptor != nil {
+		if nextDLP, dlpErr := dlp.NewPipeline(nextCfg.DLP, p.handleStore); dlpErr == nil {
+			p.mcpInterceptor.ConfigureDLP(nextDLP)
+		}
 		p.mcpInterceptor.SwapPolicy(nextCfg, nextEng)
 	}
 	if p.dag != nil {

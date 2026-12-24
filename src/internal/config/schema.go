@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -121,6 +122,7 @@ type Config struct {
 	TrustedTargets       []string                    `yaml:"trusted_targets,omitempty"`
 	Auth                 AuthConfig                  `yaml:"auth,omitempty"`
 	Handles              HandlesConfig               `yaml:"handles,omitempty"`
+	DLP                  DLPConfig                   `yaml:"dlp,omitempty"`
 	Upstreams            UpstreamsConfig             `yaml:"upstreams"`
 	Profiles             map[string]AgentScopeConfig `yaml:"profiles,omitempty"`
 	Agents               map[string]AgentScopeConfig `yaml:"agents,omitempty"`
@@ -147,6 +149,55 @@ type HandleSinkSpec struct {
 type HandlesConfig struct {
 	AllowedSinks []HandleSinkSpec `yaml:"allowed_sinks,omitempty"`
 	PinnedHosts  []string         `yaml:"pinned_hosts,omitempty"`
+}
+
+// DLPConfig configures the pluggable 3-tier non-destructive DLP pipeline (RFC-002).
+type DLPConfig struct {
+	CustomRules    []DLPCustomRuleConfig `yaml:"custom_rules,omitempty"`
+	PairedVeilgate PairedVeilgateConfig  `yaml:"paired_veilgate,omitempty"`
+	Providers      []DLPProviderConfig   `yaml:"providers,omitempty"`
+}
+
+// DLPCustomRuleConfig defines a startup-compiled Tier-1 AC+RE2 rule.
+type DLPCustomRuleConfig struct {
+	ID              string   `yaml:"id"`
+	Prefixes        []string `yaml:"prefixes,omitempty"`
+	Pattern         string   `yaml:"pattern"`
+	InfoType        string   `yaml:"info_type,omitempty"`        // SECRET_CREDENTIAL | PII_DIRECT | FINANCIAL_PCI | PHI | CUSTOM
+	SensitivityTier string   `yaml:"sensitivity_tier,omitempty"` // C2_SECRET (default) | C1_CONTEXT
+	Action          string   `yaml:"action,omitempty"`           // virtualize (default) | annotate | redact | block
+	Contexts        []string `yaml:"contexts,omitempty"`         // mcp_response | mcp_error | llm_tool_result | llm_user_delta | llm_output
+}
+
+// PairedVeilgateConfig controls trusted non-destructive X-DLP-Hits header ingestion from Veilgate.
+type PairedVeilgateConfig struct {
+	Enabled          bool     `yaml:"enabled,omitempty"`
+	TrustedSPIFFEIDs []string `yaml:"trusted_spiffe_ids,omitempty"`
+}
+
+// DLPCircuitBreakerConfig bounds consecutive Tier-2/3 sidecar/SaaS failures.
+type DLPCircuitBreakerConfig struct {
+	FailureThreshold int           `yaml:"failure_threshold,omitempty"`
+	OpenCooldown     time.Duration `yaml:"open_cooldown,omitempty"`
+}
+
+// DLPProviderConfig configures an external Tier-2 (local VPC/UDS) or Tier-3 (SaaS/async) inspector.
+type DLPProviderConfig struct {
+	ID             string                  `yaml:"id"`
+	Tier           int                     `yaml:"tier,omitempty"`            // 2 (default) | 3
+	Transport      string                  `yaml:"transport,omitempty"`       // http | https | unix
+	Endpoint       string                  `yaml:"endpoint"`                  // URL or UDS socket path
+	Adapter        string                  `yaml:"adapter,omitempty"`         // canonical_span (default) | presidio_analyze | gcp_dlp | nightfall
+	Mode           string                  `yaml:"mode,omitempty"`            // sync (default) | async
+	Timeout        time.Duration           `yaml:"timeout,omitempty"`         // default 25ms (Tier 2) / 250ms (Tier 3)
+	MaxConcurrent  int                     `yaml:"max_concurrent,omitempty"`  // default 32
+	MaxQueueBytes  int64                   `yaml:"max_queue_bytes,omitempty"` // default 64MB (Tier 3 async)
+	APIKey         string                  `yaml:"api_key,omitempty"`         // env://VAR or literal (never logged)
+	CircuitBreaker DLPCircuitBreakerConfig `yaml:"circuit_breaker,omitempty"`
+	Contexts       []string                `yaml:"contexts,omitempty"`
+	DefaultAction  string                  `yaml:"default_action,omitempty"` // annotate | virtualize | redact | block
+	DefaultTier    string                  `yaml:"default_tier,omitempty"`   // C1_CONTEXT | C2_SECRET
+	FailPolicy     string                  `yaml:"fail_policy,omitempty"`    // deny | escalate_taint
 }
 
 // UpstreamsConfig configures downstream LLM providers and remote MCP servers.
@@ -407,7 +458,157 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if err := c.validateDLP(); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+var validDLPRuleID = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
+
+func (c *Config) validateDLP() error {
+	if len(c.DLP.CustomRules) > 256 {
+		return fmt.Errorf("dlp.custom_rules: maximum 256 custom rules supported (got %d)", len(c.DLP.CustomRules))
+	}
+	seenRules := make(map[string]bool, len(c.DLP.CustomRules))
+	for i, r := range c.DLP.CustomRules {
+		id := strings.TrimSpace(r.ID)
+		if !validDLPRuleID.MatchString(id) {
+			return fmt.Errorf("dlp.custom_rules[%d].id %q invalid: must match ^[a-zA-Z0-9._-]{1,64}$", i, r.ID)
+		}
+		if seenRules[id] {
+			return fmt.Errorf("dlp.custom_rules[%d].id %q duplicated", i, id)
+		}
+		seenRules[id] = true
+		if strings.TrimSpace(r.Pattern) == "" {
+			return fmt.Errorf("dlp.custom_rules[%d].pattern is required", i)
+		}
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			return fmt.Errorf("dlp.custom_rules[%d].pattern invalid RE2 regex: %w", i, err)
+		}
+		if re.MatchString("") {
+			return fmt.Errorf("dlp.custom_rules[%d].pattern must not match the empty string", i)
+		}
+		switch strings.ToUpper(strings.TrimSpace(r.SensitivityTier)) {
+		case "", "C2_SECRET", "C1_CONTEXT":
+		default:
+			return fmt.Errorf("dlp.custom_rules[%d].sensitivity_tier %q invalid: must be C2_SECRET or C1_CONTEXT", i, r.SensitivityTier)
+		}
+		switch strings.ToLower(strings.TrimSpace(r.Action)) {
+		case "", "virtualize", "annotate", "redact", "block":
+		default:
+			return fmt.Errorf("dlp.custom_rules[%d].action %q invalid: must be virtualize, annotate, redact, or block", i, r.Action)
+		}
+		for j, ctxName := range r.Contexts {
+			if !isValidDLPContext(ctxName) {
+				return fmt.Errorf("dlp.custom_rules[%d].contexts[%d] %q invalid", i, j, ctxName)
+			}
+		}
+	}
+
+	seenProv := make(map[string]bool, len(c.DLP.Providers))
+	for i, p := range c.DLP.Providers {
+		id := strings.TrimSpace(p.ID)
+		if !validDLPRuleID.MatchString(id) {
+			return fmt.Errorf("dlp.providers[%d].id %q invalid: must match ^[a-zA-Z0-9._-]{1,64}$", i, p.ID)
+		}
+		if seenProv[id] {
+			return fmt.Errorf("dlp.providers[%d].id %q duplicated", i, id)
+		}
+		seenProv[id] = true
+		if p.Tier != 0 && p.Tier != 2 && p.Tier != 3 {
+			return fmt.Errorf("dlp.providers[%d].tier %d invalid: must be 2 or 3", i, p.Tier)
+		}
+		tr := strings.ToLower(strings.TrimSpace(p.Transport))
+		if tr == "" {
+			tr = "http"
+		}
+		switch tr {
+		case "http", "https":
+			if err := validateHTTPURL(p.Endpoint); err != nil {
+				return fmt.Errorf("dlp.providers[%d].endpoint: %w", i, err)
+			}
+			parsedURL, _ := url.Parse(strings.TrimSpace(p.Endpoint))
+			if parsedURL == nil || !strings.EqualFold(parsedURL.Scheme, tr) {
+				return fmt.Errorf("dlp.providers[%d]: transport %q does not match endpoint URL scheme", i, tr)
+			}
+			if tr == "http" && strings.TrimSpace(p.APIKey) != "" && !isLoopbackHost(parsedURL.Hostname()) {
+				return fmt.Errorf("dlp.providers[%d]: api_key over non-loopback plaintext http is forbidden (use https or unix)", i)
+			}
+		case "unix":
+			if strings.TrimSpace(p.Endpoint) == "" {
+				return fmt.Errorf("dlp.providers[%d].endpoint unix socket path is required", i)
+			}
+		default:
+			return fmt.Errorf("dlp.providers[%d].transport %q invalid: must be http, https, or unix", i, p.Transport)
+		}
+		switch strings.ToLower(strings.TrimSpace(p.Adapter)) {
+		case "", "canonical_span", "presidio_analyze", "gcp_dlp", "nightfall":
+		default:
+			return fmt.Errorf("dlp.providers[%d].adapter %q invalid", i, p.Adapter)
+		}
+		mode := strings.ToLower(strings.TrimSpace(p.Mode))
+		if mode == "" {
+			mode = "sync"
+		}
+		if mode != "sync" {
+			return fmt.Errorf("dlp.providers[%d].mode %q invalid: only sync mode is currently supported", i, p.Mode)
+		}
+		for j, ctxName := range p.Contexts {
+			if !isValidDLPContext(ctxName) {
+				return fmt.Errorf("dlp.providers[%d].contexts[%d] %q invalid", i, j, ctxName)
+			}
+			if strings.EqualFold(strings.TrimSpace(ctxName), "llm_output") {
+				return fmt.Errorf("dlp.providers[%d]: synchronous Tier-2/3 DLP is forbidden on streaming llm_output context", i)
+			}
+		}
+		switch strings.ToUpper(strings.TrimSpace(p.DefaultTier)) {
+		case "", "C2_SECRET", "C1_CONTEXT":
+		default:
+			return fmt.Errorf("dlp.providers[%d].default_tier %q invalid: must be C2_SECRET or C1_CONTEXT", i, p.DefaultTier)
+		}
+		act := strings.ToLower(strings.TrimSpace(p.DefaultAction))
+		if act == "" {
+			act = "annotate"
+		}
+		switch act {
+		case "virtualize", "annotate", "redact", "block":
+		default:
+			return fmt.Errorf("dlp.providers[%d].default_action %q invalid", i, p.DefaultAction)
+		}
+		fp := strings.ToLower(strings.TrimSpace(p.FailPolicy))
+		switch fp {
+		case "", "deny", "escalate_taint":
+		default:
+			return fmt.Errorf("dlp.providers[%d].fail_policy %q invalid: must be deny or escalate_taint", i, p.FailPolicy)
+		}
+		if fp == "escalate_taint" && act != "annotate" {
+			return fmt.Errorf("dlp.providers[%d]: fail_policy=escalate_taint is only valid for annotate-only providers (action=%q requires fail_policy=deny)", i, act)
+		}
+	}
+	return nil
+}
+
+func isValidDLPContext(ctxName string) bool {
+	switch strings.ToLower(strings.TrimSpace(ctxName)) {
+	case "mcp_response", "mcp_error", "llm_tool_result", "llm_user_delta", "llm_output":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // BuildZeroYAMLConfig constructs a ready-to-run observe-mode Config without requiring a taintwall.yaml file.

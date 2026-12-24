@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/dlp"
 	"github.com/sec-company/taintwall/internal/handles"
 	"github.com/sec-company/taintwall/internal/registry"
 	"github.com/sec-company/taintwall/internal/taint"
@@ -49,6 +52,7 @@ func executeCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) (int
 	// Suppress raw FlagSet error printing so a secret starting with '-' (e.g. -----BEGIN PRIVATE KEY-----)
 	// is never echoed directly to stderr.
 	fs.SetOutput(io.Discard)
+	configFlag := fs.String("config", "", "optional taintwall.yaml to also evaluate dlp.custom_rules (Tier 1)")
 	textFlag := fs.String("text", "", "static text payload to scan for secrets (F07) and Stored-IPI (C4); pass '-' to read stdin")
 	urlFlag := fs.String("url", "", "URL or routing target to scan for SSRF, disallowed schemes, or covert exfil (F05); pass '-' to read stdin")
 	toolDescFlag := fs.String("tool-desc", "", "MCP tool description to scan for Day-0 poisoning (L0_DAY0_POISON)")
@@ -113,7 +117,62 @@ func executeCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) (int
 			})
 		}
 
-		scrubbed := redactSecretSpans(textInput, secMatches)
+		// 1b. Optional Tier-1 YAML dlp.custom_rules when --config is supplied (never echoes raw secret).
+		var customMatches []handles.SecretMatch
+		if strings.TrimSpace(*configFlag) != "" {
+			cfg, cfgErr := config.LoadFile(*configFlag)
+			if cfgErr != nil {
+				return 1, fmt.Errorf("load config %q: %w", *configFlag, cfgErr)
+			}
+			pipe, pErr := dlp.NewPipeline(cfg.DLP, nil)
+			if pErr != nil {
+				return 1, fmt.Errorf("init dlp custom_rules: %w", pErr)
+			}
+			customSpans, cErr := pipe.InspectOnly(context.Background(), dlp.DLPInspectRequest{
+				PayloadBytes:   []byte(textInput),
+				ContentContext: dlp.ContextMCPResponse,
+				Mode:           string(config.ModeObserve),
+			}, false)
+			if cErr != nil {
+				return 1, fmt.Errorf("dlp inspect error: %w", cErr)
+			}
+			for _, sp := range customSpans {
+				if sp.EngineID == "taintwall.stage1" {
+					continue // already reported in step 1 above
+				}
+				if sp.SensitivityTier == dlp.TierC1Context && sp.Action == dlp.ActionAnnotate {
+					warnings = append(warnings, checkFinding{
+						Category: "dlp_custom",
+						RuleID:   sp.RuleID,
+						Severity: "warn",
+						Detail:   fmt.Sprintf("custom DLP rule matched (%s, action=%s; value redacted)", sp.SensitivityTier, sp.Action),
+						Span:     fmt.Sprintf("%d:%d", sp.StartByte, sp.EndByte),
+					})
+					continue
+				}
+				if sp.StartByte >= 0 && sp.EndByte <= len(textInput) && sp.StartByte < sp.EndByte {
+					customMatches = append(customMatches, handles.SecretMatch{
+						RuleID: sp.RuleID,
+						Start:  sp.StartByte,
+						End:    sp.EndByte,
+					})
+				}
+				sev := "critical"
+				if sp.SensitivityTier == dlp.TierC1Context {
+					sev = "warn"
+				}
+				findings = append(findings, checkFinding{
+					Category: "dlp_custom",
+					RuleID:   sp.RuleID,
+					Severity: sev,
+					Detail:   fmt.Sprintf("custom DLP rule matched (%s, action=%s; value redacted)", sp.SensitivityTier, sp.Action),
+					Span:     fmt.Sprintf("%d:%d", sp.StartByte, sp.EndByte),
+				})
+			}
+		}
+
+		allScrub := append(append([]handles.SecretMatch(nil), secMatches...), customMatches...)
+		scrubbed := redactSecretSpans(textInput, allScrub)
 		scrubbedForBody := scrubbed
 
 		// 2. Unconditionally detect \uXXXX-escaped secrets remaining after raw-span redaction,
@@ -247,6 +306,7 @@ Flags:
   --tool-schema <json>     MCP tool inputSchema JSON to scan for Day-0 poisoning & catch-all params
   --tool-name <str>        Optional MCP tool name used with --tool-desc/--tool-schema (default "checked_tool")
   --allowed-domains <csv>  Optional comma-separated allowed domains for --url and --text
+  --config <path>          Optional taintwall.yaml to also evaluate Tier-1 dlp.custom_rules
   --json                   Emit machine-readable JSON report`)
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/dlp"
 	"github.com/sec-company/taintwall/internal/handles"
 	"github.com/sec-company/taintwall/internal/ingress/auth"
 	"github.com/sec-company/taintwall/internal/policy"
@@ -259,6 +260,12 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 	ic := mcp.NewInterceptor(reg, opt.store, cfg.Mode, logger)
 	ic.ConfigureSlice3(cfg, dag, eng, apprMgr, ring, metrics)
 	ic.ConfigureHandles(handleStore)
+	dlpPipe, dlpErr := dlp.NewPipeline(cfg.DLP, handleStore)
+	if dlpErr != nil {
+		ring.Close()
+		return nil, fmt.Errorf("init dlp pipeline: %w", dlpErr)
+	}
+	ic.ConfigureDLP(dlpPipe)
 
 	p := &Proxy{
 		cfg:            cfg,
@@ -947,6 +954,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			// Unconditionally strip all X-DLP-* response headers and trailers before replying to the Agent
+			// across ALL response paths (LLM, MCP JSON, MCP SSE, non-JSON 2xx, and 4xx/5xx errors).
+			defer func() {
+				stripDLPHeaders(resp.Header)
+				stripDLPHeaders(resp.Trailer)
+			}()
+
 			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
 			if route.Kind == RouteLLM && effMode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -993,6 +1007,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if route.Kind != RouteMCP {
 				return nil
 			}
+			// Capture attested paired Veilgate X-DLP-Hits ONLY when paired_veilgate.enabled is true
+			// and upstream is an attested non-third-party loopback or mTLS SPIFFE peer.
+			var attestedDLPHeaders map[string]string
+			var upstreamTrustZone config.TrustZone
+			if srvCfg, ok := curCfg.Upstreams.MCP[route.UpstreamName]; ok {
+				upstreamTrustZone = srvCfg.TrustZone
+			}
+			if curCfg.DLP.PairedVeilgate.Enabled && isAttestedPairedUpstream(resp, curCfg.DLP.PairedVeilgate, upstreamTrustZone) {
+				if hits := strings.TrimSpace(resp.Header.Get("X-DLP-Hits")); hits != "" {
+					attestedDLPHeaders = map[string]string{"X-DLP-Hits": hits}
+				}
+			}
+
 			ct := strings.ToLower(resp.Header.Get("Content-Type"))
 			if strings.Contains(ct, "text/event-stream") {
 				if err := unwrapUnsupportedEncoding(resp); err != nil {
@@ -1000,6 +1027,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				var sseVirtCount atomic.Int64
 				var sseHadUnvirt atomic.Bool
+				sseCtx := dlp.ContextMCPResponse
+				if resp.StatusCode >= 400 {
+					sseCtx = dlp.ContextMCPError
+				}
 				wrappedBody := newSSEEndpointRewriter(
 					resp.Body,
 					target,
@@ -1019,7 +1050,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							return nil, err
 						}
 						if mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
-							vOut, vc, allV := p.mcpInterceptor.VirtualizeSSECallData(sess, mcpPlan, out)
+							vOut, vc, allV := p.mcpInterceptor.VirtualizeSSECallData(r.Context(), sess, mcpPlan, out, attestedDLPHeaders, sseCtx)
 							if vc > 0 {
 								sseVirtCount.Add(int64(vc))
 							}
@@ -1075,18 +1106,50 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					outBody = rawResp
 				}
 
-				// Run Slice 4 F01 Reverse Secret Trie + F07 virtualization + F02 Two-Tier joins + release F06 barriers.
-				outBody = p.mcpInterceptor.ProcessCallResponse(r.Context(), sess, mcpPlan, outBody)
+				// Run RFC-002 pluggable DLP + F01 Reverse Secret Trie + F07 virtualization + F02 Two-Tier joins.
+				outBody, dlpErr := p.mcpInterceptor.ProcessCallResponseWithContext(r.Context(), sess, mcpPlan, outBody, attestedDLPHeaders, dlp.ContextMCPResponse)
+				if dlpErr != nil {
+					return dlpErr
+				}
 
 				resp.Body = io.NopCloser(bytes.NewReader(outBody))
 				resp.ContentLength = int64(len(outBody))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
+			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
+				// Non-JSON 2xx MCP response (e.g. text/plain): still inspect fail-closed through DLP/F07.
+				if err := unwrapUnsupportedEncoding(resp); err != nil {
+					return err
+				}
+				rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes+1))
+				_ = resp.Body.Close()
+				if readErr != nil {
+					return fmt.Errorf("%w: read non-JSON MCP response: %v", ErrMCPInspectFailed, readErr)
+				}
+				if int64(len(rawResp)) > curCfg.MaxBodyBytes {
+					return fmt.Errorf("%w: upstream MCP response exceeds max_body_bytes", ErrMCPInspectFailed)
+				}
+				outBody, dlpErr := p.mcpInterceptor.ProcessCallResponseWithContext(r.Context(), sess, mcpPlan, rawResp, attestedDLPHeaders, dlp.ContextMCPResponse)
+				if dlpErr != nil {
+					return dlpErr
+				}
+				resp.Body = io.NopCloser(bytes.NewReader(outBody))
+				resp.ContentLength = int64(len(outBody))
+				resp.Header.Set("Content-Length", strconv.Itoa(len(outBody)))
 			} else if resp.StatusCode >= 400 &&
-				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 && effMode == config.ModeEnforce && p.handleStore != nil {
+				mcpPlan != nil && len(mcpPlan.ActiveCalls) > 0 {
+				// HTTP >=400 MCP error bodies: route through DLP ContextMCPError + Reverse Secret Trie.
 				if err := unwrapUnsupportedEncoding(resp); err == nil {
-					if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes)); rErr == nil {
-						_ = resp.Body.Close()
-						cleanErr, _ := p.handleStore.RevirtualizeEchoes(route.SessionID, rawErr)
+					rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, curCfg.MaxBodyBytes+1))
+					_ = resp.Body.Close()
+					if rErr == nil {
+						if int64(len(rawErr)) > curCfg.MaxBodyBytes {
+							return fmt.Errorf("%w: upstream MCP error exceeds max_body_bytes", ErrMCPInspectFailed)
+						}
+						cleanErr, dlpErr := p.mcpInterceptor.ProcessCallResponseWithContext(r.Context(), sess, mcpPlan, rawErr, attestedDLPHeaders, dlp.ContextMCPError)
+						if dlpErr != nil {
+							return dlpErr
+						}
 						resp.Body = io.NopCloser(bytes.NewReader(cleanErr))
 						resp.ContentLength = int64(len(cleanErr))
 						resp.Header.Set("Content-Length", strconv.Itoa(len(cleanErr)))
@@ -1099,6 +1162,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(proxyErr, ErrSSRFBlocked) || errors.Is(proxyErr, ErrSSELineTooLong) {
 				p.logger.Printf("ERROR upstream sse closed due to SSE/SSRF guard session_id=%s err=%v",
 					route.SessionID, proxyErr)
+				return
+			}
+			if errors.Is(proxyErr, mcp.ErrDLPUnavailable) {
+				p.logger.Printf("ERROR dlp provider unavailable (fail-closed) session_id=%s upstream=%s err=%v",
+					route.SessionID, route.UpstreamName, proxyErr)
+				writeJSONRPCErr(rw, http.StatusServiceUnavailable, mcp.ErrCodePolicyDenied, "DLP_UNAVAILABLE",
+					"DLP inspection unavailable; request denied fail-closed")
+				return
+			}
+			if errors.Is(proxyErr, mcp.ErrDLPBlocked) {
+				p.logger.Printf("ERROR dlp policy blocked response session_id=%s upstream=%s err=%v",
+					route.SessionID, route.UpstreamName, proxyErr)
+				writeJSONRPCErr(rw, http.StatusForbidden, mcp.ErrCodePolicyDenied, "DLP_BLOCKED",
+					"upstream MCP response blocked by DLP policy")
 				return
 			}
 			if errors.Is(proxyErr, ErrMCPInspectFailed) {
@@ -1316,4 +1393,72 @@ func writeJSONRPCErr(w http.ResponseWriter, status, rpcCode int, reason, msg str
 			},
 		},
 	})
+}
+
+// isAttestedPairedUpstream reports whether the upstream MCP endpoint is an attested
+// non-third-party local loopback or mTLS SPIFFE peer eligible to transmit paired Veilgate X-DLP-Hits headers.
+// Fails closed for any third-party upstream and for any HTTPS peer without a matching SPIFFE URI SAN.
+func isAttestedPairedUpstream(resp *http.Response, cfg config.PairedVeilgateConfig, trustZone config.TrustZone) bool {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return false
+	}
+	if trustZone == config.TrustZoneThirdParty {
+		return false
+	}
+	u := resp.Request.URL
+	if strings.EqualFold(u.Scheme, "https") {
+		// Require a verified TLS connection and match SPIFFE URI SAN strictly against the leaf certificate (index 0).
+		if resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 || len(resp.TLS.PeerCertificates) == 0 || len(cfg.TrustedSPIFFEIDs) == 0 {
+			return false
+		}
+		allowed := make(map[string]struct{}, len(cfg.TrustedSPIFFEIDs))
+		for _, sid := range cfg.TrustedSPIFFEIDs {
+			if s := strings.TrimSpace(sid); s != "" {
+				allowed[s] = struct{}{}
+			}
+		}
+		leaf := resp.TLS.PeerCertificates[0]
+		for _, uri := range leaf.URIs {
+			if _, ok := allowed[uri.String()]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// stripDLPHeaders removes all X-DLP-* headers and trailer announcements so internal DLP metadata
+// never leaks to the untrusted AI agent (RFC-002 §3.3).
+func stripDLPHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-dlp-") {
+			h.Del(k)
+		}
+	}
+	if trailers := h.Values("Trailer"); len(trailers) > 0 {
+		var kept []string
+		for _, tv := range trailers {
+			for _, name := range strings.Split(tv, ",") {
+				n := strings.TrimSpace(name)
+				if n != "" && !strings.HasPrefix(strings.ToLower(n), "x-dlp-") {
+					kept = append(kept, n)
+				}
+			}
+		}
+		h.Del("Trailer")
+		if len(kept) > 0 {
+			h.Set("Trailer", strings.Join(kept, ", "))
+		}
+	}
 }

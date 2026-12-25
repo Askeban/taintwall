@@ -16,6 +16,7 @@ import (
 	"github.com/sec-company/taintwall/internal/approval"
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/graph"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/taint"
 )
@@ -45,12 +46,18 @@ type KillController interface {
 	Kill(ctx context.Context, entityType, entityID, reason string) error
 }
 
+// GraphSource optionally exposes the SQLite audit store for /api/v1/graph.
+type GraphSource interface {
+	AuditStore() *audit.Store
+}
+
 // NewHandler constructs the read-only v1 JSON API mux plus token-gated approval, policy & kill endpoints.
 func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handler {
 	mux := http.NewServeMux()
 	s3, _ := src.(Slice3Source)
 	pc, _ := src.(PolicyController)
 	kc, _ := src.(KillController)
+	gs, _ := src.(GraphSource)
 
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		var m httpproxy.HealthMetrics
@@ -134,6 +141,68 @@ func NewHandler(cfg config.Config, version string, src MetricsSource) http.Handl
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"decisions": recs,
 		})
+	})
+
+	mux.HandleFunc("GET /api/v1/graph", func(w http.ResponseWriter, r *http.Request) {
+		if gs == nil || gs.AuditStore() == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "GRAPH_STORE_UNAVAILABLE", "audit store not initialized")
+			return
+		}
+		sessionID := strings.TrimSpace(r.URL.Query().Get("session"))
+		agentID := strings.TrimSpace(r.URL.Query().Get("agent_id"))
+		format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+		if format == "" {
+			format = "json"
+		}
+		maxNodes := 2000
+		if rawMax := strings.TrimSpace(r.URL.Query().Get("max_nodes")); rawMax != "" {
+			if n, err := strconv.Atoi(rawMax); err == nil && n > 0 && n <= 10000 {
+				maxNodes = n
+			}
+		}
+		doc, err := graph.Build(r.Context(), gs.AuditStore(), graph.BuildOptions{
+			SessionFilter: sessionID,
+			AgentFilter:   agentID,
+			MaxDecisions:  maxNodes,
+		})
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "GRAPH_BUILD_ERROR", err.Error())
+			return
+		}
+		switch format {
+		case "json":
+			payload, err := graph.RenderJSON(doc)
+			if err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "GRAPH_ENCODE_ERROR", err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+		case "cytoscape":
+			payload, err := graph.RenderCytoscapeJSON(doc, sessionID)
+			if err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "GRAPH_ENCODE_ERROR", err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+		case "mermaid":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = io.WriteString(w, graph.RenderMermaid(doc, sessionID))
+		case "dot":
+			w.Header().Set("Content-Type", "text/vnd.graphviz; charset=utf-8")
+			_, _ = io.WriteString(w, graph.RenderDOT(doc, sessionID))
+		case "csv":
+			payload, err := graph.RenderCSV(doc, sessionID)
+			if err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "GRAPH_ENCODE_ERROR", err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			_, _ = w.Write(payload)
+		default:
+			writeAPIError(w, http.StatusBadRequest, "INVALID_FORMAT", "supported formats: json, cytoscape, mermaid, dot, csv")
+		}
 	})
 
 	mux.HandleFunc("GET /api/v1/policy", func(w http.ResponseWriter, _ *http.Request) {

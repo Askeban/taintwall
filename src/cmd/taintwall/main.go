@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +23,7 @@ import (
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/dlp"
+	"github.com/sec-company/taintwall/internal/graph"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/propose"
 	"github.com/sec-company/taintwall/internal/report"
@@ -716,13 +718,26 @@ func runKill(args []string) error {
 func runReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ContinueOnError)
 	dbPath := fs.String("db", config.DefaultDBPath, "path to SQLite database")
-	outPath := fs.String("out", "toxic-flow-report.html", "output HTML path (use - for stdout)")
+	outPath := fs.String("out", "toxic-flow-report.html", "output path (use - for stdout)")
 	sessionFilter := fs.String("session", "", "optional session_id filter")
+	agentFilter := fs.String("agent", "", "optional agent_id filter")
+	format := fs.String("format", "html", "output format: html|json|cytoscape|mermaid|dot|csv")
+	pubKeyPath := fs.String("pubkey", "", "optional Ed25519 public key PEM for offline signature verification")
+	noJS := fs.Bool("no-js", false, "strict zero-JS HTML output (CSP: default-src none)")
+	maxNodes := fs.Int("max-nodes", 0, "optional max decisions to include in graph (0 = unlimited)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if err := ensureExistingFile(*dbPath); err != nil {
 		return err
+	}
+	var pubKey ed25519.PublicKey
+	if strings.TrimSpace(*pubKeyPath) != "" {
+		pk, err := audit.LoadPublicKeyFile(*pubKeyPath)
+		if err != nil {
+			return err
+		}
+		pubKey = pk
 	}
 	store, err := audit.Open(*dbPath)
 	if err != nil {
@@ -730,18 +745,55 @@ func runReport(args []string) error {
 	}
 	defer func() { _ = store.Close() }()
 
-	htmlBytes, err := report.GenerateHTML(context.Background(), store, strings.TrimSpace(*sessionFilter))
+	sess := strings.TrimSpace(*sessionFilter)
+	agent := strings.TrimSpace(*agentFilter)
+	fmtMode := strings.ToLower(strings.TrimSpace(*format))
+	var outBytes []byte
+	switch fmtMode {
+	case "", "html":
+		outBytes, err = report.GenerateHTMLWithOptions(context.Background(), store, report.Options{
+			SessionFilter: sess,
+			AgentFilter:   agent,
+			PubKey:        pubKey,
+			NoJS:          *noJS,
+			MaxDecisions:  *maxNodes,
+		})
+	case "json", "cytoscape", "mermaid", "dot", "csv":
+		doc, bErr := graph.Build(context.Background(), store, graph.BuildOptions{
+			SessionFilter: sess,
+			AgentFilter:   agent,
+			PubKey:        pubKey,
+			MaxDecisions:  *maxNodes,
+		})
+		if bErr != nil {
+			return bErr
+		}
+		switch fmtMode {
+		case "json":
+			outBytes, err = graph.RenderJSON(doc)
+		case "cytoscape":
+			outBytes, err = graph.RenderCytoscapeJSON(doc, sess)
+		case "mermaid":
+			outBytes = []byte(graph.RenderMermaid(doc, sess))
+		case "dot":
+			outBytes = []byte(graph.RenderDOT(doc, sess))
+		case "csv":
+			outBytes, err = graph.RenderCSV(doc, sess)
+		}
+	default:
+		return fmt.Errorf("unsupported --format %q (expected html|json|cytoscape|mermaid|dot|csv)", *format)
+	}
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(*outPath) == "" || strings.TrimSpace(*outPath) == "-" {
-		_, err = os.Stdout.Write(htmlBytes)
+		_, err = os.Stdout.Write(outBytes)
 		return err
 	}
-	if err := os.WriteFile(*outPath, htmlBytes, 0o600); err != nil {
+	if err := os.WriteFile(*outPath, outBytes, 0o600); err != nil {
 		return fmt.Errorf("write %q: %w", *outPath, err)
 	}
-	fmt.Printf("wrote %s (%d bytes)\n", *outPath, len(htmlBytes))
+	fmt.Printf("wrote %s (%d bytes, format=%s)\n", *outPath, len(outBytes), fmtMode)
 	return nil
 }
 
@@ -774,7 +826,7 @@ Usage:
   taintwall audit export-receipts [--db taintwall.db] [--out receipts|bundle.json|-] [--session <id>] [--key priv.pem|--key-env ENV] [--resign] [--write-pubkey pub.pem]
   taintwall audit verify-receipt <file|dir> --pubkey <public.pem> [--strict-chain=true|false] [--reject-ephemeral] [--json]
   taintwall check [--text <str|->] [--url <url|->] [--tool-desc <str>] [--tool-schema <json>] [--allowed-domains <csv>] [--json]  (static single-payload scan; not stateful multi-turn IFC)
-  taintwall report [--db taintwall.db] [--out toxic-flow-report.html] [--session <id>]
+  taintwall report [--db taintwall.db] [--out toxic-flow-report.html|-] [--session <id>] [--agent <id>] [--format html|json|cytoscape|mermaid|dot|csv] [--pubkey <pub.pem>] [--no-js]
   taintwall demo [--report demo.html] [--receipts-dir ./receipts]  (offline <10s Lethal Trifecta + opaque handle demo)
   taintwall version`)
 }

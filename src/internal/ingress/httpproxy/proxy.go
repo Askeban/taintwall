@@ -345,6 +345,9 @@ func (p *Proxy) AuditMetrics() *audit.Metrics { return p.auditMetrics }
 // AuditRing returns the F12 async audit ring buffer.
 func (p *Proxy) AuditRing() *audit.RingBuffer { return p.auditRing }
 
+// AuditStore returns the SQLite audit store for /api/v1/graph.
+func (p *Proxy) AuditStore() *audit.Store { return p.store }
+
 // Kill immediately terminates a compromised session or agent, zeroing F01 handles,
 // cancelling pending HITL approvals, persisting kill state across restarts, and emitting an audit record.
 func (p *Proxy) Kill(ctx context.Context, entityType, entityID, reason string) error {

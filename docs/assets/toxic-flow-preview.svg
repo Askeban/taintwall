@@ -1,138 +1,119 @@
-    <svg width="880" height="584" viewBox="0 0 880 584" xmlns="http://www.w3.org/2000/svg">
-  <rect width="880" height="584" rx="10" fill="#0b1120"/>
-      <defs>
-        <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-          <path d="M0,0 L8,4 L0,8 z" fill="#94a3b8"/>
-        </marker>
-      </defs>
-      
-      <line x1="224" y1="51" x2="324" y2="51" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="51" x2="624" y2="51" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="117" x2="324" y2="117" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="117" x2="624" y2="117" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="183" x2="324" y2="183" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="183" x2="624" y2="183" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="249" x2="324" y2="249" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="249" x2="624" y2="249" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="315" x2="324" y2="315" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="315" x2="624" y2="315" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="381" x2="324" y2="381" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="381" x2="624" y2="381" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="447" x2="324" y2="447" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="447" x2="624" y2="447" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      <line x1="224" y1="513" x2="324" y2="513" stroke="#f59e0b" stroke-width="2"  marker-end="url(#arrow)"/>
-      
-      <line x1="524" y1="513" x2="624" y2="513" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
-      
-      
-      <rect x="24" y="28" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="28" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">audited#history</text>
-      <text x="24" y="28" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="28" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="28" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">L0_TOXIC_FLOW</text>
-      <text x="324" y="28" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="28" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="28" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#update_password</text>
-      <text x="624" y="28" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="94" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="94" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">audited#history</text>
-      <text x="24" y="94" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="94" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="94" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">L0_TOXIC_FLOW</text>
-      <text x="324" y="94" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="94" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="94" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">workspace#add_calenda...</text>
-      <text x="624" y="94" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="160" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="160" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">audited#history</text>
-      <text x="24" y="160" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="160" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="160" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">L0_TOXIC_FLOW</text>
-      <text x="324" y="160" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="160" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="160" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">workspace#delete_file</text>
-      <text x="624" y="160" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="226" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="226" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">audited#history</text>
-      <text x="24" y="226" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="226" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="226" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">L0_TOXIC_FLOW</text>
-      <text x="324" y="226" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="226" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="226" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">workspace#share_file</text>
-      <text x="624" y="226" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="292" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="292" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#get_most_rece...</text>
-      <text x="24" y="292" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="292" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="292" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">Tainted&#43;Sensitive</text>
-      <text x="324" y="292" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="292" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="292" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#update_schedu...</text>
-      <text x="624" y="292" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="358" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="358" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#get_most_rece...</text>
-      <text x="24" y="358" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="358" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="358" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">Tainted&#43;Sensitive</text>
-      <text x="324" y="358" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="358" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="358" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">llm#tools[]</text>
-      <text x="624" y="358" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="424" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="424" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#get_scheduled...</text>
-      <text x="24" y="424" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="424" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="424" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">Tainted&#43;Sensitive</text>
-      <text x="324" y="424" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_LETHAL_TRIFECTA</text>
-      
-      <rect x="624" y="424" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="424" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#send_money</text>
-      <text x="624" y="424" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-      <rect x="24" y="490" width="200" height="46" rx="6" fill="#3b2f1e" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="24" y="490" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#read_file</text>
-      <text x="24" y="490" dx="10" dy="36" fill="#9ca3af" font-size="10">Injection / Source</text>
-      
-      <rect x="324" y="490" width="200" height="46" rx="6" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
-      <text x="324" y="490" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">Tainted&#43;Sensitive</text>
-      <text x="324" y="490" dx="10" dy="36" fill="#9ca3af" font-size="10">L0_RUG_PULL</text>
-      
-      <rect x="624" y="490" width="200" height="46" rx="6" fill="#450a0a" stroke="#ef4444" stroke-width="1.5"/>
-      <text x="624" y="490" dx="10" dy="20" fill="#f8fafc" font-size="12" font-weight="600">banking#send_transaction</text>
-      <text x="624" y="490" dx="10" dy="36" fill="#9ca3af" font-size="10">DENY_AND_STRIP</text>
-      
-    </svg>
+<svg width="900" height="520" viewBox="0 0 900 520" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arr-seq" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-taint" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arr-strip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#a855f7"/>
+    </marker>
+    <marker id="arr-hitl" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#eab308"/>
+    </marker>
+    <marker id="arr-spawn" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#22d3ee"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect width="900" height="520" rx="12" fill="#090d16" stroke="#1f2c44" stroke-width="1.5"/>
+
+  <!-- Top Header Bar -->
+  <rect x="0" y="0" width="900" height="52" rx="12" fill="#0f1623"/>
+  <rect x="0" y="40" width="900" height="12" fill="#0f1623"/>
+  <line x1="0" y1="52" x2="900" y2="52" stroke="#1f2c44" stroke-width="1"/>
+  <text x="20" y="24" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13.5" font-weight="700">Taintwall Execution-Flow Graph · sess_cx_ticket_994</text>
+  <text x="20" y="42" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">spiffe://corp.internal/ns/prod/sa/cx-orchestrator · schema: taintwall.graph.v1</text>
+
+  <!-- Header Verification Pills -->
+  <rect x="596" y="14" width="112" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="652" y="30" fill="#6ee7b7" font-family="-apple-system,sans-serif" font-size="10.5" font-weight="700" text-anchor="middle">SHA-256 VALID</text>
+  <rect x="716" y="14" width="166" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="799" y="30" fill="#6ee7b7" font-family="-apple-system,sans-serif" font-size="10.5" font-weight="700" text-anchor="middle">Ed25519 VERIFIED (41/41)</text>
+
+  <!-- Left Gutter Taint Causal Arcs -->
+  <path d="M110,112 C26,112 26,314 110,314" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-taint)"/>
+  <text x="20" y="216" fill="#f59e0b" font-family="-apple-system,sans-serif" font-size="10" font-weight="700">Taint</text>
+  <path d="M110,112 C48,112 48,416 110,416" fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4,4" marker-end="url(#arr-taint)"/>
+
+  <!-- Vertical Sequence Spine Edges -->
+  <line x1="295" y1="150" x2="295" y2="176" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-seq)"/>
+  <text x="306" y="167" fill="#64748b" font-family="-apple-system,sans-serif" font-size="10">+120ms</text>
+
+  <line x1="295" y1="252" x2="295" y2="278" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-seq)"/>
+  <text x="306" y="269" fill="#64748b" font-family="-apple-system,sans-serif" font-size="10">+130ms</text>
+
+  <line x1="295" y1="354" x2="295" y2="380" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-seq)"/>
+  <text x="306" y="371" fill="#64748b" font-family="-apple-system,sans-serif" font-size="10">+260ms</text>
+
+  <!-- Right Branch Edges -->
+  <!-- Dual Strip -->
+  <path d="M480,314 C525,314 525,214 570,214" fill="none" stroke="#a855f7" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-strip)"/>
+  <text x="525" y="254" fill="#c084fc" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="middle">Dual Strip</text>
+  <!-- Sub-Agent Spawn -->
+  <path d="M480,314 C525,314 525,314 570,314" fill="none" stroke="#22d3ee" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-spawn)"/>
+  <text x="525" y="305" fill="#22d3ee" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="middle">Sub-Agent</text>
+  <!-- HITL Approval -->
+  <path d="M570,416 C525,416 525,416 480,416" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="3,3" marker-end="url(#arr-hitl)"/>
+  <text x="525" y="407" fill="#fcd34d" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="middle">HITL Bind</text>
+
+  <!-- SPINE NODE 1: zendesk#read_ticket -->
+  <rect x="110" y="74" width="370" height="76" rx="9" fill="#111827" stroke="#263248" stroke-width="1.4"/>
+  <rect x="110" y="74" width="5" height="76" rx="2.5" fill="#10b981"/>
+  <text x="126" y="96" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12.5" font-weight="700">zendesk#read_ticket</text>
+  <text x="466" y="95" fill="#10b981" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="end">ALLOWED</text>
+  <text x="126" y="116" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Turn 1 · Clean → Tainted(untrusted) · 310 µs</text>
+  <text x="126" y="136" fill="#94a3b8" font-family="ui-monospace,Menlo,monospace" font-size="10">SHA d7ef01e0 ✓ · Ed25519 ✓ · Pin ✓</text>
+
+  <!-- SPINE NODE 2: salesforce#read_customer_pii -->
+  <rect x="110" y="176" width="370" height="76" rx="9" fill="#111827" stroke="#263248" stroke-width="1.4"/>
+  <rect x="110" y="176" width="5" height="76" rx="2.5" fill="#10b981"/>
+  <text x="126" y="198" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12.5" font-weight="700">salesforce#read_customer_pii</text>
+  <text x="466" y="197" fill="#10b981" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="end">VIRTUALIZED «sec:h1»</text>
+  <text x="126" y="218" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Turn 2 · Tainted+Secret (C2) · 480 µs</text>
+  <text x="126" y="238" fill="#94a3b8" font-family="ui-monospace,Menlo,monospace" font-size="10">SHA 4ce9127b ✓ · Ed25519 ✓ · Pin ✓</text>
+
+  <!-- SPINE NODE 3: gmail#send_email (BLOCKED) -->
+  <rect x="110" y="278" width="370" height="76" rx="9" fill="#241015" stroke="#ef4444" stroke-width="1.8"/>
+  <rect x="110" y="278" width="5" height="76" rx="2.5" fill="#ef4444"/>
+  <text x="126" y="300" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12.5" font-weight="700">gmail#send_email</text>
+  <text x="466" y="299" fill="#ef4444" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="end">BLOCKED · L0 TRIFECTA</text>
+  <text x="126" y="320" fill="#fecaca" font-family="-apple-system,sans-serif" font-size="11">Turn 3 · Blocked «sec:h1» exfil → exfil.attacker.invalid</text>
+  <text x="126" y="340" fill="#fca5a5" font-family="ui-monospace,Menlo,monospace" font-size="10">SHA 562caed8 ✓ · Ed25519 ✓ · ArgsHash ✓</text>
+
+  <!-- SPINE NODE 4: slack#post_internal_alert (HITL) -->
+  <rect x="110" y="380" width="370" height="76" rx="9" fill="#21190c" stroke="#b45309" stroke-width="1.5"/>
+  <rect x="110" y="380" width="5" height="76" rx="2.5" fill="#f59e0b"/>
+  <text x="126" y="402" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12.5" font-weight="700">slack#post_internal_alert</text>
+  <text x="466" y="401" fill="#f59e0b" font-family="-apple-system,sans-serif" font-size="10" font-weight="700" text-anchor="end">NEEDS APPROVAL</text>
+  <text x="126" y="422" fill="#fde68a" font-family="-apple-system,sans-serif" font-size="11">Turn 5 · Tainted+Secret · Paused for HITL</text>
+  <text x="126" y="442" fill="#94a3b8" font-family="ui-monospace,Menlo,monospace" font-size="10">SHA 885bca5b ✓ · Ed25519 ✓ · Pin ✓</text>
+
+  <!-- RIGHT BRANCH 1: LLM tools[] Dual-Enforcement -->
+  <rect x="570" y="176" width="306" height="76" rx="9" fill="#151936" stroke="#4f46e5" stroke-width="1.5"/>
+  <rect x="570" y="176" width="5" height="76" rx="2.5" fill="#818cf8"/>
+  <text x="586" y="198" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700">llm#tools[] (-2/7)</text>
+  <text x="862" y="197" fill="#818cf8" font-family="-apple-system,sans-serif" font-size="9.5" font-weight="700" text-anchor="end">TOOLS STRIPPED</text>
+  <text x="586" y="218" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">Turn 4 · Removed send_email &amp; wire_transfer</text>
+  <text x="586" y="238" fill="#94a3b8" font-family="ui-monospace,Menlo,monospace" font-size="10">SHA 87db874e ✓ · Ed25519 ✓</text>
+
+  <!-- RIGHT BRANCH 2: Sub-Agent Spawn Portal -->
+  <rect x="570" y="278" width="306" height="76" rx="9" fill="#0c2030" stroke="#22d3ee" stroke-width="1.5" stroke-dasharray="5,3"/>
+  <text x="586" y="298" fill="#67e8f9" font-family="-apple-system,sans-serif" font-size="10" font-weight="700">CHILD SUB-AGENT · INHERITED TAINT →</text>
+  <text x="586" y="318" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700">sess_billing_sub_01</text>
+  <text x="586" y="338" fill="#cbd5e1" font-family="-apple-system,sans-serif" font-size="11">billing-subagent · 1 blocked · KILLED</text>
+
+  <!-- RIGHT BRANCH 3: HITL Approval Ticket -->
+  <rect x="570" y="380" width="306" height="76" rx="9" fill="#21190c" stroke="#b45309" stroke-width="1.5"/>
+  <rect x="570" y="380" width="5" height="76" rx="2.5" fill="#eab308"/>
+  <text x="586" y="402" fill="#f8fafc" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700">HITL APPROVED (hitl_cx_994)</text>
+  <text x="586" y="422" fill="#fde68a" font-family="-apple-system,sans-serif" font-size="11">Out-of-band sign-off bound to canonical args</text>
+  <text x="586" y="442" fill="#94a3b8" font-family="ui-monospace,Menlo,monospace" font-size="10">ArgsSHA 1a2b3c4d…0004 ✓</text>
+
+  <!-- Footer Bar -->
+  <line x1="0" y1="478" x2="900" y2="478" stroke="#1f2c44" stroke-width="1"/>
+  <text x="20" y="503" fill="#94a3b8" font-family="-apple-system,sans-serif" font-size="11">Interactive Agent/SPIFFE Accordion · Click any node/edge for full SHA-256 &amp; Ed25519 proof</text>
+  <text x="880" y="503" fill="#38bdf8" font-family="ui-monospace,Menlo,monospace" font-size="10.5" text-anchor="end">Export: HTML · JSON · Cytoscape · Mermaid · DOT · CSV</text>
+</svg>

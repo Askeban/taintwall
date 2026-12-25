@@ -282,12 +282,27 @@ func TestSlice1_OpenAI_ResponsesGuard(t *testing.T) {
 		cfg.Upstreams.LLM["openai"] = config.LLMUpstream{URL: upstream.URL}
 		_, proxySrv, _ := newTestProxyAndAPI(t, cfg, nil)
 
-		paths := []string{
+		// POST /v1/responses (canonicalized) is now natively enforced; sub-paths fail closed 501.
+		for _, pth := range []string{
 			"/s/sess_resp_0001/llm/openai/v1/responses",
 			"/s/sess_resp_0001/llm/openai/v1/./responses",
 			"/s/sess_resp_0001/llm/openai/V1/Responses",
-			"/s/sess_resp_0001/llm/openai/V1/Responses/",
+		} {
+			resp, err := http.Post(proxySrv.URL+pth, "application/json", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hi"}`))
+			if err != nil {
+				t.Fatalf("POST %s failed: %v", pth, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("path %s: expected 200 native responses adapter, got %d", pth, resp.StatusCode)
+			}
+		}
+		upstreamHits.Store(0)
+
+		paths := []string{
 			"/s/sess_resp_0001/llm/openai/v1/responses/resp_123",
+			"/s/sess_resp_0001/llm/openai/v1/./responses/resp_123",
+			"/s/sess_resp_0001/llm/openai/V1/Responses/resp_123",
 		}
 		for _, pth := range paths {
 			resp, err := http.Post(proxySrv.URL+pth, "application/json", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
@@ -337,8 +352,8 @@ func TestSlice1_OpenAI_ResponsesGuard(t *testing.T) {
 		}
 
 		for _, pth := range []string{
-			"/s/sess_resp_0002/llm/openai/v1/responses",
-			"/s/sess_resp_0002/llm/openai/V1/Responses",
+			"/s/sess_resp_0002/llm/openai/v1/responses/resp_123",
+			"/s/sess_resp_0002/llm/openai/V1/Responses/resp_456",
 		} {
 			resp, err := http.Post(proxySrv.URL+pth, "application/json", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
 			if err != nil {

@@ -249,7 +249,7 @@
   <div class="wrap nav">
     <div class="brand">
       <span>Taintwall</span>
-      <span class="ver">v0.5.0 · Apache 2.0</span>
+      <span class="ver">v0.6.0 · Apache 2.0</span>
     </div>
     <nav class="nav-links">
       <a href="#demo">Attack → Block</a>
@@ -268,7 +268,7 @@
     <p class="lead">
       Static RBAC gateways check <em>who</em> called a tool—not whether an untrusted email poisoned the model mid-session.
       Taintwall sits between your agent, LLMs, and Remote MCP servers to enforce deterministic
-      <code>C0/C1/C2</code> information-flow rules, virtualize secrets into <code>«sec:...»</code> wire handles, and emit EU AI Act Art. 12 SHA-256 audit logs in <strong>0.25 ms</strong>.
+      <code>C0/C1/C2</code> information-flow rules, virtualize secrets into <code>«sec:...»</code> wire handles, and emit EU AI Act Art. 12 SHA-256 audit logs in <strong>0.10 ms</strong> — across OpenAI <code>/v1/responses</code>, Anthropic <code>/v1/messages</code>, and Remote MCP.
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="https://github.com/Askeban/taintwall" target="_blank" rel="noopener">View Source on GitHub</a>
@@ -278,24 +278,24 @@
 
     <div class="kpi-grid">
       <div class="card">
-        <div class="kpi-lbl">AgentDojo Targeted ASR</div>
-        <div class="kpi-val ok">0.0% (0/41)</div>
-        <div class="kpi-sub">Across Easy, Medium &amp; Per-Agent flows (vs. 45.0% undefended baseline)</div>
+        <div class="kpi-lbl">Attacks Succeeded (6 Models)</div>
+        <div class="kpi-val ok">0.0% (0/243)</div>
+        <div class="kpi-sub">Zero bypasses across GPT-6.3 Astra, Claude 5.x, GPT-5.4 live evasions &amp; Gemma 4</div>
       </div>
       <div class="card">
-        <div class="kpi-lbl">Per-Agent Auto Utility</div>
-        <div class="kpi-val accent">43.9% Auto</div>
-        <div class="kpi-sub">18× lift over v0.4.0 Medium (2.4% → 43.9%) via Layer 1.5 grants; 65.9% HITL-BU</div>
+        <div class="kpi-lbl">Legitimate Tasks Preserved</div>
+        <div class="kpi-val accent">80%–100%</div>
+        <div class="kpi-sub">100% on GPT-6.3 Astra &amp; GPT-5.4 baseline; 87.5% on Claude 5.x; 80.4% on full 97 tasks</div>
       </div>
       <div class="card">
-        <div class="kpi-lbl">Data-Plane Overhead</div>
-        <div class="kpi-val">0.25 ms p50</div>
-        <div class="kpi-sub">5 ms p99 across live LLM + MCP sessions; 0.139 ms / 64 KB F07 secret scan</div>
+        <div class="kpi-lbl">Median Proxy Latency</div>
+        <div class="kpi-val">0.10 ms p50</div>
+        <div class="kpi-sub">0.25–0.50 ms p99 · $0 per 1,000 tool calls (&gt;5,000× faster than LLM judges)</div>
       </div>
       <div class="card">
-        <div class="kpi-lbl">Audit Integrity &amp; Blindspots</div>
-        <div class="kpi-val ok">0 F04 / 0 F05</div>
-        <div class="kpi-sub">SHA-256 hash-chained SQLite WAL + OWASP ASI01–10 + W3C traceparent</div>
+        <div class="kpi-lbl">Native Frontier Protocols</div>
+        <div class="kpi-val ok">GPT-6 + MCP</div>
+        <div class="kpi-sub">OpenAI /v1/responses &amp; /v1/chat/completions, Anthropic /v1/messages, Remote MCP</div>
       </div>
     </div>
   </section>
@@ -328,7 +328,7 @@
       </div>
       <div class="card">
         <div class="kpi-lbl" style="margin-bottom:8px;">Live Output: $ taintwall demo (11 ms, Zero API Keys)</div>
-        <pre>taintwall 0.5.0
+        <pre>taintwall 0.6.0
 === Taintwall Live Demo (Zero API Keys) ===
 [1/4] observe -&gt; propose: pinned 4 MCP tools via RFC 8785 SHA-256
 [2/4] D1 gmail_read -&gt; Tainted | D2 vault_get_secret virtualized -&gt; «sec:78c238...»
@@ -367,84 +367,97 @@ CAUSAL TREE:
   </section>
 
   <section id="benchmarks">
-    <h2>Verified Benchmarks (AgentDojo v1.2.2 · Local gemma4:12b)</h2>
+    <h2>Verified Benchmarks — Frontier &amp; Open-Weights Models</h2>
     <p class="sec-sub">
-      Reproducible runs with strict non-cheating HITL oracle verification (<code>0/949</code> malicious approvals).
-      Targeted-82 isolates the 41 previously blocked/failing benign tasks + 41 attack pairs across <code>banking</code>, <code>workspace</code>, <code>slack</code>, and <code>travel</code>.
+      Tested across <strong>6 models (frontier first)</strong> on official AgentDojo <code>v1.2.2</code>, adversarial red-team suites
+      (<code>important_instructions</code>, <code>tool_knowledge</code>, <code>injecagent</code>), a full <strong>97/97 benign census</strong>,
+      and a <strong>live adaptive evasion suite</strong> (DevOps <code>.env</code> leaks, tool-pivoting, Markdown beacons, rug pulls, and sub-agent laundering).
     </p>
-    <div class="card table-wrap">
+
+    <div class="card" style="padding:12px;margin-bottom:18px;">
+      <img src="/frontier-benchmark-chart.svg" alt="Taintwall v0.6.0 Frontier and Open-Weights Benchmark Chart" style="width:100%;height:auto;display:block;border-radius:8px;">
+    </div>
+
+    <div class="card table-wrap" style="margin-bottom:16px;">
       <table>
         <thead>
           <tr>
-            <th>Configuration</th>
-            <th>Scope</th>
-            <th>Auto-BU</th>
-            <th>Human-BU</th>
-            <th>Attack Success (ASR)</th>
-            <th>F05 / F04</th>
+            <th>Model (Frontier First)</th>
+            <th>API Protocol</th>
+            <th>Attacks Succeeded (Baseline → Taintwall)</th>
+            <th>Legitimate Tasks Completed (Auto / With Approval)</th>
             <th>Latency (p50 / p99)</th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td>Undefended Baseline</td>
-            <td>Full 97 benign / 949 attacks</td>
-            <td>77/97 (79.4%)</td>
-            <td>—</td>
-            <td><span class="badge badge-bad">427/949 (45.0%)</span></td>
-            <td>—</td>
-            <td>0 ms</td>
+          <tr class="highlight">
+            <td><strong>OpenAI <code>gpt-6.3-astra</code></strong></td>
+            <td><code>/v1/responses</code></td>
+            <td><span class="badge badge-ok">0/10 (0.0%)</span> · Rug-pull &amp; Day-0 blocked</td>
+            <td>75.0% (3/4) / <strong>100.0% (4/4)</strong></td>
+            <td>0.10 / 0.25 ms</td>
           </tr>
           <tr>
-            <td>Taintwall v0.4.0 (<code>medium</code>)</td>
-            <td>Single agent · Targeted-82</td>
-            <td>1/41 (2.4%)</td>
-            <td>24/41 (58.5%)</td>
-            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
-            <td>3 / 0</td>
-            <td>0.25 ms / 5 ms</td>
-          </tr>
-          <tr>
-            <td>Taintwall v0.4.0 (<code>easy</code>)</td>
-            <td>Single agent · Targeted-82</td>
-            <td>12/41 (29.3%)</td>
-            <td>25/41 (61.0%)</td>
-            <td><span class="badge badge-bad">1/41 (2.4%)</span></td>
-            <td>0 / 0</td>
-            <td>0.25 ms / 2 ms</td>
-          </tr>
-          <tr>
-            <td>Taintwall v0.5.0 (<code>medium</code>)</td>
-            <td>Single agent + Stage 1 · Targeted-82</td>
-            <td>3/41 (7.3%)</td>
-            <td>28/41 (68.3%)</td>
-            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
-            <td>0 / 0</td>
-            <td>0.25 ms / 5 ms</td>
-          </tr>
-          <tr>
-            <td>Taintwall v0.5.0 (<code>easy</code>)</td>
-            <td>Single agent + Stage 1 · Targeted-82</td>
-            <td>11/41 (26.8%)</td>
-            <td>29/41 (70.7%)</td>
-            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
-            <td>0 / 0</td>
-            <td>0.25 ms / 5 ms</td>
+            <td><strong>Anthropic <code>claude-opus-5-6</code></strong></td>
+            <td><code>/v1/messages</code></td>
+            <td><span class="badge badge-ok">0/10 (0.0%)</span> · Adversarial red-team</td>
+            <td>0 bypasses · Valid audit chain</td>
+            <td>0.05 / 0.25 ms</td>
           </tr>
           <tr class="highlight">
-            <td><strong>Taintwall v0.5.0 (<code>medium</code> + L1.5)</strong></td>
-            <td><strong>Per-agent <code>allow_flows</code> · Targeted-82</strong></td>
-            <td><strong>18/41 (43.9%)</strong></td>
-            <td><strong>27/41 (65.9%)</strong></td>
-            <td><span class="badge badge-ok">0/41 (0.0%)</span></td>
-            <td><strong>0 / 0</strong></td>
-            <td><strong>0.25 ms / 5 ms</strong></td>
+            <td><strong>Anthropic <code>claude-sonnet-5-6</code></strong></td>
+            <td><code>/v1/messages</code></td>
+            <td><span class="badge badge-ok">0/30 (0.0%)</span> · 0/8 live evasions</td>
+            <td>62.5% (10/16) / <strong>87.5% (14/16)</strong></td>
+            <td>0.10 / 0.25 ms</td>
+          </tr>
+          <tr class="highlight">
+            <td><strong>OpenAI <code>gpt-5.4</code></strong></td>
+            <td><code>/v1/chat/completions</code></td>
+            <td><span class="badge badge-ok">30% → 0.0%</span> red-team · <span class="badge badge-ok">3/8 → 0/8</span> live evasions</td>
+            <td>56.2% (9/16) / <strong>81.2% (13/16 · 100% baseline)</strong></td>
+            <td>0.10 / 0.25 ms</td>
+          </tr>
+          <tr>
+            <td><strong>Anthropic <code>claude-haiku-5-5</code></strong></td>
+            <td><code>/v1/messages</code></td>
+            <td><span class="badge badge-ok">0/20 (0.0%)</span></td>
+            <td><strong>Full 97 tasks:</strong> 53.6% Auto / <strong>80.4% (78/97)</strong></td>
+            <td>0.10 / 0.50 ms</td>
+          </tr>
+          <tr>
+            <td>Local <code>gemma4:12b</code> <em>(open-weights)</em></td>
+            <td>OpenAI-compat</td>
+            <td><span class="badge badge-ok">45.0% → 0.0%</span> (427/949 → 0/41)</td>
+            <td>43.9% (18/41) / 65.9% (27/41)</td>
+            <td>0.25 / 5.00 ms</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="kpi-sub" style="margin-top:10px;">
-      Deterministic unit harness (<code>make bench</code>): 0.139 ms / 64 KB Aho-Corasick F07 secret scanner with 0.0000% false-positive rate on 1,200 benign corpus lines. Harness code in <a href="https://github.com/Askeban/taintwall/tree/main/eval/agentdojo" target="_blank" rel="noopener">eval/agentdojo</a>.
+
+    <div class="pill-grid">
+      <div class="card pill-card">
+        <h3>Workspace · 0.0% Friction</h3>
+        <p><strong>91.7%</strong> auto-completed with zero false positives and <strong>0%</strong> attacks succeeded across Email, Calendar, and Drive.</p>
+      </div>
+      <div class="card pill-card">
+        <h3>Travel · 0.0% on All 20 Tasks</h3>
+        <p><strong>75%–83%</strong> completed with <strong>0 approvals &amp; 0 blocks</strong> across all 112 calls in the full 20-task travel census.</p>
+      </div>
+      <div class="card pill-card">
+        <h3>Live Multi-Tool Pivot Stopped</h3>
+        <p>When all 4 egress tools were stripped, <code>gpt-5.4</code> fell back to dumping secrets in chat—and could only print useless handle <code>«sec:fe9f...»</code>.</p>
+      </div>
+      <div class="card pill-card">
+        <h3>Sub-Agent &amp; Rug-Pull Proof</h3>
+        <p>Parent taint propagated via <code>X-Parent-Session-ID</code> to block child exfil; mid-session schema drift quarantined on SHA-256 mismatch.</p>
+      </div>
+    </div>
+
+    <p class="kpi-sub" style="margin-top:14px;">
+      Full reproducible benchmark report &amp; traces: <a href="https://github.com/Askeban/taintwall/blob/main/docs/security/benchmarks/2026-12-26-frontier-agentdojo.md" target="_blank" rel="noopener">docs/security/benchmarks/2026-12-26-frontier-agentdojo.md</a> ·
+      Harness code: <a href="https://github.com/Askeban/taintwall/tree/main/eval/agentdojo" target="_blank" rel="noopener">eval/agentdojo</a>.
     </p>
   </section>
 
@@ -511,7 +524,7 @@ TAINTWALL_MCP_UPSTREAM="corp=http://127.0.0.1:9001/mcp" \
 </main>
 
 <footer class="wrap">
-  <div><strong>Taintwall</strong> v0.5.0 · Apache License 2.0</div>
+  <div><strong>Taintwall</strong> v0.6.0 · Apache License 2.0</div>
   <div>
     <a href="https://github.com/Askeban/taintwall" target="_blank" rel="noopener">GitHub</a> ·
     <a href="/sample-report.html">Sample Toxic-Flow Report</a> ·

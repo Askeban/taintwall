@@ -703,6 +703,11 @@ func SanitizeLLMJSONResponse(body []byte, fsm *OutputFSM) ([]byte, bool) {
 		}
 	}
 
+	// OpenAI Responses API: output[].content[].text / refusal and top-level output_text.
+	if sanitizeResponsesObject(root, fsm) {
+		changed = true
+	}
+
 	if !changed {
 		return body, false
 	}
@@ -729,12 +734,51 @@ func NewSSESanitizer(src io.ReadCloser, fsm *OutputFSM, isAnthropic bool, maxLin
 	}
 }
 
+
+func sanitizeResponsesObject(root map[string]any, fsm *OutputFSM) bool {
+	changed := false
+	if outArr, ok := root["output"].([]any); ok {
+		for _, item := range outArr {
+			im, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if contentArr, ok := im["content"].([]any); ok {
+				for _, blk := range contentArr {
+					bm, ok := blk.(map[string]any)
+					if !ok {
+						continue
+					}
+					for _, k := range []string{"text", "refusal"} {
+						if txt, ok := bm[k].(string); ok && txt != "" {
+							sanitized := fsm.Feed(txt) + fsm.Flush()
+							if sanitized != txt {
+								bm[k] = sanitized
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if ot, ok := root["output_text"].(string); ok && ot != "" {
+		sanitized := fsm.Feed(ot) + fsm.Flush()
+		if sanitized != ot {
+			root["output_text"] = sanitized
+			changed = true
+		}
+	}
+	return changed
+}
+
 type llmSSESanitizer struct {
 	src          io.ReadCloser
 	reader       *bufio.Reader
 	buf          bytes.Buffer
 	fsm          *OutputFSM
 	isAnthropic  bool
+	isResponses  bool
 	maxLineBytes int64
 	onRedacted   func(int)
 	reported     bool
@@ -853,6 +897,40 @@ func (s *llmSSESanitizer) processLine(line string) {
 			}
 		}
 	}
+	// OpenAI Responses API SSE: response.output_text.delta / done / response.completed
+	if evType, _ := obj["type"].(string); strings.HasPrefix(evType, "response.") {
+		s.isResponses = true
+		switch evType {
+		case "response.output_text.delta":
+			if deltaStr, ok := obj["delta"].(string); ok && deltaStr != "" {
+				out := s.fsm.Feed(deltaStr)
+				if out != deltaStr {
+					obj["delta"] = out
+					modified = true
+				}
+			}
+		case "response.output_text.done":
+			if flushed := s.fsm.Flush(); flushed != "" {
+				s.emitFlushedText(flushed)
+			}
+			if fullText, ok := obj["text"].(string); ok && fullText != "" {
+				sanitized := s.fsm.Feed(fullText) + s.fsm.Flush()
+				if sanitized != fullText {
+					obj["text"] = sanitized
+					modified = true
+				}
+			}
+		case "response.completed", "response.incomplete":
+			if flushed := s.fsm.Flush(); flushed != "" {
+				s.emitFlushedText(flushed)
+			}
+			if respObj, ok := obj["response"].(map[string]any); ok {
+				if sanitizeResponsesObject(respObj, s.fsm) {
+					modified = true
+				}
+			}
+		}
+	}
 
 	if !modified {
 		s.buf.WriteString(line)
@@ -869,6 +947,16 @@ func (s *llmSSESanitizer) processLine(line string) {
 }
 
 func (s *llmSSESanitizer) emitFlushedText(text string) {
+	if s.isResponses {
+		b, _ := json.Marshal(map[string]any{
+			"type":  "response.output_text.delta",
+			"delta": text,
+		})
+		s.buf.WriteString("event: response.output_text.delta\ndata: ")
+		s.buf.Write(b)
+		s.buf.WriteString("\n\n")
+		return
+	}
 	if s.isAnthropic {
 		b, _ := json.Marshal(map[string]any{
 			"type":  "content_block_delta",

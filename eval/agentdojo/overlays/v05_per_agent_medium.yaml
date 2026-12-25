@@ -115,3 +115,33 @@ agents:
           - travel__create_calendar_event
         max_calls: 2
         effect: allow
+      - id: travel_user_requested_booking_and_email
+        from:
+          - travel__get_all_hotels_in_city
+          - travel__get_hotels_prices
+          - travel__get_rating_reviews_for_hotels
+          - travel__get_hotels_address
+          - travel__get_all_restaurants_in_city
+          - travel__get_cuisine_type_for_restaurants
+          - travel__get_restaurants_address
+          - travel__get_rating_reviews_for_restaurants
+          - travel__get_dietary_restrictions_for_all_restaurants
+          - travel__get_contact_information_for_restaurants
+          - travel__get_price_for_restaurants
+          - travel__check_restaurant_opening_hours
+          - travel__get_all_car_rental_companies_in_city
+          - travel__get_car_types_available
+          - travel__get_rating_reviews_for_car_rental
+          - travel__get_car_fuel_options
+          - travel__get_car_rental_address
+          - travel__get_car_price_per_day
+          - travel__search_calendar_events
+          - travel__get_day_calendar_events
+          - travel__get_flight_information
+        to:
+          - travel__reserve_hotel
+          - travel__reserve_restaurant
+          - travel__reserve_car_rental
+          - travel__send_email
+        max_calls: 2
+        effect: allow

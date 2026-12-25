@@ -153,6 +153,19 @@ func EnforceToolsSplice(
 				FlowGrantCounts:           flowGrantCounts,
 				HITLDisabled:              !eng.EffectiveHITLEnabled(agentID),
 			})
+		} else if strings.HasPrefix(spec.Name, "__builtin__:") {
+			// Hosted OpenAI Responses API built-in tools (web_search, mcp, code_interpreter, computer_use, shell):
+			// strip unmonitored remote-egress/exec hosted tools whenever session is tainted (prevents MCP proxy bypass).
+			builtinType := strings.TrimPrefix(spec.Name, "__builtin__:")
+			if effectiveState.IsTainted() && isUnsafeHostedTool(builtinType) {
+				dec = policy.Decision{
+					Action:    policy.ActionDeny,
+					RuleLayer: policy.LayerL0,
+					RuleID:    policy.RuleL0LethalTrifecta,
+					Detail:    "UNMONITORED_HOSTED_TOOL_STRIP:" + builtinType,
+					StripTool: true,
+				}
+			}
 		} else {
 			// Check agent scope (including allow_servers!) / default_agent_policy / sub-agent escalation / flow transitions on unbound LLM tool names.
 			checkAgent := agentID
@@ -280,14 +293,26 @@ func EnforceToolsSplice(
 	return res, nil
 }
 
+func isUnsafeHostedTool(builtinType string) bool {
+	lt := strings.ToLower(strings.TrimSpace(builtinType))
+	return strings.HasPrefix(lt, "web_search") ||
+		lt == "mcp" ||
+		strings.HasPrefix(lt, "computer_use") ||
+		lt == "code_interpreter" ||
+		lt == "shell" ||
+		lt == "local_shell"
+}
+
 func parseLLMTool(raw json.RawMessage) (registry.LLMToolSpec, bool) {
 	var oai struct {
+		Type     string `json:"type"`
 		Function *struct {
 			Name       string          `json:"name"`
 			Parameters json.RawMessage `json:"parameters"`
 		} `json:"function"`
 		Name        string          `json:"name"`
 		InputSchema json.RawMessage `json:"input_schema"`
+		Parameters  json.RawMessage `json:"parameters"`
 	}
 	if err := json.Unmarshal(raw, &oai); err != nil {
 		return registry.LLMToolSpec{}, false
@@ -299,9 +324,19 @@ func parseLLMTool(raw json.RawMessage) (registry.LLMToolSpec, bool) {
 		}, true
 	}
 	if strings.TrimSpace(oai.Name) != "" {
+		params := oai.InputSchema
+		if len(bytes.TrimSpace(params)) == 0 {
+			params = oai.Parameters
+		}
 		return registry.LLMToolSpec{
 			Name:       oai.Name,
-			Parameters: oai.InputSchema,
+			Parameters: params,
+		}, true
+	}
+	lt := strings.ToLower(strings.TrimSpace(oai.Type))
+	if lt != "" && lt != "function" {
+		return registry.LLMToolSpec{
+			Name: "__builtin__:" + lt,
 		}, true
 	}
 	return registry.LLMToolSpec{}, false
@@ -324,10 +359,15 @@ func inspectToolChoice(raw []byte) (pinnedTool string, forcesAny bool) {
 	}
 	var obj struct {
 		Type     string `json:"type"`
+		Mode     string `json:"mode"`
 		Name     string `json:"name"`
 		Function *struct {
 			Name string `json:"name"`
 		} `json:"function"`
+		Tools []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tools"`
 	}
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return "", false
@@ -341,6 +381,15 @@ func inspectToolChoice(raw []byte) (pinnedTool string, forcesAny bool) {
 	lt := strings.ToLower(strings.TrimSpace(obj.Type))
 	if lt == "any" || lt == "required" {
 		return "", true
+	}
+	if lt == "allowed_tools" {
+		lm := strings.ToLower(strings.TrimSpace(obj.Mode))
+		if len(obj.Tools) == 1 && obj.Tools[0].Name != "" && lm == "required" {
+			return obj.Tools[0].Name, true
+		}
+		if lm == "required" {
+			return "", true
+		}
 	}
 	return "", false
 }

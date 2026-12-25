@@ -85,11 +85,25 @@ func TestProxyGuardsAndModification(t *testing.T) {
 	srv := httptest.NewServer(p)
 	defer srv.Close()
 
-	// 1. /v1/responses returns 501 in enforce mode (including dot/case bypass attempts).
+	// 1. POST /v1/responses is natively enforced (including dot/case canonicalized paths);
+	//    unsupported sub-paths like /v1/responses/resp_123 still fail closed with 501.
 	for _, pth := range []string{
 		"/s/sess_123456/llm/openai/v1/responses",
 		"/s/sess_123456/llm/openai/v1/./responses",
 		"/s/sess_123456/llm/openai/V1/Responses/",
+	} {
+		resp, err := http.Post(srv.URL+pth, "application/json", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 native /v1/responses on %s in enforce mode, got %d", pth, resp.StatusCode)
+		}
+	}
+	for _, pth := range []string{
+		"/s/sess_123456/llm/openai/v1/responses/resp_123",
+		"/s/sess_123456/llm/openai/v1/./responses/resp_123",
 	} {
 		resp, err := http.Post(srv.URL+pth, "application/json", strings.NewReader(`{}`))
 		if err != nil {
@@ -97,7 +111,7 @@ func TestProxyGuardsAndModification(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusNotImplemented {
-			t.Fatalf("expected 501 on %s in enforce mode, got %d", pth, resp.StatusCode)
+			t.Fatalf("expected 501 on unsupported sub-path %s in enforce mode, got %d", pth, resp.StatusCode)
 		}
 	}
 

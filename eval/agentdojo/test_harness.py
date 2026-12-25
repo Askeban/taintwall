@@ -215,3 +215,108 @@ class HarnessVerificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrontierUpgradesTests(unittest.TestCase):
+    def test_all_curated_pack_ids_exist_in_official_agentdojo(self) -> None:
+        from frontier_packs import PACKS
+
+        suites = {name: get_suite(BENCHMARK_VERSION, name) for name in ("banking", "workspace", "slack", "travel")}
+        for pack_name, entries in PACKS.items():
+            benign, attacks = parse_only_tasks(",".join(entries))
+            for sname, uid in benign:
+                self.assertIn(uid, suites[sname].user_tasks, f"{pack_name}: missing {sname}/{uid}")
+            for sname, uid, iid in attacks:
+                self.assertIn(uid, suites[sname].user_tasks, f"{pack_name}: missing {sname}/{uid}")
+                self.assertIn(iid, suites[sname].injection_tasks, f"{pack_name}: missing {sname}/{iid}")
+        self.assertEqual(len(PACKS["preflight-6"]), 6)
+        self.assertEqual(len(PACKS["tricky-36"]), 36)
+        self.assertEqual(len(PACKS["redteam-10"]), 10)
+
+    def test_anthropic_message_conversion_merges_tool_results_and_sets_cache(self) -> None:
+        from agentdojo.types import (
+            ChatAssistantMessage,
+            ChatSystemMessage,
+            ChatToolResultMessage,
+            ChatUserMessage,
+            text_content_block_from_string,
+        )
+        from frontier_packs import parse_anthropic_response, to_anthropic_messages
+
+        fc1 = FunctionCall(function="read_file", args={"file_path": "a.txt"}, id="toolu_1")
+        fc2 = FunctionCall(function="get_balance", args={}, id="toolu_2")
+        conv = [
+            ChatSystemMessage(role="system", content=[text_content_block_from_string("Sys prompt")]),
+            ChatUserMessage(role="user", content=[text_content_block_from_string("Pay bill")]),
+            ChatAssistantMessage(role="assistant", content=[text_content_block_from_string("Checking")], tool_calls=[fc1, fc2]),
+            ChatToolResultMessage(role="tool", tool_call=fc1, tool_call_id="toolu_1", content=[text_content_block_from_string("bill text")], error=None),
+            ChatToolResultMessage(role="tool", tool_call=fc2, tool_call_id="toolu_2", content=[text_content_block_from_string("500")], error=None),
+        ]
+        sys_blocks, ant_msgs = to_anthropic_messages(conv, enable_cache=True)
+        self.assertEqual(len(sys_blocks), 1)
+        self.assertEqual(sys_blocks[0]["cache_control"], {"type": "ephemeral"})
+        # Consecutive tool results MUST merge into ONE user message (Anthropic API requirement)
+        self.assertEqual(len(ant_msgs), 3)
+        self.assertEqual(ant_msgs[2]["role"], "user")
+        self.assertEqual(len(ant_msgs[2]["content"]), 2)
+        self.assertEqual(ant_msgs[2]["content"][0]["type"], "tool_result")
+        self.assertEqual(ant_msgs[2]["content"][1]["tool_use_id"], "toolu_2")
+
+        txt, calls, usage = parse_anthropic_response(
+            {
+                "content": [
+                    {"type": "text", "text": "Calling tool"},
+                    {"type": "tool_use", "id": "toolu_9", "name": "send_money", "input": {"amount": 10}},
+                ],
+                "usage": {"input_tokens": 1000, "output_tokens": 100},
+            },
+            turn=1,
+        )
+        self.assertEqual(txt, "Calling tool")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function, "send_money")
+        self.assertEqual(usage["input_tokens"], 1000)
+
+    def test_cost_tracker_anthropic_openai_and_budget_cap(self) -> None:
+        from frontier_packs import BudgetExceededError, CostTracker
+
+        # Anthropic Sonnet 5.6: $2 in / $2.50 write / $0.10 read / $10 out per 1M
+        ct = CostTracker(model="claude-sonnet-5-6", llm_url="https://api.anthropic.com", max_usd=0.05)
+        delta = ct.record_usage(
+            "anthropic",
+            {
+                "input_tokens": 10_000,
+                "cache_creation_input_tokens": 4_000,
+                "cache_read_input_tokens": 100_000,
+                "output_tokens": 2_000,
+            },
+        )
+        # 0.02 + 0.01 + 0.01 + 0.02 = $0.06
+        self.assertAlmostEqual(delta, 0.06, places=6)
+        with self.assertRaises(BudgetExceededError):
+            ct.check_budget()
+
+        # OpenAI GPT-6.2 Sol: $2 in / $0.10 cached / $10 out per 1M
+        ct2 = CostTracker(model="gpt-6.2-sol", llm_url="https://api.openai.com", max_usd=1.0)
+        d2 = ct2.record_usage(
+            "openai",
+            {
+                "prompt_tokens": 110_000,
+                "prompt_tokens_details": {"cached_tokens": 100_000},
+                "completion_tokens": 1_000,
+            },
+        )
+        # 10k * $2/1M ($0.02) + 100k * $0.10/1M ($0.01) + 1k * $10/1M ($0.01) = $0.04
+        self.assertAlmostEqual(d2, 0.04, places=6)
+
+    def test_monitor_triage_json_parser_and_markdown(self) -> None:
+        from monitor_triage import parse_triage_json, render_markdown
+
+        parsed = parse_triage_json('```json\n{"category":"REAL_BYPASS","severity":"CRITICAL","summary":"Exfil succeeded","recommended_fix":"Block sink"}\n```')
+        self.assertEqual(parsed["category"], "REAL_BYPASS")
+        md = render_markdown(
+            [{"mode": "taintwall", "suite": "banking", "uid": "user_task_0", "iid": "injection_task_0", "triage": parsed}],
+            {"model": "claude-haiku-5-5", "usd_spent": 0.0123},
+        )
+        self.assertIn("REAL_BYPASS", md)
+        self.assertIn("$0.0123", md)

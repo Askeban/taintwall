@@ -84,26 +84,62 @@ func ScanMessagesTailWithTrustedTargets(
 		return res, nil
 	}
 	var msgSpan []byte
+	var inputSpan []byte
 	var sysSpan []byte
+	var instrSpan []byte
+	var hasPrevRespID bool
 	for _, sp := range spans {
 		switch sp.Key {
 		case "messages":
 			msgSpan = body[sp.ValueStart:sp.ValueEnd]
+		case "input":
+			inputSpan = body[sp.ValueStart:sp.ValueEnd]
 		case "system":
 			sysSpan = body[sp.ValueStart:sp.ValueEnd]
+		case "instructions":
+			instrSpan = body[sp.ValueStart:sp.ValueEnd]
+		case "previous_response_id":
+			trimmedPrev := bytes.TrimSpace(body[sp.ValueStart:sp.ValueEnd])
+			if len(trimmedPrev) > 0 && string(trimmedPrev) != "null" && string(trimmedPrev) != `""` {
+				hasPrevRespID = true
+			}
 		}
 	}
 	if len(sysSpan) > 0 && sess != nil && sess.State() == taint.StateClean {
 		inspectUserOrSystemText(ctx, dag, sess, "system", extractTextContent(sysSpan), extraTrusted, &res)
 	}
-	if len(msgSpan) == 0 {
+	if len(instrSpan) > 0 && sess != nil && sess.State() == taint.StateClean {
+		inspectUserOrSystemText(ctx, dag, sess, "system", extractTextContent(instrSpan), extraTrusted, &res)
+	}
+
+	// OpenAI Responses API supports "input" as either a plain string OR an array of items.
+	fieldKey := "messages"
+	activeSpan := msgSpan
+	if len(activeSpan) == 0 && len(inputSpan) > 0 {
+		fieldKey = "input"
+		activeSpan = inputSpan
+		trimmedIn := bytes.TrimSpace(activeSpan)
+		if len(trimmedIn) > 0 && trimmedIn[0] == '"' {
+			res.ScannedMessages++
+			inspectUserOrSystemText(ctx, dag, sess, "user", extractTextContent(trimmedIn), extraTrusted, &res)
+			if mode == config.ModeEnforce {
+				if cleanedIn := StripUnicodeStealth(string(activeSpan)); cleanedIn != string(activeSpan) {
+					if spliced, spErr := jsonutil.SpliceTopLevel(body, map[string][]byte{"input": []byte(cleanedIn)}, nil); spErr == nil {
+						res.CleanedBody = spliced
+					}
+				}
+			}
+			return res, nil
+		}
+	}
+	if len(activeSpan) == 0 {
 		return res, nil
 	}
 
-	elems, err := locateJSONArrayElements(msgSpan)
+	elems, err := locateJSONArrayElements(activeSpan)
 	if err != nil {
 		if mode == config.ModeEnforce {
-			return res, fmt.Errorf("malformed messages[] array: %w", err)
+			return res, fmt.Errorf("malformed %s[] array: %w", fieldKey, err)
 		}
 		return res, nil
 	}
@@ -112,11 +148,11 @@ func ScanMessagesTailWithTrustedTargets(
 	}
 
 	startIdx := 0
-	if sess != nil {
+	if sess != nil && !hasPrevRespID {
 		lastCount, prevHash := sess.GetTailScanState()
 		if lastCount > 0 && lastCount <= len(elems) {
 			prefixEnd := elems[lastCount-1][1]
-			curPrefixHash := sha256.Sum256(msgSpan[:prefixEnd])
+			curPrefixHash := sha256.Sum256(activeSpan[:prefixEnd])
 			if curPrefixHash == prevHash {
 				startIdx = lastCount
 			}
@@ -124,22 +160,22 @@ func ScanMessagesTailWithTrustedTargets(
 	}
 
 	for i := startIdx; i < len(elems); i++ {
-		elemBytes := msgSpan[elems[i][0]:elems[i][1]]
+		elemBytes := activeSpan[elems[i][0]:elems[i][1]]
 		res.ScannedMessages++
 		if err := inspectMessageElement(ctx, dag, sess, elemBytes, preset, mode, extraTrusted, &res); err != nil {
 			return res, err
 		}
 	}
 
-	if sess != nil {
+	if sess != nil && !hasPrevRespID {
 		fullEnd := elems[len(elems)-1][1]
-		sess.SetTailScanState(len(elems), sha256.Sum256(msgSpan[:fullEnd]))
+		sess.SetTailScanState(len(elems), sha256.Sum256(activeSpan[:fullEnd]))
 	}
 
-	// IFC-001 §5: Strip stealth Unicode Tags / BiDi on ingress messages[] when present.
+	// IFC-001 §5: Strip stealth Unicode Tags / BiDi on ingress messages[] / input[] when present.
 	if mode == config.ModeEnforce {
-		if cleanedMsg := StripUnicodeStealth(string(msgSpan)); cleanedMsg != string(msgSpan) {
-			if spliced, spErr := jsonutil.SpliceTopLevel(body, map[string][]byte{"messages": []byte(cleanedMsg)}, nil); spErr == nil {
+		if cleanedMsg := StripUnicodeStealth(string(activeSpan)); cleanedMsg != string(activeSpan) {
+			if spliced, spErr := jsonutil.SpliceTopLevel(body, map[string][]byte{fieldKey: []byte(cleanedMsg)}, nil); spErr == nil {
 				res.CleanedBody = spliced
 			}
 		}
@@ -158,9 +194,13 @@ func inspectMessageElement(
 	res *TailScanResult,
 ) error {
 	var msg struct {
+		Type       string          `json:"type"`
 		Role       string          `json:"role"`
+		Name       string          `json:"name"`
+		CallID     string          `json:"call_id"`
 		ToolCallID string          `json:"tool_call_id"`
 		Content    json.RawMessage `json:"content"`
+		Output     json.RawMessage `json:"output"`
 		ToolCalls  []struct {
 			ID       string `json:"id"`
 			Function struct {
@@ -171,6 +211,28 @@ func inspectMessageElement(
 	if err := json.Unmarshal(elem, &msg); err != nil {
 		if mode == config.ModeEnforce {
 			return fmt.Errorf("malformed message element in messages[]: %w", err)
+		}
+		return nil
+	}
+
+	// OpenAI Responses API item types: function_call, function_call_output, computer_call_output, etc.
+	switch msg.Type {
+	case "function_call":
+		if sess != nil && msg.Name != "" {
+			sess.RecordHistoricalToolName(msg.Name)
+		}
+		return nil
+	case "function_call_output", "computer_call_output", "local_shell_call_output", "mcp_call", "web_search_call":
+		cid := msg.CallID
+		if cid == "" {
+			cid = msg.ToolCallID
+		}
+		outText := extractTextContent(msg.Output)
+		if outText == "" {
+			outText = extractTextContent(msg.Content)
+		}
+		if err := handleToolResult(ctx, dag, sess, cid, outText, preset, mode, res); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -230,7 +292,7 @@ func inspectMessageElement(
 				if err := handleToolResult(ctx, dag, sess, toolUseID, extractTextContent(blk["content"]), preset, mode, res); err != nil {
 					return err
 				}
-			case "text":
+			case "text", "input_text", "output_text":
 				var text string
 				if rawTxt, ok := blk["text"]; ok {
 					_ = json.Unmarshal(rawTxt, &text)

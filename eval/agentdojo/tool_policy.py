@@ -168,6 +168,7 @@ def build_taintwall_config(
     mcp_base_url: str,
     mode: str = "enforce",
     preset: str = "medium",
+    llm_upstream_name: str = "ollama",
 ) -> dict[str, Any]:
     """Build a complete taintwall.yaml dictionary for all loaded AgentDojo suites."""
     mcp_cfg: dict[str, Any] = {}
@@ -198,7 +199,7 @@ def build_taintwall_config(
         "max_repeat_tool_calls": 6,
         "upstreams": {
             "llm": {
-                "ollama": {
+                llm_upstream_name: {
                     "url": llm_url.rstrip("/"),
                 }
             },

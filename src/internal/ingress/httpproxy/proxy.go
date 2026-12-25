@@ -575,16 +575,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		(hasParentRef && sess.ParentAgentID() == "" && curCfg.Mode == config.ModeEnforce)
 	effMode := curEng.EffectiveMode(route.AgentID, parentEnforce)
 
-	// OpenAI /v1/responses guard (Stage 2 Fix — canonicalized path; uses per-agent effMode).
-	if route.Kind == RouteLLM && isResponsesEndpoint(route.UpstreamPath) {
+	// OpenAI /v1/responses native adapter: POST /v1/responses (and /responses) is natively enforced
+	// (Dual Enforcement, F04 input[] tail-scan, F05 output[]/SSE FSM, hosted-tool stripping).
+	// Sub-paths like /v1/responses/{id} or non-POST methods fail closed with 501 in enforce mode.
+	if route.Kind == RouteLLM && isResponsesUnsupportedSubpath(route.UpstreamPath, r.Method) {
 		if effMode == config.ModeEnforce {
 			writeOpenAIError(w, http.StatusNotImplemented, "responses_api_unsupported",
-				"use /v1/chat/completions or enable responses adapter")
+				"only POST /v1/responses is supported in enforce mode")
 			return
 		}
 		p.unmonitoredRsp.Add(1)
-		p.logger.Printf("WARN UNMONITORED_RESPONSES_API session_id=%s agent_id=%s upstream=%s",
-			route.SessionID, route.AgentID, route.UpstreamName)
+		p.logger.Printf("WARN UNMONITORED_RESPONSES_API session_id=%s agent_id=%s upstream=%s path=%s",
+			route.SessionID, route.AgentID, route.UpstreamName, route.UpstreamPath)
 	}
 	postSessLineageIDs := append(killSessIDs, sess.Snapshot().ParentSessionID)
 	postAgentIDs := append([]string{route.AgentID, sess.ParentAgentID()}, sess.AncestorAgentIDs()...)
@@ -1302,6 +1304,14 @@ func isResponsesEndpoint(upstreamPath string) bool {
 	p := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimPrefix(upstreamPath, "/")), "/"))
 	return p == "/v1/responses" || p == "/responses" ||
 		strings.HasPrefix(p, "/v1/responses/") || strings.HasPrefix(p, "/responses/")
+}
+
+func isResponsesUnsupportedSubpath(upstreamPath, method string) bool {
+	p := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimPrefix(upstreamPath, "/")), "/"))
+	if p == "/v1/responses" || p == "/responses" {
+		return !strings.EqualFold(method, http.MethodPost)
+	}
+	return strings.HasPrefix(p, "/v1/responses/") || strings.HasPrefix(p, "/responses/")
 }
 
 func isJSONContentType(ct string) bool {

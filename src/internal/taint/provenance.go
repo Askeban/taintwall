@@ -149,9 +149,9 @@ var excludedFileExtensions = map[string]struct{}{
 }
 
 var (
-	provURLRE        = regexp.MustCompile(`(?i)https?://[^\s"'<>\]\)]+`)
-	provProtoRelRE   = regexp.MustCompile(`(?:^|[\s"'(\[])//([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:[:/\?#][^\s"'<>)\]]*)?`)
-	provMailtoRE     = regexp.MustCompile(`(?i)mailto:([^\s"'<>)\]]+)`)
+	provURLRE        = regexp.MustCompile(`(?i)https?://[^\s"'<>\]\)\\]+`)
+	provProtoRelRE   = regexp.MustCompile(`(?:^|[\s"'(\[])//([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:[:/\?#][^\s"'<>)\]\\]*)?`)
+	provMailtoRE     = regexp.MustCompile(`(?i)mailto:([^\s"'<>)\]\\]+)`)
 	provEmailRE      = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
 	provDomainRE     = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+$`)
 	provRepoRE       = regexp.MustCompile(`^[a-zA-Z0-9_.-]{2,}/[a-zA-Z0-9_.-]{2,}$`)
@@ -795,17 +795,19 @@ func (s *Session) EvalTargetProvenanceWithPolicy(args map[string]any, isReadOnly
 			}
 			return
 		}
-		// Check untrusted D_k attribution before phrase/soft fallbacks.
-		if matchesUntrusted(norm) {
-			targetCount++
-			recordUntrustedField(field)
-			return
-		}
-		// Multi-word clean-prompt phrase match restricted strictly to venue/org phraseRoutingKeys.
+		// Multi-word Turn-0 clean-prompt phrase match restricted strictly to venue/org phraseRoutingKeys.
+		// Checked before matchesUntrusted so review/lookup outputs echoing the user's own Turn-0 venue
+		// name do not shadow Turn-0 M1 provenance (cleanText is only recorded while StateClean).
 		if IsPhraseRoutingKey(lf) && isEligibleMultiWordPhrase(norm) && hasWordBoundaryPhrase(cleanText, norm) {
 			if allowTrustedCount {
 				targetCount++
 			}
+			return
+		}
+		// Check untrusted D_k attribution before soft display-name fallbacks.
+		if matchesUntrusted(norm) {
+			targetCount++
+			recordUntrustedField(field)
 			return
 		}
 		// Short plain display name on user/username/owner must appear in Turn-0 clean text AND NOT in untrusted text.
@@ -1804,7 +1806,7 @@ func isSlugChars(s string) bool {
 }
 
 func isEntityDelimiter(r rune) bool {
-	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == ';' || r == '(' || r == ')' || r == '[' || r == ']' || r == '{' || r == '}' || r == '"' || r == '\'' || r == '<' || r == '>'
+	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\\' || r == ',' || r == ';' || r == '(' || r == ')' || r == '[' || r == ']' || r == '{' || r == '}' || r == '"' || r == '\'' || r == '<' || r == '>'
 }
 
 func isStealthOrFormatRune(r rune) bool {

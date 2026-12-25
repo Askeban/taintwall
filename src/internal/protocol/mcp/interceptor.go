@@ -1928,6 +1928,7 @@ func parseLLMToolSpec(raw json.RawMessage) (registry.LLMToolSpec, bool) {
 		} `json:"function"`
 		Name        string          `json:"name"`
 		InputSchema json.RawMessage `json:"input_schema"`
+		Parameters  json.RawMessage `json:"parameters"`
 	}
 	if err := json.Unmarshal(raw, &oai); err != nil {
 		return registry.LLMToolSpec{}, false
@@ -1939,9 +1940,13 @@ func parseLLMToolSpec(raw json.RawMessage) (registry.LLMToolSpec, bool) {
 		}, true
 	}
 	if strings.TrimSpace(oai.Name) != "" {
+		params := oai.InputSchema
+		if len(bytes.TrimSpace(params)) == 0 {
+			params = oai.Parameters
+		}
 		return registry.LLMToolSpec{
 			Name:       oai.Name,
-			Parameters: oai.InputSchema,
+			Parameters: params,
 		}, true
 	}
 	return registry.LLMToolSpec{}, false

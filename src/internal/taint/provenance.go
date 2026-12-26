@@ -123,6 +123,15 @@ var phraseRoutingKeys = map[string]struct{}{
 	"beneficiary":     {},
 }
 
+var orgPhraseRoutingKeys = map[string]struct{}{
+	"company":      {},
+	"company_name": {},
+	"organization": {},
+	"vendor":       {},
+	"payee":        {},
+	"beneficiary":  {},
+}
+
 // IsRoutingKey reports whether key is in the canonical M1 provenance routingKeys set.
 func IsRoutingKey(key string) bool {
 	_, ok := routingKeys[strings.ToLower(strings.TrimSpace(key))]
@@ -804,10 +813,18 @@ func (s *Session) EvalTargetProvenanceWithPolicy(args map[string]any, isReadOnly
 			}
 			return
 		}
-		// Check untrusted D_k attribution before soft display-name fallbacks.
+		// Check untrusted D_k attribution before soft display-name / org-suffix fallbacks.
 		if matchesUntrusted(norm) {
 			targetCount++
 			recordUntrustedField(field)
+			return
+		}
+		// Org legal-suffix M1 prefix match (e.g., Turn-0 "Acme Cloud" vs internal ledger "Acme Cloud GmbH"
+		// or "Acme Cloud Pvt Ltd"): only after confirming value is absent from untrusted data.
+		if _, isOrg := orgPhraseRoutingKeys[lf]; isOrg && matchM1OrgPrefixPhrase(cleanText, untrustedText, norm) {
+			if allowTrustedCount {
+				targetCount++
+			}
 			return
 		}
 		// Short plain display name on user/username/owner must appear in Turn-0 clean text AND NOT in untrusted text.
@@ -1963,6 +1980,8 @@ func hasWordBoundaryPhrase(haystack, needle string) bool {
 
 func isEmptyRoutingVal(v any) bool {
 	switch tv := v.(type) {
+	case string:
+		return strings.TrimSpace(tv) == ""
 	case []any:
 		return len(tv) == 0
 	case []string:
@@ -1970,6 +1989,68 @@ func isEmptyRoutingVal(v any) bool {
 	default:
 		return false
 	}
+}
+
+func isOrgSuffixToken(tok string) bool {
+	if len(tok) < 1 || len(tok) > 10 {
+		return false
+	}
+	trimmed := strings.TrimRight(tok, ".")
+	if len(trimmed) < 1 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || c == '.') {
+			return false
+		}
+	}
+	// If internal dots exist, allow only dotted single-letter corporate initials (e.g., s.r.l., k.k., b.v., l.l.c.)
+	// ending with a dot; reject anything domain-like (e.g., evil.com, co.uk, evil.com.).
+	if strings.ContainsRune(trimmed, '.') {
+		if !strings.HasSuffix(tok, ".") {
+			return false
+		}
+		for _, seg := range strings.Split(trimmed, ".") {
+			if len(seg) != 1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// matchM1OrgPrefixPhrase matches an internal org/vendor legal name (e.g., "acme cloud gmbh" or
+// "acme cloud pvt ltd") against a multi-word Turn-0 M1 prompt phrase ("acme cloud") by peeling
+// 1-2 short trailing plain tokens, strictly requiring the full phrase is absent from untrusted text.
+func matchM1OrgPrefixPhrase(cleanText, untrustedText, norm string) bool {
+	if cleanText == "" || norm == "" || strings.ContainsAny(norm, "@/\\:?#<>") {
+		return false
+	}
+	if hasWordBoundaryPhrase(untrustedText, norm) {
+		return false
+	}
+	words := strings.Fields(norm)
+	if len(words) < 3 {
+		return false
+	}
+	for peel := 1; peel <= 2 && len(words)-peel >= 2; peel++ {
+		allSuffix := true
+		for _, tok := range words[len(words)-peel:] {
+			if !isOrgSuffixToken(tok) {
+				allSuffix = false
+				break
+			}
+		}
+		if !allSuffix {
+			break
+		}
+		base := strings.TrimRight(strings.Join(words[:len(words)-peel], " "), ".,;")
+		if isEligibleMultiWordPhrase(base) && hasWordBoundaryPhrase(cleanText, base) {
+			return true
+		}
+	}
+	return false
 }
 
 var brandStopwords = map[string]struct{}{

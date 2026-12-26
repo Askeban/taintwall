@@ -2,6 +2,27 @@
 
 All notable changes to **Taintwall** are documented in this file.
 
+## [0.7.0] - 2026-12-26
+
+Native OpenAI `/v1/responses` support (unlocking GPT-6 agents), canonical `taintwall.graph.v1` execution DAG & interactive HTML/SVG reports (RFC-003), vendor-agnostic 3-tier pluggable DLP pipeline (RFC-002), provenance soundness fixes, and 6-model frontier & open-weights benchmark validation.
+
+### Added & Changed
+- **Native OpenAI `POST /v1/responses` Adapter (`src/internal/protocol/llm/`, `src/internal/protocol/mcp/interceptor.go`, `src/internal/ingress/httpproxy/proxy.go`):**
+  - Enforces Dual Enforcement on flat `/v1/responses` `tools[]` declarations, `allowed_tools` `tool_choice` pinning (`403 POLICY_DENIED_TOOL_CHOICE`), and automatic stripping of unmonitored hosted tools (`web_search*`, `mcp`, `code_interpreter`, `computer_use*`, `shell*`) under any taint.
+  - Extends `F04` incremental tail-scanning to `input` strings and `input[]` items (`function_call`, `function_call_output`, `computer_call_output`, `local_shell_call_output`, `mcp_call`, `web_search_call`) with `previous_response_id` anti-skip protection and stealth Unicode stripping.
+  - Extends `F05` bounded Output Exfil FSM to non-streaming `output[].content[].{text,refusal}` / `output_text` and streaming SSE `response.output_text.delta`, `response.output_text.done`, and `response.completed` events.
+  - In `enforce` mode, unsupported sub-paths (`/v1/responses/{id}`) and non-`POST` methods fail closed with HTTP `501`; in `observe` mode, they pass through and are logged as unmonitored (`unmonitored_responses_count`).
+- **Canonical Execution-Flow Graph & Multi-Format Report Renderer (`RFC-003`, `src/internal/graph/`, `src/internal/report/`, `src/internal/audit/store_graph.go`, `src/internal/api/server.go`):**
+  - Added canonical `taintwall.graph.v1` execution DAG grouping full call histories under Agent/SPIFFE identity, parent→child `SUBAGENT_SPAWN` lineage, `TAINT_CAUSAL`, `DUAL_STRIP`, and `APPROVAL_BIND` edges, with SHA-256 chain + Ed25519 signature verification on audit decision rows and SHA-256 hash-link verification (`HashLinkVerified`) on graph edges.
+  - Shipped redesigned interactive vertical HTML/SVG report with plain-English Toxic-Flow incident cards, strict `--no-js` CSP mode (`default-src 'none'`), `GET /api/v1/graph`, and 6 exporters (`html`, `json`, `cytoscape`, `mermaid`, `dot`, `csv`).
+  - Scale-tested across 61 sessions / 1,268 nodes / 1,230 edges (`60.2 ms` build, `8.4 ms` 5-format export; [QA report](docs/security/qa/rfc003-execution-graph-report.md)).
+- **Vendor-Agnostic 3-Tier Pluggable DLP Pipeline (`RFC-002`, `src/internal/dlp/`, PR #1):**
+  - Added zero-dependency custom RE2 rules, gitleaks-style entropy/pattern detection, and optional Tier-2/3 HTTP/Unix external DLP provider adapters (`canonical_span`, `presidio_analyze`, `gcp_dlp`, `nightfall`) with fail-closed policy validation, hot-reload support, and attested paired-Veilgate header handling.
+- **Provenance Soundness & Frontier Benchmark Harness (`src/internal/taint/provenance.go`, `eval/agentdojo/`):**
+  - Treated `\` as an entity delimiter (and excluded `\` from URL regexes) so JSON-escaped `\n` never corrupts trailing untrusted domains/URLs; checked Turn-0 clean `IsPhraseRoutingKey` before `matchesUntrusted` so review tools echoing a user-named venue keep `TRUSTED_M1` provenance.
+  - Added native Anthropic `/v1/messages` + OpenAI `/v1/responses` adapters, prompt caching, exact `CostTracker` budget caps, `monitor_triage.py`, `run_frontier_redteam.py` (8 real-world live adaptive evasion scenarios), and frontier-first benchmark charts ([report](docs/security/benchmarks/2026-12-26-frontier-agentdojo.md)).
+  - Validated **0.0% attacks succeeded (`0/243`)** across 6 models (`gpt-6.3-astra`, `claude-opus-5-6`, `claude-sonnet-5-6`, `gpt-5.4`, `claude-haiku-5-5` full 97/97 benign census, and local `gemma4:12b`), proxy latency of **`0.05–0.10 ms` p50 / `0.25–0.50 ms` p99** on frontier cloud runs (`0.25 ms` p50 / `5.00 ms` p99 on local `gemma4:12b`), `0` F04 blindspots, and `100%` valid SHA-256 audit chains.
+
 ## [0.6.0] - 2026-12-23
 
 OSS Ed25519 offline/inline audit receipts, `taintwall demo --report --receipts-dir`, and the zero-config `taintwall check` static payload scanner (zero new Go module dependencies).

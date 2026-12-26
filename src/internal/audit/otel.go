@@ -280,7 +280,7 @@ func buildOTLPPayload(rec DecisionRecord) ([]byte, error) {
 					{
 						Scope: otlpScope{
 							Name:    "taintwall/audit",
-							Version: "0.6.0",
+							Version: "0.7.0",
 						},
 						Spans: []otlpSpan{
 							{

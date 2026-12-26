@@ -27,7 +27,7 @@ No API keys, no Go toolchain, and no external servers required. Download the pre
 
 ```bash
 # macOS (Apple Silicon) — swap darwin-arm64 for darwin-amd64, linux-amd64, or linux-arm64
-curl -fsSL -o taintwall https://github.com/Askeban/taintwall/releases/download/v0.6.0/taintwall-v0.6.0-darwin-arm64
+curl -fsSL -o taintwall https://github.com/Askeban/taintwall/releases/download/v0.7.0/taintwall-v0.7.0-darwin-arm64
 chmod +x taintwall
 
 # 1. Zero-config static payload check (secrets, SSRF, Stored-IPI, poisoned MCP tools)
@@ -45,8 +45,8 @@ chmod +x taintwall
 
 ```bash
 # Optional SHA-256 verification against the GitHub Release manifest
-curl -fsSL -O https://github.com/Askeban/taintwall/releases/download/v0.6.0/sha256sums.txt
-grep taintwall-v0.6.0-darwin-arm64 sha256sums.txt
+curl -fsSL -O https://github.com/Askeban/taintwall/releases/download/v0.7.0/sha256sums.txt
+grep taintwall-v0.7.0-darwin-arm64 sha256sums.txt
 
 # Or build from source (CGO_ENABLED=0)
 git clone https://github.com/Askeban/taintwall.git && cd taintwall

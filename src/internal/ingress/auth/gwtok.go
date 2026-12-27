@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ var (
 	ErrTokenExpired   = errors.New("GW_TOKEN_EXPIRED")
 	ErrTokenNotBefore = errors.New("GW_TOKEN_NOT_YET_VALID")
 	ErrTokenReplayed  = errors.New("GW_TOKEN_JTI_REPLAYED")
+	validCallerRole   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 )
 
 type jwtHeader struct {
@@ -41,17 +43,21 @@ type jwtHeader struct {
 }
 
 type jwtClaims struct {
-	Sub      string   `json:"sub"`
-	Sid      string   `json:"sid"`
-	Psid     string   `json:"psid,omitempty"`
-	OwnerSub string   `json:"owner_sub,omitempty"`
-	Act      any      `json:"act,omitempty"`
-	Jti      string   `json:"jti"`
-	Iss      string   `json:"iss,omitempty"`
-	Aud      string   `json:"aud,omitempty"`
-	Exp      int64    `json:"exp"`
-	Nbf      int64    `json:"nbf,omitempty"`
-	Scope    []string `json:"scopes,omitempty"`
+	Sub           string   `json:"sub"`
+	Sid           string   `json:"sid"`
+	Psid          string   `json:"psid,omitempty"`
+	OwnerSub      string   `json:"owner_sub,omitempty"`
+	Act           any      `json:"act,omitempty"`
+	Jti           string   `json:"jti"`
+	Iss           string   `json:"iss,omitempty"`
+	Aud           string   `json:"aud,omitempty"`
+	Exp           int64    `json:"exp"`
+	Nbf           int64    `json:"nbf,omitempty"`
+	Scope         []string `json:"scopes,omitempty"`
+	PrincipalTier string   `json:"principal_tier,omitempty"`
+	Tier          string   `json:"tier,omitempty"`
+	CallerRole    string   `json:"caller_role,omitempty"`
+	Role          string   `json:"role,omitempty"`
 }
 
 func sanitizeLineageToken(s string) string {
@@ -134,15 +140,15 @@ func buildActClaim(chain []string) map[string]any {
 
 // Verifier verifies Mode B `gw_tok.<jwt>` tokens strictly pinned to EdDSA and ES256 (F11).
 type Verifier struct {
-	issuer     string
-	audience   string
-	edKeys     map[string]ed25519.PublicKey
-	ecKeys     map[string]*ecdsa.PublicKey
-	mu         sync.Mutex
-	jtiSeen    map[string]int64 // jti -> expiresAtUnix
-	jtiOrder   []string
-	maxJTIs    int
-	nowFunc    func() time.Time
+	issuer   string
+	audience string
+	edKeys   map[string]ed25519.PublicKey
+	ecKeys   map[string]*ecdsa.PublicKey
+	mu       sync.Mutex
+	jtiSeen  map[string]int64 // jti -> expiresAtUnix
+	jtiOrder []string
+	maxJTIs  int
+	nowFunc  func() time.Time
 }
 
 // NewVerifier creates an F11 Mode B JWT verifier.
@@ -299,6 +305,27 @@ func (v *Verifier) Verify(rawJWT string) (Principal, error) {
 		return Principal{}, fmt.Errorf("%w: owner_sub does not match signed act chain", ErrInvalidToken)
 	}
 
+	rawTier := strings.TrimSpace(claims.PrincipalTier)
+	if rawTier == "" {
+		rawTier = strings.TrimSpace(claims.Tier)
+	}
+	principalTier := strings.ToLower(sanitizeLineageToken(rawTier))
+	if rawTier != "" {
+		switch principalTier {
+		case "internal", "customer", "partner", "anonymous":
+		default:
+			return Principal{}, fmt.Errorf("%w: invalid principal_tier %q", ErrInvalidToken, rawTier)
+		}
+	}
+	rawRole := strings.TrimSpace(claims.CallerRole)
+	if rawRole == "" {
+		rawRole = strings.TrimSpace(claims.Role)
+	}
+	if rawRole != "" && !validCallerRole.MatchString(rawRole) {
+		return Principal{}, fmt.Errorf("%w: invalid caller_role", ErrInvalidToken)
+	}
+	callerRole := rawRole
+
 	return Principal{
 		AgentID:         claims.Sub,
 		SessionID:       claims.Sid,
@@ -307,6 +334,8 @@ func (v *Verifier) Verify(rawJWT string) (Principal, error) {
 		ActChain:        actChain,
 		AllowedScopes:   claims.Scope,
 		TokenJTI:        claims.Jti,
+		PrincipalTier:   principalTier,
+		CallerRole:      callerRole,
 		ExpiresAt:       time.Unix(claims.Exp, 0),
 	}, nil
 }
@@ -399,9 +428,9 @@ func SignEdDSA(priv ed25519.PrivateKey, kid string, p Principal, iss, aud string
 		Jti:      p.TokenJTI,
 		Iss:      iss,
 		Aud:      aud,
-		Exp:   p.ExpiresAt.Unix(),
-		Nbf:   time.Now().Add(-1 * time.Second).Unix(),
-		Scope: p.AllowedScopes,
+		Exp:      p.ExpiresAt.Unix(),
+		Nbf:      time.Now().Add(-1 * time.Second).Unix(),
+		Scope:    p.AllowedScopes,
 	})
 	input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	sig := ed25519.Sign(priv, []byte(input))
@@ -420,9 +449,9 @@ func SignES256(priv *ecdsa.PrivateKey, kid string, p Principal, iss, aud string)
 		Jti:      p.TokenJTI,
 		Iss:      iss,
 		Aud:      aud,
-		Exp:   p.ExpiresAt.Unix(),
-		Nbf:   time.Now().Add(-1 * time.Second).Unix(),
-		Scope: p.AllowedScopes,
+		Exp:      p.ExpiresAt.Unix(),
+		Nbf:      time.Now().Add(-1 * time.Second).Unix(),
+		Scope:    p.AllowedScopes,
 	})
 	input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	hash := sha256.Sum256([]byte(input))

@@ -93,12 +93,13 @@ var (
 	ErrUnknownParentSession = errors.New("UNKNOWN_PARENT_SESSION")
 	ErrAgentIDMismatch      = errors.New("AGENT_ID_MISMATCH")
 	ErrSessionKilled        = errors.New("SESSION_KILLED")
+	ErrPrincipalMismatch    = errors.New("PRINCIPAL_MISMATCH")
 )
 
 // AncestorNode records one causal taint transition in a session's DAG.
 type AncestorNode struct {
-	Node   string `json:"node"`             // e.g., D1, D2, MEM1, P1
-	Kind   string `json:"kind"`             // mcp_tool | unmonitored_tool | user_input | subagent_parent | memory_read
+	Node   string `json:"node"` // e.g., D1, D2, MEM1, P1
+	Kind   string `json:"kind"` // mcp_tool | unmonitored_tool | user_input | subagent_parent | memory_read
 	Server string `json:"server,omitempty"`
 	Tool   string `json:"tool,omitempty"`
 	Turn   int    `json:"turn"`
@@ -164,6 +165,13 @@ type FlowPersister interface {
 	LoadSessionFlow(ctx context.Context, sessionID string) ([]string, string, string, bool, error)
 }
 
+// PrincipalPersister persists immutable Turn-0 principal_tier, caller_role, and principal_locked
+// across TTL eviction or proxy restarts (RFC-004 / CWE-863).
+type PrincipalPersister interface {
+	SaveSessionPrincipal(ctx context.Context, sessionID, tier, role string, locked bool) error
+	LoadSessionPrincipal(ctx context.Context, sessionID string) (tier, role string, locked, found bool, err error)
+}
+
 type inFlightSource struct {
 	id       uint64
 	server   string
@@ -191,25 +199,28 @@ type BlockedCallRecord struct {
 
 // Session holds the per-session taint DAG state, F04/F05/F08 tracking maps, and F06 barrier state.
 type Session struct {
-	mu                  sync.Mutex
-	id                  string
-	parentID            string
-	parentAgentID       string
-	ancestorAgentIDs    []string
-	parentTainted       bool
-	agentID             string
-	state               State
-	turn                int
-	nodeSeq             int
-	ancestors           []AncestorNode
-	injectionPoint      *AncestorNode
-	inFlight            map[uint64]*inFlightSource
-	nextInFlight        uint64
-	knownMCPCallIDs     map[string]struct{}
-	blockedMCPCallIDs   map[string]*BlockedCallRecord
-	historicalToolNames map[string]struct{}
-	lastMsgCount        int
-	msgPrefixHash       [32]byte
+	mu                    sync.Mutex
+	id                    string
+	parentID              string
+	parentAgentID         string
+	ancestorAgentIDs      []string
+	parentTainted         bool
+	agentID               string
+	principalTier         string
+	callerRole            string
+	principalLocked       bool
+	state                 State
+	turn                  int
+	nodeSeq               int
+	ancestors             []AncestorNode
+	injectionPoint        *AncestorNode
+	inFlight              map[uint64]*inFlightSource
+	nextInFlight          uint64
+	knownMCPCallIDs       map[string]struct{}
+	blockedMCPCallIDs     map[string]*BlockedCallRecord
+	historicalToolNames   map[string]struct{}
+	lastMsgCount          int
+	msgPrefixHash         [32]byte
 	provenanceURLs        map[string]struct{}
 	provenanceEntities    map[string]struct{}
 	provenanceCleanText   string
@@ -226,11 +237,11 @@ type Session struct {
 	hitlDenialsByTool     map[string]int
 	hitlTotalCount        int
 	completedTools        map[string]struct{}
-	lastCompletedServer string
-	lastCompletedTool   string
-	flowInFlight        bool
-	createdAt           time.Time
-	updatedAt           time.Time
+	lastCompletedServer   string
+	lastCompletedTool     string
+	flowInFlight          bool
+	createdAt             time.Time
+	updatedAt             time.Time
 }
 
 // State returns the current 2-bit session state safely.
@@ -659,10 +670,11 @@ var canonicalBlockedMessages = []string{
 
 // VerifyAndConsumeBlockedMCPCallID validates a client-supplied tool result against
 // a locally blocked MCP call record using 4 zero-trust gates:
-//   A) Non-empty and <= MaxBlockedToolResultBytes (1024 B)
-//   B) Single-use content pinning (rescan allowed ONLY if sha256(text) matches)
-//   C) Taintwall decision/error fingerprint bound to rec
-//   D) Zero secrets, stealth Unicode, IPI directives, or untrusted URLs/domains
+//
+//	A) Non-empty and <= MaxBlockedToolResultBytes (1024 B)
+//	B) Single-use content pinning (rescan allowed ONLY if sha256(text) matches)
+//	C) Taintwall decision/error fingerprint bound to rec
+//	D) Zero secrets, stealth Unicode, IPI directives, or untrusted URLs/domains
 func (s *Session) VerifyAndConsumeBlockedMCPCallID(callID, text string, preset config.Preset) bool {
 	if s == nil || callID == "" || text == "" || len(text) > MaxBlockedToolResultBytes {
 		return false
@@ -1179,6 +1191,8 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	var restoredCompletedTools []string
 	var restoredLastSrv, restoredLastTool string
 	var restoredFlowFound bool
+	var restoredPrincipalTier, restoredCallerRole string
+	var restoredPrincipalLocked bool
 	var restoredFromDB bool
 	if d.persister != nil {
 		pID, mask, found, err := d.persister.LoadSessionState(ctx, sid)
@@ -1210,6 +1224,14 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 				restoredLastSrv = fSrv
 				restoredLastTool = fTool
 				restoredFlowFound = len(fComp) > 0 || fTool != ""
+			}
+		}
+		if pp, ok := d.persister.(PrincipalPersister); ok {
+			pTier, pRole, pLocked, pFound, pErr := pp.LoadSessionPrincipal(ctx, sid)
+			if pErr == nil && pFound && pLocked {
+				restoredPrincipalTier = pTier
+				restoredCallerRole = pRole
+				restoredPrincipalLocked = true
 			}
 		}
 	}
@@ -1384,18 +1406,21 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		return existing, warning, nil
 	}
 	sess := &Session{
-		id:                  sid,
-		parentID:            parentSID,
-		parentAgentID:       initParentAgentID,
-		ancestorAgentIDs:    initAncAgentIDs,
-		parentTainted:       initParentTainted,
-		agentID:             agentID,
-		state:               initState,
-		ancestors:           initAncestors,
-		injectionPoint:      initInj,
-		inFlight:            make(map[uint64]*inFlightSource),
-		knownMCPCallIDs:     make(map[string]struct{}),
-		historicalToolNames: make(map[string]struct{}),
+		id:                    sid,
+		parentID:              parentSID,
+		parentAgentID:         initParentAgentID,
+		ancestorAgentIDs:      initAncAgentIDs,
+		parentTainted:         initParentTainted,
+		agentID:               agentID,
+		principalTier:         restoredPrincipalTier,
+		callerRole:            restoredCallerRole,
+		principalLocked:       restoredPrincipalLocked,
+		state:                 initState,
+		ancestors:             initAncestors,
+		injectionPoint:        initInj,
+		inFlight:              make(map[uint64]*inFlightSource),
+		knownMCPCallIDs:       make(map[string]struct{}),
+		historicalToolNames:   make(map[string]struct{}),
 		provenanceURLs:        initProvURLs,
 		provenanceEntities:    initProvEntities,
 		provenanceCleanText:   initProvCleanText,
@@ -1408,10 +1433,10 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		toolCallCounts:        restoredToolCounts,
 		flowGrantCounts:       make(map[string]int),
 		completedTools:        initCompleted,
-		lastCompletedServer: initLastSrv,
-		lastCompletedTool:   initLastTool,
-		createdAt:           now,
-		updatedAt:           now,
+		lastCompletedServer:   initLastSrv,
+		lastCompletedTool:     initLastTool,
+		createdAt:             now,
+		updatedAt:             now,
 	}
 	if initHasM1 {
 		sess.hasM1.Store(true)
@@ -1839,4 +1864,89 @@ func SourcesToDeclaredState(sources []registry.SourceClass) State {
 		}
 	}
 	return st
+}
+
+// PrincipalIdentity returns the Turn-0 locked (principalTier, callerRole) for this session.
+func (s *Session) PrincipalIdentity() (tier, role string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.principalTier, s.callerRole
+}
+
+// BindPrincipalAndTurn0Taint locks (principalTier, callerRole) onto sess on Turn 0
+// (failing closed with ErrPrincipalMismatch on any mid-session drift) and monotonically
+// elevates Turn-0 state to StateTainted when untrustedUserInput is true or tier is
+// external (customer | partner | anonymous). Identity can never downgrade taint.
+func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tier, role string, untrustedUserInput bool) error {
+	if sess == nil {
+		return nil
+	}
+	normTier := strings.ToLower(strings.TrimSpace(tier))
+	if normTier == "" {
+		normTier = "internal"
+	}
+	normRole := strings.TrimSpace(role)
+
+	sess.mu.Lock()
+	newlyLocked := false
+	if sess.principalLocked {
+		if sess.principalTier != normTier || sess.callerRole != normRole {
+			lockedT, lockedR := sess.principalTier, sess.callerRole
+			sess.mu.Unlock()
+			return fmt.Errorf("%w: session %q locked to tier=%q role=%q, got tier=%q role=%q",
+				ErrPrincipalMismatch, sess.id, lockedT, lockedR, normTier, normRole)
+		}
+	} else {
+		sess.principalTier = normTier
+		sess.callerRole = normRole
+		sess.principalLocked = true
+		newlyLocked = true
+	}
+
+	isUntrustedPrincipal := untrustedUserInput || normTier == "anonymous" || normTier == "customer" || normTier == "partner"
+	changed := false
+	if isUntrustedPrincipal && !sess.state.IsTainted() {
+		sess.state = sess.state.Join(StateTainted)
+		sess.nodeSeq++
+		node := AncestorNode{
+			Node:  fmt.Sprintf("U%d", sess.nodeSeq),
+			Kind:  "user_input",
+			Turn:  sess.turn,
+			Label: "untrusted_principal:" + normTier,
+		}
+		sess.ancestors = append(sess.ancestors, node)
+		if sess.injectionPoint == nil {
+			nCopy := node
+			sess.injectionPoint = &nCopy
+		}
+		changed = true
+	}
+	masked := uint8(0)
+	if sess.state.IsSensitive() {
+		masked |= uint8(StateSensitive)
+	}
+	if sess.state.IsTainted() {
+		masked |= uint8(StateTainted)
+	}
+	if sess.state.IsSecret() {
+		masked |= uint8(StateSecret)
+	}
+	sidCopy, pidCopy := sess.id, sess.parentID
+	lockedTier, lockedRole := sess.principalTier, sess.callerRole
+	sess.mu.Unlock()
+
+	if d != nil && d.persister != nil {
+		if newlyLocked {
+			if pp, ok := d.persister.(PrincipalPersister); ok {
+				_ = pp.SaveSessionPrincipal(ctx, sidCopy, lockedTier, lockedRole, true)
+			}
+		}
+		if changed {
+			_ = d.persister.SaveSessionState(ctx, sidCopy, pidCopy, masked)
+		}
+	}
+	return nil
 }

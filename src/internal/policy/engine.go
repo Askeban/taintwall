@@ -73,24 +73,24 @@ const celCostLimit = uint64(1000)
 var presetMatrix = [3][4][4]Action{
 	// Preset 0: Easy
 	{
-		{ActionAllow, ActionAllow, ActionAllow, ActionRequireApproval},              // Clean
-		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},    // Sensitive
-		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},    // Tainted (non-Sensitive destructive -> HITL; Tainted+Sensitive remains L0 DENY)
-		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},                // Tainted+Sensitive
+		{ActionAllow, ActionAllow, ActionAllow, ActionRequireApproval},           // Clean
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval}, // Sensitive
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval}, // Tainted (non-Sensitive destructive -> HITL; Tainted+Sensitive remains L0 DENY)
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},             // Tainted+Sensitive
 	},
 	// Preset 1: Medium (Default)
 	{
-		{ActionAllow, ActionAllow, ActionAllow, ActionRequireApproval},              // Clean
-		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},    // Sensitive
-		{ActionAllow, ActionRequireApproval, ActionDeny, ActionRequireApproval},     // Tainted (non-Sensitive destructive -> HITL)
-		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},                // Tainted+Sensitive (internal-write -> HITL; EE/Destr remain L0 DENY)
+		{ActionAllow, ActionAllow, ActionAllow, ActionRequireApproval},           // Clean
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval}, // Sensitive
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionRequireApproval},  // Tainted (non-Sensitive destructive -> HITL)
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},             // Tainted+Sensitive (internal-write -> HITL; EE/Destr remain L0 DENY)
 	},
 	// Preset 2: Hard
 	{
-		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval},    // Clean
-		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},                // Sensitive
-		{ActionAllow, ActionDeny, ActionDeny, ActionDeny},                           // Tainted
-		{ActionRequireApproval, ActionDeny, ActionDeny, ActionDeny},                 // Tainted+Sensitive
+		{ActionAllow, ActionAllow, ActionRequireApproval, ActionRequireApproval}, // Clean
+		{ActionAllow, ActionRequireApproval, ActionDeny, ActionDeny},             // Sensitive
+		{ActionAllow, ActionDeny, ActionDeny, ActionDeny},                        // Tainted
+		{ActionRequireApproval, ActionDeny, ActionDeny, ActionDeny},              // Tainted+Sensitive
 	},
 }
 
@@ -126,23 +126,25 @@ func presetIndex(p config.Preset) int {
 
 // EvalInput is the atomic snapshot evaluated identically on LLM and MCP planes.
 type EvalInput struct {
-	SessionState    taint.State
-	EffectiveState  taint.State
-	Preset          config.Preset
-	AgentID          string
-	ParentAgentID    string
-	AncestorAgentIDs []string
-	ParentTainted    bool
-	SessionToolCalls int
-	SameToolCalls   int
-	CompletedTools      map[string]struct{}
-	LastCompletedServer string
-	LastCompletedTool   string
-	Server          string
-	Tool            string
-	TrustZone       config.TrustZone
-	EffectiveSink   registry.SinkClass
-	SinkClasses     []registry.SinkClass // optional multi-class list; max(action) enforced
+	SessionState              taint.State
+	EffectiveState            taint.State
+	Preset                    config.Preset
+	AgentID                   string
+	PrincipalTier             string
+	CallerRole                string
+	ParentAgentID             string
+	AncestorAgentIDs          []string
+	ParentTainted             bool
+	SessionToolCalls          int
+	SameToolCalls             int
+	CompletedTools            map[string]struct{}
+	LastCompletedServer       string
+	LastCompletedTool         string
+	Server                    string
+	Tool                      string
+	TrustZone                 config.TrustZone
+	EffectiveSink             registry.SinkClass
+	SinkClasses               []registry.SinkClass // optional multi-class list; max(action) enforced
 	UnpinnedOrDrift           bool
 	Day0Poisoned              bool
 	HandleCapDenied           bool
@@ -211,6 +213,10 @@ type compiledAgentScope struct {
 	requiresPrior             map[string][]string // target -> required prior tools
 	allowedTransitions        map[string][]string // prev tool (or "__start__") -> allowed next tools
 	allowFlows                []compiledFlowGrant
+	untrustedUserInput        *bool
+	defaultPrincipalTier      string
+	allowNativeTools          map[string]struct{}
+	toolOverrides             map[string]config.MCPToolConfig
 }
 
 // Engine executes Layer 0 + Layer 1 + Layer 1.5 in <150ns and optional Layer 2 cel-go rules.
@@ -386,6 +392,23 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				requiresPrior:             normalizeFlowMap(sc.RequiresPrior),
 				allowedTransitions:        normalizeFlowMap(sc.AllowedTransitions),
 				allowFlows:                make([]compiledFlowGrant, 0, len(sc.AllowFlows)),
+				defaultPrincipalTier:      strings.ToLower(strings.TrimSpace(sc.DefaultPrincipalTier)),
+				allowNativeTools:          make(map[string]struct{}, len(sc.AllowNativeTools)),
+				toolOverrides:             make(map[string]config.MCPToolConfig, len(sc.ToolOverrides)),
+			}
+			if sc.UntrustedUserInput != nil {
+				v := *sc.UntrustedUserInput
+				cs.untrustedUserInput = &v
+			}
+			for _, nt := range sc.AllowNativeTools {
+				if norm := lowerTrimASCIIOrAlloc(nt); norm != "" {
+					cs.allowNativeTools[norm] = struct{}{}
+				}
+			}
+			for tk, tv := range sc.ToolOverrides {
+				if norm := lowerTrimASCIIOrAlloc(tk); norm != "" {
+					cs.toolOverrides[norm] = tv
+				}
 			}
 
 			srvSorted := append([]string(nil), sc.AllowServers...)
@@ -473,6 +496,21 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				flowHashParts = append(flowHashParts, fmt.Sprintf("%s:%v->%v:max=%d:dom=%v:eff=%s", gid, fromNorm, toNorm, fg.MaxCalls, domSorted, eff.String()))
 			}
 
+			var uuiVal bool
+			if cs.untrustedUserInput != nil {
+				uuiVal = *cs.untrustedUserInput
+			}
+			ntSorted := make([]string, 0, len(cs.allowNativeTools))
+			for k := range cs.allowNativeTools {
+				ntSorted = append(ntSorted, k)
+			}
+			sort.Strings(ntSorted)
+			ovSorted := make([]string, 0, len(cs.toolOverrides))
+			for k, tv := range cs.toolOverrides {
+				ovSorted = append(ovSorted, fmt.Sprintf("%s:%v:%v", k, tv.Sources, tv.Sinks))
+			}
+			sort.Strings(ovSorted)
+			h.Write([]byte(fmt.Sprintf("agent_rfc004:%s|%t|%s|%v|%v\n", id, uuiVal, cs.defaultPrincipalTier, ntSorted, ovSorted)))
 			e.agents[id] = cs
 			hStr := "default"
 			if cs.hitlEnabled != nil {
@@ -1239,11 +1277,13 @@ func (e *Engine) buildActivation(in EvalInput, effSink registry.SinkClass) map[s
 	}
 	return map[string]any{
 		"session": map[string]any{
-			"state":     in.EffectiveState.String(),
-			"tainted":   in.EffectiveState.IsTainted(),
-			"sensitive": in.EffectiveState.IsSensitive(),
-			"preset":    string(p),
-			"agent_id":  in.AgentID,
+			"state":          in.EffectiveState.String(),
+			"tainted":        in.EffectiveState.IsTainted(),
+			"sensitive":      in.EffectiveState.IsSensitive(),
+			"preset":         string(p),
+			"agent_id":       in.AgentID,
+			"principal_tier": in.PrincipalTier,
+			"caller_role":    in.CallerRole,
 		},
 		"tool": map[string]any{
 			"server":     in.Server,
@@ -1799,4 +1839,58 @@ func (e *Engine) hasHardAncestor(in EvalInput) bool {
 		}
 	}
 	return false
+}
+
+// AgentUntrustedUserInput reports whether agentID initializes Turn-0 sessions as Tainted.
+func (e *Engine) AgentUntrustedUserInput(agentID string) bool {
+	if e == nil {
+		return false
+	}
+	if sc, ok := e.agents[agentID]; ok && sc.untrustedUserInput != nil {
+		return *sc.untrustedUserInput
+	}
+	return false
+}
+
+// AgentDefaultPrincipalTier returns the configured default principal_tier for agentID (default "internal").
+func (e *Engine) AgentDefaultPrincipalTier(agentID string) string {
+	if e == nil {
+		return "internal"
+	}
+	if sc, ok := e.agents[agentID]; ok && sc.defaultPrincipalTier != "" {
+		return sc.defaultPrincipalTier
+	}
+	return "internal"
+}
+
+// AgentAllowNativeTool reports whether agentID explicitly allows an unbound native LLM tool name.
+func (e *Engine) AgentAllowNativeTool(agentID, toolName string) bool {
+	if e == nil {
+		return false
+	}
+	sc, ok := e.agents[agentID]
+	if !ok || len(sc.allowNativeTools) == 0 {
+		return false
+	}
+	_, allowed := sc.allowNativeTools[lowerTrimASCIIOrAlloc(toolName)]
+	return allowed
+}
+
+// AgentToolOverride returns any per-agent/profile escalate-only tool override for (server, toolName).
+func (e *Engine) AgentToolOverride(agentID, server, toolName string) (config.MCPToolConfig, bool) {
+	if e == nil {
+		return config.MCPToolConfig{}, false
+	}
+	sc, ok := e.agents[agentID]
+	if !ok || len(sc.toolOverrides) == 0 {
+		return config.MCPToolConfig{}, false
+	}
+	qualified := lowerTrimASCIIOrAlloc(server) + "__" + lowerTrimASCIIOrAlloc(toolName)
+	if ov, found := sc.toolOverrides[qualified]; found {
+		return ov, true
+	}
+	if ov, found := sc.toolOverrides[lowerTrimASCIIOrAlloc(toolName)]; found {
+		return ov, true
+	}
+	return config.MCPToolConfig{}, false
 }

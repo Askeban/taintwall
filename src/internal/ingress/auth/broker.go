@@ -30,6 +30,8 @@ type Principal struct {
 	ActChain        []string
 	AllowedScopes   []string
 	TokenJTI        string
+	PrincipalTier   string
+	CallerRole      string
 	ExpiresAt       time.Time
 }
 

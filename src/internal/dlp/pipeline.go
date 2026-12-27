@@ -194,10 +194,11 @@ func (p *Pipeline) ProcessPayload(ctx context.Context, req DLPInspectRequest, _ 
 }
 
 type jsonLeafRef struct {
-	set   func(string)
-	val   string
-	start int
-	end   int
+	parentKey string
+	set       func(string)
+	val       string
+	start     int
+	end       int
 }
 
 type nestedJSONFrame struct {
@@ -217,8 +218,8 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 	var nestedFrames []*nestedJSONFrame
 	leafModified := false
 
-	var collect func(v any, depth, nestedDepth int, setFn func(any), ownerFrame *nestedJSONFrame)
-	collect = func(v any, depth, nestedDepth int, setFn func(any), ownerFrame *nestedJSONFrame) {
+	var collect func(v any, parentKey string, depth, nestedDepth int, setFn func(any), ownerFrame *nestedJSONFrame)
+	collect = func(v any, parentKey string, depth, nestedDepth int, setFn func(any), ownerFrame *nestedJSONFrame) {
 		if depth > maxJSONWalkDepth {
 			return
 		}
@@ -231,7 +232,7 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 					innerRoot := inner
 					frame := &nestedJSONFrame{root: &innerRoot, set: setFn}
 					startLeafIdx := len(leaves)
-					collect(innerRoot, depth+1, nestedDepth+1, func(nv any) { innerRoot = nv }, frame)
+					collect(innerRoot, "", depth+1, nestedDepth+1, func(nv any) { innerRoot = nv }, frame)
 					if len(leaves) > startLeafIdx {
 						nestedFrames = append(nestedFrames, frame)
 						return
@@ -255,7 +256,8 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 				}
 			}
 			ref := &jsonLeafRef{
-				val: clean,
+				parentKey: parentKey,
+				val:       clean,
 				set: func(s string) {
 					if setFn != nil {
 						setFn(s)
@@ -269,7 +271,7 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 		case []any:
 			for i := range typed {
 				idx := i
-				collect(typed[idx], depth+1, nestedDepth, func(nv any) {
+				collect(typed[idx], "", depth+1, nestedDepth, func(nv any) {
 					typed[idx] = nv
 				}, ownerFrame)
 			}
@@ -318,7 +320,7 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 					},
 				}
 				leaves = append(leaves, keyRef)
-				collect(typed[keyName], depth+1, nestedDepth, func(nv any) {
+				collect(typed[keyName], keyName, depth+1, nestedDepth, func(nv any) {
 					typed[keyName] = nv
 				}, ownerFrame)
 			}
@@ -326,11 +328,18 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 	}
 
 	rootVal := root
-	collect(rootVal, 0, 0, func(nv any) { rootVal = nv }, nil)
+	collect(rootVal, "", 0, 0, func(nv any) { rootVal = nv }, nil)
 
 	// Coalesce all decoded string leaves into a single newline-delimited buffer so Tier-2/3
 	// external providers perform a SINGLE HTTP/UDS round-trip per MCP response.
 	var joinedBuf bytes.Buffer
+	var keyCtxBuf bytes.Buffer
+	type keyCtxLeaf struct {
+		leaf     *jsonLeafRef
+		valStart int
+		valEnd   int
+	}
+	var keyCtxLeaves []keyCtxLeaf
 	for i, lf := range leaves {
 		if i > 0 {
 			joinedBuf.WriteByte('\n')
@@ -338,12 +347,43 @@ func (p *Pipeline) processJSONPayload(ctx context.Context, req DLPInspectRequest
 		lf.start = joinedBuf.Len()
 		joinedBuf.WriteString(lf.val)
 		lf.end = joinedBuf.Len()
+		if lf.parentKey != "" && lf.val != "" {
+			if keyCtxBuf.Len() > 0 {
+				keyCtxBuf.WriteByte('\n')
+			}
+			keyCtxBuf.WriteString(lf.parentKey)
+			keyCtxBuf.WriteString(": ")
+			vs := keyCtxBuf.Len()
+			keyCtxBuf.WriteString(lf.val)
+			ve := keyCtxBuf.Len()
+			keyCtxLeaves = append(keyCtxLeaves, keyCtxLeaf{leaf: lf, valStart: vs, valEnd: ve})
+		}
 	}
 	work := joinedBuf.Bytes()
 
 	allSpans, earlyStop := p.runAllTiers(ctx, req, work, enforce, &res)
 	if earlyStop {
 		return res
+	}
+	if keyCtxBuf.Len() > 0 {
+		kcMatches := handles.ScanSecrets(keyCtxBuf.Bytes())
+		for _, m := range kcMatches {
+			for _, kl := range keyCtxLeaves {
+				if m.Start >= kl.valStart && m.End <= kl.valEnd {
+					allSpans = append(allSpans, DLPSpan{
+						StartByte:       kl.leaf.start + (m.Start - kl.valStart),
+						EndByte:         kl.leaf.start + (m.End - kl.valStart),
+						RuleID:          "native." + m.RuleID,
+						InfoType:        "SECRET_CREDENTIAL",
+						SensitivityTier: TierC2Secret,
+						Confidence:      "HIGH",
+						Action:          ActionVirtualize,
+						EngineID:        "taintwall.stage1",
+					})
+					break
+				}
+			}
+		}
 	}
 
 	// Attested paired Veilgate X-DLP-Hits sentinel + pre-redacted "[REDACTED]" sentinel.

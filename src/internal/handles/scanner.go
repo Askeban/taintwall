@@ -46,10 +46,14 @@ var (
 	}
 
 	// Key-context-gated Shannon entropy detector (only fires under explicit secret key names).
-	keyContextSecretRE = regexp.MustCompile(`(?i)(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|access[_-]?secret|auth[_-]?token|bearer[_-]?token|db[_-]?password|password|passwd|private[_-]?key|signing[_-]?key)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_!@#$%^&*.-]{20,128})["']?`)
+	keyContextSecretRE = regexp.MustCompile(`(?i)(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|access[_-]?secret|auth[_-]?token|bearer[_-]?token|db[_-]?password|password|passwd|private[_-]?key|signing[_-]?key)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?([A-Za-z0-9+/=_!@#$%^&*.-]{20,128})(?:\\?["'])?`)
+
+	// Strict explicit-password/secret detector for 12..19 char high-complexity credentials
+	// (requires >=3 character classes including upper/lower/digit/symbol AND Shannon entropy >= 3.2).
+	explicitShortPasswordRE = regexp.MustCompile(`(?i)(?:db[_-]?password|password|passwd|client[_-]?secret|api[_-]?secret|access[_-]?secret|private[_-]?key|signing[_-]?key)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?([A-Za-z0-9+/=_!@#$%^&*.-]{12,128})(?:\\?["'])?`)
 
 	// Key-context-gated Luhn credit card detector.
-	keyContextCardRE = regexp.MustCompile(`(?i)(?:card[_-]?number|credit[_-]?card|cc[_-]?num|pan)["']?\s*[:=]\s*["']?([0-9][0-9 -]{13,18}[0-9])["']?`)
+	keyContextCardRE = regexp.MustCompile(`(?i)(?:card[_-]?number|credit[_-]?card|cc[_-]?num|pan)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?([0-9][0-9 -]{13,18}[0-9])(?:\\?["'])?`)
 
 	denyListSubstrings = []string{
 		"EXAMPLE", "DUMMY", "PLACEHOLDER", "YOUR_API_KEY", "YOUR_SECRET",
@@ -230,6 +234,26 @@ func ScanSecrets(input []byte) []SecretMatch {
 				})
 			}
 		}
+		for _, loc := range explicitShortPasswordRE.FindAllSubmatchIndex(input, -1) {
+			if len(loc) < 4 {
+				continue
+			}
+			val := string(input[loc[2]:loc[3]])
+			if isDenyListed(val) || strings.HasPrefix(val, "h1:") || strings.HasPrefix(val, "«sec:") {
+				continue
+			}
+			if len(val) < 12 || len(val) > 19 {
+				continue
+			}
+			if countCharClasses(val) >= 3 && shannonEntropy(val) >= 3.2 {
+				matches = append(matches, SecretMatch{
+					RuleID: "explicit_password_secret",
+					Start:  loc[2],
+					End:    loc[3],
+					Value:  val,
+				})
+			}
+		}
 		for _, loc := range keyContextCardRE.FindAllSubmatchIndex(input, -1) {
 			if len(loc) < 4 {
 				continue
@@ -250,9 +274,10 @@ func ScanSecrets(input []byte) []SecretMatch {
 }
 
 // VirtualizePayload executes the full F01 + F07 response pipeline:
-//   1. Untrusted literal "«sec:" and JSON-escaped "\u00absec:" delimiter escaping FIRST.
-//   2. Reverse Secret Trie echo guard (re-virtualizes {raw, b64, url, hex} echoes).
-//   3. Stage-1 + Stage-2 (JSON-unescaped) secret scan & span virtualization into «sec:<32-hex>».
+//  1. Untrusted literal "«sec:" and JSON-escaped "\u00absec:" delimiter escaping FIRST.
+//  2. Reverse Secret Trie echo guard (re-virtualizes {raw, b64, url, hex} echoes).
+//  3. Stage-1 + Stage-2 (JSON-unescaped) secret scan & span virtualization into «sec:<32-hex>».
+//
 // Returns (rewrittenBytes, virtualizedCount, allSecretsVirtualized).
 func (s *Store) VirtualizePayload(sessionID string, payload []byte, untrusted bool) ([]byte, int, bool) {
 	if len(payload) == 0 {
@@ -489,6 +514,37 @@ func hasMixedCharClasses(s string) bool {
 		classes++
 	}
 	return classes >= 2
+}
+
+func countCharClasses(s string) int {
+	var lower, upper, digit, sym bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= '0' && c <= '9':
+			digit = true
+		default:
+			sym = true
+		}
+	}
+	classes := 0
+	if lower {
+		classes++
+	}
+	if upper {
+		classes++
+	}
+	if digit {
+		classes++
+	}
+	if sym {
+		classes++
+	}
+	return classes
 }
 
 func validLuhn(raw string) bool {

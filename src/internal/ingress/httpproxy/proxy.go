@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -456,6 +457,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Always strip client-supplied lineage headers so downstream components cannot be spoofed.
 	r.Header.Del("X-Owner-Subject")
 	r.Header.Del("X-Act-Chain")
+	// RFC-004: Always strip client-supplied identity headers before forwarding;
+	// only capture them if RemoteAddr explicitly matches auth.trusted_proxy_cidrs.
+	var trustedHdrTier, trustedHdrRole string
+	if isTrustedProxyRemote(r.RemoteAddr, curSnap.trustedProxyPrefixes) {
+		trustedHdrTier = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Principal-Tier")))
+		trustedHdrRole = strings.TrimSpace(r.Header.Get("X-Caller-Role"))
+	}
+	r.Header.Del("X-Principal-Tier")
+	r.Header.Del("X-Caller-Role")
+	if trustedHdrTier != "" && !config.IsValidPrincipalTier(trustedHdrTier) {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_PRINCIPAL_HEADER", "invalid X-Principal-Tier header")
+		return
+	}
+	if len(trustedHdrRole) > 64 || hasControlChar(trustedHdrRole) {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_PRINCIPAL_HEADER", "invalid X-Caller-Role header")
+		return
+	}
 	var principal auth.Principal
 	hasPrincipal := false
 	rawJWT, isGwTok := auth.ExtractBearerGwTok(r.Header.Get("Authorization"))
@@ -566,6 +584,37 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if sessWarn != "" {
 		p.logger.Printf("WARN %s session_id=%s", sessWarn, route.SessionID)
+	}
+
+	// RFC-004: Resolve spoof-safe (principalTier, callerRole) in strict priority order:
+	//   1. Cryptographically verified gw_tok.<jwt> claims
+	//   2. Trusted-CIDR proxy headers (only when RemoteAddr ∈ auth.trusted_proxy_cidrs)
+	//   3. Server-side agent/profile default_principal_tier (default "internal")
+	resolvedTier := curEng.AgentDefaultPrincipalTier(route.AgentID)
+	resolvedRole := ""
+	if trustedHdrTier != "" {
+		resolvedTier = trustedHdrTier
+	}
+	if trustedHdrRole != "" {
+		resolvedRole = trustedHdrRole
+	}
+	if hasPrincipal {
+		if principal.PrincipalTier != "" {
+			resolvedTier = principal.PrincipalTier
+		}
+		if principal.CallerRole != "" {
+			resolvedRole = principal.CallerRole
+		}
+	}
+	if bindErr := p.dag.BindPrincipalAndTurn0Taint(
+		r.Context(), sess, resolvedTier, resolvedRole, curEng.AgentUntrustedUserInput(route.AgentID),
+	); bindErr != nil {
+		if errors.Is(bindErr, taint.ErrPrincipalMismatch) {
+			writeJSONError(w, http.StatusForbidden, "PRINCIPAL_MISMATCH", bindErr.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "SESSION_PRINCIPAL_ERROR", bindErr.Error())
+		return
 	}
 	if len(route.Lineage) > 2 {
 		p.dag.InheritLineageAncestors(r.Context(), sess, route.Lineage[:len(route.Lineage)-1])
@@ -749,6 +798,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						layer := dualRes.TriggeredLayer
 						if layer == "" {
 							layer = policy.LayerL1
+						}
+						if len(dualRes.TriggeredRules) > 0 {
+							for _, rID := range dualRes.TriggeredRules {
+								p.auditMetrics.IncBlockRule(rID)
+							}
+						} else {
+							p.auditMetrics.IncBlockRule(ruleID)
 						}
 						if err := p.auditRing.Enqueue(audit.DecisionRecord{
 							DecisionID:              audit.NewDecisionID(),
@@ -1474,4 +1530,34 @@ func stripDLPHeaders(h http.Header) {
 			h.Set("Trailer", strings.Join(kept, ", "))
 		}
 	}
+}
+
+func isTrustedProxyRemote(remoteAddr string, prefixes []netip.Prefix) bool {
+	if len(prefixes) == 0 || strings.TrimSpace(remoteAddr) == "" {
+		return false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, pfx := range prefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }

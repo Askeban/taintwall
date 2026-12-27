@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -78,21 +79,25 @@ type FlowGrantConfig struct {
 
 // AgentScopeConfig declares per-agent mode/preset overrides, tool/server allow lists, trusted targets, call budgets, and workflow flow grants.
 type AgentScopeConfig struct {
-	Extends              string              `yaml:"extends,omitempty"`
-	Mode                 Mode                `yaml:"mode,omitempty"`
-	Preset               Preset              `yaml:"preset,omitempty"`
-	HITLEnabled          *bool               `yaml:"hitl_enabled,omitempty"`
-	AllowServers         []string            `yaml:"allow_servers,omitempty"`
-	AllowTools           []string            `yaml:"allow_tools,omitempty"`
-	DenyTools            []string            `yaml:"deny_tools,omitempty"`
-	TrustedTargets       []string            `yaml:"trusted_targets,omitempty"`
-	AllowedOutputDomains []string            `yaml:"allowed_output_domains,omitempty"`
-	AllowCitedURLs       *bool               `yaml:"allow_cited_urls,omitempty"`
-	MaxCallsPerSession   int                 `yaml:"max_calls_per_session,omitempty"`
-	MaxRepeatToolCalls   int                 `yaml:"max_repeat_tool_calls,omitempty"`
-	RequiresPrior        map[string][]string `yaml:"requires_prior,omitempty"`
-	AllowedTransitions   map[string][]string `yaml:"allowed_transitions,omitempty"`
-	AllowFlows           []FlowGrantConfig   `yaml:"allow_flows,omitempty"`
+	Extends              string                   `yaml:"extends,omitempty"`
+	Mode                 Mode                     `yaml:"mode,omitempty"`
+	Preset               Preset                   `yaml:"preset,omitempty"`
+	HITLEnabled          *bool                    `yaml:"hitl_enabled,omitempty"`
+	AllowServers         []string                 `yaml:"allow_servers,omitempty"`
+	AllowTools           []string                 `yaml:"allow_tools,omitempty"`
+	DenyTools            []string                 `yaml:"deny_tools,omitempty"`
+	TrustedTargets       []string                 `yaml:"trusted_targets,omitempty"`
+	AllowedOutputDomains []string                 `yaml:"allowed_output_domains,omitempty"`
+	AllowCitedURLs       *bool                    `yaml:"allow_cited_urls,omitempty"`
+	MaxCallsPerSession   int                      `yaml:"max_calls_per_session,omitempty"`
+	MaxRepeatToolCalls   int                      `yaml:"max_repeat_tool_calls,omitempty"`
+	RequiresPrior        map[string][]string      `yaml:"requires_prior,omitempty"`
+	AllowedTransitions   map[string][]string      `yaml:"allowed_transitions,omitempty"`
+	AllowFlows           []FlowGrantConfig        `yaml:"allow_flows,omitempty"`
+	UntrustedUserInput   *bool                    `yaml:"untrusted_user_input,omitempty"`
+	DefaultPrincipalTier string                   `yaml:"default_principal_tier,omitempty"` // internal (default) | customer | partner | anonymous
+	AllowNativeTools     []string                 `yaml:"allow_native_tools,omitempty"`
+	ToolOverrides        map[string]MCPToolConfig `yaml:"tool_overrides,omitempty"`
 }
 
 // Config is the top-level taintwall.yaml schema.
@@ -134,8 +139,9 @@ type AuthConfig struct {
 	ModeBEnabled        bool              `yaml:"mode_b_enabled,omitempty"`
 	Issuer              string            `yaml:"issuer,omitempty"`
 	Audience            string            `yaml:"audience,omitempty"`
-	Ed25519PublicKeys   map[string]string `yaml:"ed25519_public_keys,omitempty"`   // kid -> base64 raw 32B or PEM
+	Ed25519PublicKeys   map[string]string `yaml:"ed25519_public_keys,omitempty"`    // kid -> base64 raw 32B or PEM
 	ECDSAP256PublicKeys map[string]string `yaml:"ecdsa_p256_public_keys,omitempty"` // kid -> PEM
+	TrustedProxyCIDRs   []string          `yaml:"trusted_proxy_cidrs,omitempty"`    // CIDRs permitted to supply X-Principal-Tier / X-Caller-Role
 }
 
 // HandleSinkSpec declares an explicitly authorized credential parameter for F01 handle deref.
@@ -458,6 +464,12 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	for i, cidr := range c.Auth.TrustedProxyCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			return fmt.Errorf("auth.trusted_proxy_cidrs[%d] %q invalid CIDR: %w", i, cidr, err)
+		}
+	}
+
 	if err := c.validateDLP(); err != nil {
 		return err
 	}
@@ -754,6 +766,24 @@ func mergeAgentScopes(parent, child AgentScopeConfig) AgentScopeConfig {
 	for _, g := range child.AllowFlows {
 		out.AllowFlows = append(out.AllowFlows, cloneFlowGrant(g))
 	}
+	if child.UntrustedUserInput != nil {
+		v := *child.UntrustedUserInput
+		out.UntrustedUserInput = &v
+	}
+	if strings.TrimSpace(child.DefaultPrincipalTier) != "" {
+		out.DefaultPrincipalTier = strings.ToLower(strings.TrimSpace(child.DefaultPrincipalTier))
+	}
+	if len(child.AllowNativeTools) > 0 {
+		out.AllowNativeTools = append(out.AllowNativeTools, child.AllowNativeTools...)
+	}
+	if len(child.ToolOverrides) > 0 {
+		if out.ToolOverrides == nil {
+			out.ToolOverrides = make(map[string]MCPToolConfig, len(child.ToolOverrides))
+		}
+		for k, v := range child.ToolOverrides {
+			out.ToolOverrides[k] = cloneMCPToolConfig(v)
+		}
+	}
 	return out
 }
 
@@ -786,6 +816,20 @@ func cloneAgentScope(in AgentScopeConfig) AgentScopeConfig {
 			out.AllowFlows[i] = cloneFlowGrant(g)
 		}
 	}
+	if in.UntrustedUserInput != nil {
+		v := *in.UntrustedUserInput
+		out.UntrustedUserInput = &v
+	}
+	out.DefaultPrincipalTier = strings.ToLower(strings.TrimSpace(in.DefaultPrincipalTier))
+	if len(in.AllowNativeTools) > 0 {
+		out.AllowNativeTools = append([]string(nil), in.AllowNativeTools...)
+	}
+	if len(in.ToolOverrides) > 0 {
+		out.ToolOverrides = make(map[string]MCPToolConfig, len(in.ToolOverrides))
+		for k, v := range in.ToolOverrides {
+			out.ToolOverrides[k] = cloneMCPToolConfig(v)
+		}
+	}
 	return out
 }
 
@@ -797,6 +841,25 @@ func cloneFlowGrant(g FlowGrantConfig) FlowGrantConfig {
 		MaxCalls:      g.MaxCalls,
 		TargetDomains: append([]string(nil), g.TargetDomains...),
 		Effect:        g.Effect,
+	}
+}
+
+func cloneMCPToolConfig(t MCPToolConfig) MCPToolConfig {
+	return MCPToolConfig{
+		Sources:         append([]string(nil), t.Sources...),
+		Sinks:           append([]string(nil), t.Sinks...),
+		MemoryOp:        t.MemoryOp,
+		MemoryNamespace: t.MemoryNamespace,
+	}
+}
+
+// IsValidPrincipalTier reports whether raw is empty or a supported RFC-004 principal tier.
+func IsValidPrincipalTier(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "internal", "customer", "partner", "anonymous":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -812,6 +875,28 @@ func cloneStringSliceMap(m map[string][]string) map[string][]string {
 }
 
 func validateAgentScopeFields(prefix string, scope AgentScopeConfig, isProfile bool) error {
+	if !IsValidPrincipalTier(scope.DefaultPrincipalTier) {
+		return fmt.Errorf("%s.default_principal_tier %q invalid: must be internal, customer, partner, or anonymous", prefix, scope.DefaultPrincipalTier)
+	}
+	for tk, tv := range scope.ToolOverrides {
+		if strings.TrimSpace(tk) == "" {
+			return fmt.Errorf("%s.tool_overrides: empty tool key", prefix)
+		}
+		for _, src := range tv.Sources {
+			switch strings.ToLower(strings.TrimSpace(src)) {
+			case "trusted", "untrusted", "sensitive":
+			default:
+				return fmt.Errorf("%s.tool_overrides[%q].sources: invalid source %q", prefix, tk, src)
+			}
+		}
+		for _, snk := range tv.Sinks {
+			switch strings.ToLower(strings.TrimSpace(snk)) {
+			case "read-only", "internal-write", "external-egress", "destructive":
+			default:
+				return fmt.Errorf("%s.tool_overrides[%q].sinks: invalid sink %q", prefix, tk, snk)
+			}
+		}
+	}
 	if isProfile && strings.TrimSpace(scope.Extends) != "" {
 		return fmt.Errorf("%s.extends: single-level profile inheritance only (profiles cannot extend profiles)", prefix)
 	}

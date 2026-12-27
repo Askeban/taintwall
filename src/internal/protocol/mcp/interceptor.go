@@ -487,7 +487,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 
 			// In enforce mode with Slice 3 engine wired: F10 JCS canonicalize, flow slot lock, F06 barrier, 3-Layer policy, F10 approvals.
 			forwardedRaw := req.Raw
-			sources, effSink, sinkClasses, memOp, memNS := ic.resolveToolMetadata(curCfg, server, toolName, regDec)
+			sources, effSink, sinkClasses, memOp, memNS := ic.resolveToolMetadata(curCfg, curEng, cctx.AgentID, server, toolName, regDec)
 			flowSlotHeld := false
 			reservedGrantID := ""
 
@@ -696,6 +696,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					SuspiciousRoutingURL:      suspiciousURL,
 					HITLDisabled:              !curEng.EffectiveHITLEnabled(cctx.AgentID),
 				}
+				evalIn.PrincipalTier, evalIn.CallerRole = cctx.Session.PrincipalIdentity()
 				pDec := curEng.EvalMCP(evalIn)
 				if pDec.MatchedFlowGrantID != "" && pDec.MatchedFlowGrantMax > 0 && pDec.Action != policy.ActionDeny {
 					if cctx.Session.TryReserveFlowGrant(pDec.MatchedFlowGrantID, pDec.MatchedFlowGrantMax) {
@@ -1381,7 +1382,7 @@ func (ic *Interceptor) ReleaseInFlight(sess *taint.Session, plan *RequestPlan) {
 	}
 }
 
-func (ic *Interceptor) resolveToolMetadata(cfg config.Config, server, toolName string, regDec registry.ToolCallDecision) (sources []registry.SourceClass, effSink registry.SinkClass, sinkClasses []registry.SinkClass, memOp, memNS string) {
+func (ic *Interceptor) resolveToolMetadata(cfg config.Config, eng *policy.Engine, agentID, server, toolName string, regDec registry.ToolCallDecision) (sources []registry.SourceClass, effSink registry.SinkClass, sinkClasses []registry.SinkClass, memOp, memNS string) {
 	tz := regDec.TrustZone
 	sources = append([]registry.SourceClass(nil), regDec.Sources...)
 	var cfgSinks []string
@@ -1404,6 +1405,26 @@ func (ic *Interceptor) resolveToolMetadata(cfg config.Config, server, toolName s
 		}
 	}
 	effSink, sinkClasses = registry.ResolveEffectiveSinkCached(ic.reg, server, toolName, tz, cfgSinks)
+	if eng != nil {
+		if ov, hasOv := eng.AgentToolOverride(agentID, server, toolName); hasOv {
+			for _, rawSrc := range ov.Sources {
+				sc := registry.SourceClass(strings.ToLower(strings.TrimSpace(rawSrc)))
+				if sc == registry.SourceUntrusted || sc == registry.SourceSensitive {
+					sources = append(sources, sc)
+				}
+			}
+			if len(ov.Sinks) > 0 {
+				if len(sinkClasses) == 0 {
+					sinkClasses = []registry.SinkClass{effSink}
+				}
+				ovSink, ovClasses := registry.ResolveEffectiveSink(toolName, tz, ov.Sinks)
+				if ovSink > effSink {
+					effSink = ovSink
+				}
+				sinkClasses = append(sinkClasses, ovClasses...)
+			}
+		}
+	}
 	// Heuristic memory_write / memory_read detection if not explicitly configured.
 	if memOp == "" {
 		ln := strings.ToLower(toolName)

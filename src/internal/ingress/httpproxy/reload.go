@@ -2,6 +2,7 @@ package httpproxy
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -13,10 +14,11 @@ import (
 )
 
 type runtimePolicy struct {
-	cfg                 config.Config
-	eng                 *policy.Engine
-	allowedDomains      map[string]struct{}
-	agentAllowedDomains map[string]map[string]struct{}
+	cfg                  config.Config
+	eng                  *policy.Engine
+	allowedDomains       map[string]struct{}
+	agentAllowedDomains  map[string]map[string]struct{}
+	trustedProxyPrefixes []netip.Prefix
 }
 
 func compileAllowedDomains(domains []string) map[string]struct{} {
@@ -50,11 +52,18 @@ func buildRuntimePolicy(cfg config.Config, eng *policy.Engine) *runtimePolicy {
 			}
 		}
 	}
+	var trustedPrefixes []netip.Prefix
+	for _, rawCIDR := range cfg.Auth.TrustedProxyCIDRs {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(rawCIDR)); err == nil {
+			trustedPrefixes = append(trustedPrefixes, pfx)
+		}
+	}
 	return &runtimePolicy{
-		cfg:                 cfg,
-		eng:                 eng,
-		allowedDomains:      globalSet,
-		agentAllowedDomains: agentSets,
+		cfg:                  cfg,
+		eng:                  eng,
+		allowedDomains:       globalSet,
+		agentAllowedDomains:  agentSets,
+		trustedProxyPrefixes: trustedPrefixes,
 	}
 }
 
@@ -105,21 +114,25 @@ type PolicySummary struct {
 }
 
 type agentScopePatch struct {
-	Extends              *string                  `yaml:"extends"`
-	Mode                 *config.Mode             `yaml:"mode"`
-	Preset               *config.Preset           `yaml:"preset"`
-	HITLEnabled          *bool                    `yaml:"hitl_enabled"`
-	AllowServers         *[]string                `yaml:"allow_servers"`
-	AllowTools           *[]string                `yaml:"allow_tools"`
-	DenyTools            *[]string                `yaml:"deny_tools"`
-	TrustedTargets       *[]string                `yaml:"trusted_targets"`
-	AllowedOutputDomains *[]string                `yaml:"allowed_output_domains"`
-	AllowCitedURLs       *bool                    `yaml:"allow_cited_urls"`
-	MaxCallsPerSession   *int                     `yaml:"max_calls_per_session"`
-	MaxRepeatToolCalls   *int                     `yaml:"max_repeat_tool_calls"`
-	RequiresPrior        *map[string][]string     `yaml:"requires_prior"`
-	AllowedTransitions   *map[string][]string     `yaml:"allowed_transitions"`
-	AllowFlows           *[]config.FlowGrantConfig `yaml:"allow_flows"`
+	Extends              *string                          `yaml:"extends"`
+	Mode                 *config.Mode                     `yaml:"mode"`
+	Preset               *config.Preset                   `yaml:"preset"`
+	HITLEnabled          *bool                            `yaml:"hitl_enabled"`
+	AllowServers         *[]string                        `yaml:"allow_servers"`
+	AllowTools           *[]string                        `yaml:"allow_tools"`
+	DenyTools            *[]string                        `yaml:"deny_tools"`
+	TrustedTargets       *[]string                        `yaml:"trusted_targets"`
+	AllowedOutputDomains *[]string                        `yaml:"allowed_output_domains"`
+	AllowCitedURLs       *bool                            `yaml:"allow_cited_urls"`
+	MaxCallsPerSession   *int                             `yaml:"max_calls_per_session"`
+	MaxRepeatToolCalls   *int                             `yaml:"max_repeat_tool_calls"`
+	RequiresPrior        *map[string][]string             `yaml:"requires_prior"`
+	AllowedTransitions   *map[string][]string             `yaml:"allowed_transitions"`
+	AllowFlows           *[]config.FlowGrantConfig        `yaml:"allow_flows"`
+	UntrustedUserInput   *bool                            `yaml:"untrusted_user_input"`
+	DefaultPrincipalTier *string                          `yaml:"default_principal_tier"`
+	AllowNativeTools     *[]string                        `yaml:"allow_native_tools"`
+	ToolOverrides        *map[string]config.MCPToolConfig `yaml:"tool_overrides"`
 }
 
 // policyPatch represents a partial YAML/JSON policy update for mode=merge.
@@ -486,6 +499,22 @@ func cloneAgentScopeConfig(v config.AgentScopeConfig) config.AgentScopeConfig {
 			}
 		}
 	}
+	out.UntrustedUserInput = cloneBoolPtr(v.UntrustedUserInput)
+	out.DefaultPrincipalTier = v.DefaultPrincipalTier
+	if len(v.AllowNativeTools) > 0 {
+		out.AllowNativeTools = append([]string(nil), v.AllowNativeTools...)
+	}
+	if len(v.ToolOverrides) > 0 {
+		out.ToolOverrides = make(map[string]config.MCPToolConfig, len(v.ToolOverrides))
+		for k, tv := range v.ToolOverrides {
+			out.ToolOverrides[k] = config.MCPToolConfig{
+				Sources:         append([]string(nil), tv.Sources...),
+				Sinks:           append([]string(nil), tv.Sinks...),
+				MemoryOp:        tv.MemoryOp,
+				MemoryNamespace: tv.MemoryNamespace,
+			}
+		}
+	}
 	return out
 }
 
@@ -545,6 +574,30 @@ func applyAgentScopePatch(merged config.AgentScopeConfig, sp agentScopePatch) co
 			}
 		}
 		merged.AllowFlows = grants
+	}
+	if sp.UntrustedUserInput != nil {
+		merged.UntrustedUserInput = cloneBoolPtr(sp.UntrustedUserInput)
+	}
+	if sp.DefaultPrincipalTier != nil {
+		merged.DefaultPrincipalTier = strings.ToLower(strings.TrimSpace(*sp.DefaultPrincipalTier))
+	}
+	if sp.AllowNativeTools != nil {
+		merged.AllowNativeTools = append([]string(nil), (*sp.AllowNativeTools)...)
+	}
+	if sp.ToolOverrides != nil {
+		if len(*sp.ToolOverrides) == 0 {
+			merged.ToolOverrides = nil
+		} else {
+			merged.ToolOverrides = make(map[string]config.MCPToolConfig, len(*sp.ToolOverrides))
+			for k, tv := range *sp.ToolOverrides {
+				merged.ToolOverrides[k] = config.MCPToolConfig{
+					Sources:         append([]string(nil), tv.Sources...),
+					Sinks:           append([]string(nil), tv.Sinks...),
+					MemoryOp:        tv.MemoryOp,
+					MemoryNamespace: tv.MemoryNamespace,
+				}
+			}
+		}
 	}
 	return merged
 }

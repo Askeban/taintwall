@@ -16,6 +16,7 @@ import (
 type runtimePolicy struct {
 	cfg                  config.Config
 	eng                  *policy.Engine
+	dlpPipeline          *dlp.Pipeline
 	allowedDomains       map[string]struct{}
 	agentAllowedDomains  map[string]map[string]struct{}
 	trustedProxyPrefixes []netip.Prefix
@@ -32,7 +33,7 @@ func compileAllowedDomains(domains []string) map[string]struct{} {
 	return doms
 }
 
-func buildRuntimePolicy(cfg config.Config, eng *policy.Engine) *runtimePolicy {
+func buildRuntimePolicy(cfg config.Config, eng *policy.Engine, dlpPipe *dlp.Pipeline) *runtimePolicy {
 	globalSet := compileAllowedDomains(cfg.AllowedOutputDomains)
 	var agentSets map[string]map[string]struct{}
 	if len(cfg.Agents) > 0 {
@@ -61,6 +62,7 @@ func buildRuntimePolicy(cfg config.Config, eng *policy.Engine) *runtimePolicy {
 	return &runtimePolicy{
 		cfg:                  cfg,
 		eng:                  eng,
+		dlpPipeline:          dlpPipe,
 		allowedDomains:       globalSet,
 		agentAllowedDomains:  agentSets,
 		trustedProxyPrefixes: trustedPrefixes,
@@ -83,7 +85,7 @@ func (p *Proxy) currentSnapshot() *runtimePolicy {
 	if snap := p.policySnap.Load(); snap != nil {
 		return snap
 	}
-	return buildRuntimePolicy(p.cfg, p.policyEngine)
+	return buildRuntimePolicy(p.cfg, p.policyEngine, nil)
 }
 
 // PolicyReloadResult is returned by POST /api/v1/policy/import and SIGHUP reloads.
@@ -370,8 +372,12 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 		return PolicyReloadResult{}, fmt.Errorf("update tool registry: %w", err)
 	}
 
-	// Atomic activation: never clears active session taint or F01 secret handles.
-	p.policySnap.Store(buildRuntimePolicy(nextCfg, nextEng))
+	nextDLP, dlpErr := dlp.NewPipeline(nextCfg.DLP, p.handleStore)
+	if dlpErr != nil {
+		return PolicyReloadResult{}, fmt.Errorf("init dlp pipeline: %w", dlpErr)
+	}
+	// Atomic activation (Arch-2): publish cfg, eng, and dlpPipeline in ONE coherent snapshot.
+	p.policySnap.Store(buildRuntimePolicy(nextCfg, nextEng, nextDLP))
 	if !nextCfg.Auth.ModeBEnabled {
 		for aid, sc := range nextCfg.Agents {
 			if sc.Mode == config.ModeObserve {
@@ -380,9 +386,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 		}
 	}
 	if p.mcpInterceptor != nil {
-		if nextDLP, dlpErr := dlp.NewPipeline(nextCfg.DLP, p.handleStore); dlpErr == nil {
-			p.mcpInterceptor.ConfigureDLP(nextDLP)
-		}
+		p.mcpInterceptor.ConfigureDLP(nextDLP)
 		p.mcpInterceptor.SwapPolicy(nextCfg, nextEng)
 	}
 	if p.dag != nil {

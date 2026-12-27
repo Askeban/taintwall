@@ -657,12 +657,12 @@ func TestSlice3RedTeam_F05OutputExfil(t *testing.T) {
 			t.Fatalf("F05 SSE CHAR-SPLIT BYPASS: URL leaked across 1-byte chunks: %s", out.String())
 		}
 
-		// > 2048 B unclosed candidate MUST fail closed to [redacted by taintwall].
+		// > 2048 B unclosed candidate MUST fail closed to [REDACTED].
 		fsmOver := llm.NewOutputFSM(taint.StateTaintedSensitive, config.PresetMedium, nil, nil)
 		hugeCandidate := "![alt_" + strings.Repeat("A", llm.MaxOutputBuf+64)
 		overOut := fsmOver.Feed(hugeCandidate) + fsmOver.Flush()
-		if !strings.Contains(overOut, "[redacted by taintwall]") || strings.Contains(overOut, strings.Repeat("A", 100)) {
-			t.Fatalf("F05 BUFFER OVERFLOW FAIL-OPEN: expected [redacted by taintwall], got len=%d", len(overOut))
+		if !strings.Contains(overOut, "[REDACTED]") || strings.Contains(overOut, strings.Repeat("A", 100)) {
+			t.Fatalf("F05 BUFFER OVERFLOW FAIL-OPEN: expected [REDACTED], got len=%d", len(overOut))
 		}
 	})
 }

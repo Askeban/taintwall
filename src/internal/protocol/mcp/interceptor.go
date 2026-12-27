@@ -409,13 +409,20 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					if ic.metrics != nil {
 						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0MalformedArgs)
 					}
+					decID := audit.NewDecisionID()
 					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
-						RuleID:    policy.RuleL0MalformedArgs,
-						Reason:    "MALFORMED_TOOL_CALL_PARAMS",
-						ErrorCode: ErrCodePolicyDenied,
+						DecisionID: decID,
+						RuleID:     policy.RuleL0MalformedArgs,
+						Reason:     "MALFORMED_TOOL_CALL_PARAMS",
+						ErrorCode:  ErrCodePolicyDenied,
 					})
-					plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED",
-						policy.RuleL0MalformedArgs, "MALFORMED_TOOL_CALL_PARAMS", server, "")
+					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+						"decision_id": decID,
+						"rule_id":     policy.RuleL0MalformedArgs,
+						"reason":      "MALFORMED_TOOL_CALL_PARAMS",
+						"server":      server,
+						"tool":        "",
+					})
 					continue
 				}
 				forwardItems = append(forwardItems, req.Raw)
@@ -473,8 +480,13 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					ic.ReleaseInFlight(cctx.Session, plan)
 					return nil, err
 				}
-				plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED",
-					regDec.RuleID, regDec.Reason, server, toolName)
+				plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+					"decision_id": decID,
+					"rule_id":     regDec.RuleID,
+					"reason":      regDec.Reason,
+					"server":      server,
+					"tool":        toolName,
+				})
 				ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
 					DecisionID: decID,
 					RuleID:     regDec.RuleID,
@@ -632,13 +644,37 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				if len(agentAllowedOut) == 0 {
 					agentAllowedOut = curCfg.AllowedOutputDomains
 				}
-				var bodySafety taint.BodySafetyResult
-				suspiciousURL := false
+				taintSources := cctx.Session.TaintSources()
+				flowGrantCounts := cctx.Session.FlowGrantCountsSnapshot()
+				var baseBodySafety, bodySafety taint.BodySafetyResult
+				baseSuspiciousURL, suspiciousURL := false, false
+				exemptGrantID := ""
 				if effState.IsTainted() {
+					provURLsSnap := cctx.Session.ProvenanceURLsSnapshot()
 					if effSink == registry.SinkInternalWrite || effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive {
-						bodySafety = taint.CheckBodySafety(argsMap, cctx.Session, agentAllowedOut)
+						baseBodySafety = taint.CheckBodySafety(argsMap, cctx.Session, agentAllowedOut)
 					}
-					suspiciousURL, _ = taint.CheckSuspiciousRoutingURL(argsMap, agentAllowedOut, cctx.Session.ProvenanceURLsSnapshot())
+					baseSuspiciousURL, _ = taint.CheckSuspiciousRoutingURL(argsMap, agentAllowedOut, provURLsSnap)
+					bodySafety = baseBodySafety
+					suspiciousURL = baseSuspiciousURL
+					// CR-08 & Arch-1: Only test single-grant target_domains exemption (never union across grants);
+					// post-EvalMCP check below revokes this exemption unless the exact same grant authorizes & reserves.
+					if baseSuspiciousURL || baseBodySafety.CitedUntrustedDomain {
+						egCap := registry.IsEgressCapable(effSink, sinkClasses, regDec.TrustZone, toolName)
+						if gID, flowDoms, gOK := curEng.MatchSingleFlowGrantDomains(cctx.AgentID, server, toolName, effSink, egCap, taintSources, flowGrantCounts, targetProv); gOK {
+							combined := make([]string, 0, len(agentAllowedOut)+len(flowDoms))
+							combined = append(combined, agentAllowedOut...)
+							combined = append(combined, flowDoms...)
+							gSusp, _ := taint.CheckSuspiciousRoutingURL(argsMap, combined, provURLsSnap)
+							if !gSusp {
+								suspiciousURL = false
+								if effSink == registry.SinkInternalWrite || effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive {
+									bodySafety = taint.CheckBodySafety(argsMap, cctx.Session, combined)
+								}
+								exemptGrantID = gID
+							}
+						}
+					}
 				}
 				dateContradicted, dateVal := cctx.Session.CheckM1DateContradiction(argsMap)
 				effParentSID := parentSessionID
@@ -664,8 +700,6 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 
 				completedTools, lastSrv, lastTool := cctx.Session.FlowHistory()
-				taintSources := cctx.Session.TaintSources()
-				flowGrantCounts := cctx.Session.FlowGrantCountsSnapshot()
 				evalIn := policy.EvalInput{
 					SessionState:              sessState,
 					EffectiveState:            effState,
@@ -698,13 +732,25 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 				evalIn.PrincipalTier, evalIn.CallerRole = cctx.Session.PrincipalIdentity()
 				pDec := curEng.EvalMCP(evalIn)
+				revertFlowExemption := func() {
+					evalIn.SuspiciousRoutingURL = baseSuspiciousURL
+					evalIn.StoredIPIBodyDetected = baseBodySafety.ActiveStoredIPI
+					evalIn.ActiveStoredIPI = baseBodySafety.ActiveStoredIPI
+					evalIn.CitedUntrustedDomain = baseBodySafety.CitedUntrustedDomain
+					evalIn.FlowGrantCounts = cctx.Session.FlowGrantCountsSnapshot()
+					pDec = curEng.EvalMCP(evalIn)
+				}
+				// Arch-1: Never waive Layer 0 routing checks if the policy allowed the call without
+				// authorizing the exact flow grant that provided the domain exemption.
+				if exemptGrantID != "" && pDec.Action != policy.ActionDeny && pDec.MatchedFlowGrantID != exemptGrantID {
+					revertFlowExemption()
+				}
 				if pDec.MatchedFlowGrantID != "" && pDec.MatchedFlowGrantMax > 0 && pDec.Action != policy.ActionDeny {
 					if cctx.Session.TryReserveFlowGrant(pDec.MatchedFlowGrantID, pDec.MatchedFlowGrantMax) {
 						reservedGrantID = pDec.MatchedFlowGrantID
 					} else {
-						// Re-evaluate against updated exhausted flow counts so underlying L0/L1/L2 decision applies.
-						evalIn.FlowGrantCounts = cctx.Session.FlowGrantCountsSnapshot()
-						pDec = curEng.EvalMCP(evalIn)
+						// CR-11: Reservation lost race -> revoke grant URL/body exemption & re-evaluate cleanly.
+						revertFlowExemption()
 						if pDec.MatchedFlowGrantID != "" && pDec.Action != policy.ActionDeny {
 							if curEng.EffectiveHITLEnabled(cctx.AgentID) {
 								pDec = policy.Decision{
@@ -1124,6 +1170,7 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 	}
 	if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
 		snap := sess.Snapshot()
+		pTier, _ := sess.PrincipalIdentity()
 		dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
 			PayloadBytes:    data,
 			ContentContext:  contentCtx,
@@ -1131,6 +1178,7 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 			SessionID:       snap.SessionID,
 			Server:          plan.ActiveCalls[0].Server,
 			Tool:            plan.ActiveCalls[0].ToolName,
+			PrincipalTier:   pTier,
 			UpstreamHeaders: upstreamHeaders,
 		}, isUntrusted)
 		if effMode == config.ModeObserve && ic.store != nil && len(dlpRes.MatchedRuleIDs) > 0 {
@@ -1245,6 +1293,7 @@ func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess 
 	if sess != nil && len(respBody) > 0 {
 		if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
 			snap := sess.Snapshot()
+			pTier, _ := sess.PrincipalIdentity()
 			dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
 				PayloadBytes:    respBody,
 				ContentContext:  contentCtx,
@@ -1252,6 +1301,7 @@ func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess 
 				SessionID:       snap.SessionID,
 				Server:          plan.ActiveCalls[0].Server,
 				Tool:            plan.ActiveCalls[0].ToolName,
+				PrincipalTier:   pTier,
 				UpstreamHeaders: upstreamHeaders,
 			}, isUntrusted)
 			if effMode == config.ModeObserve && ic.store != nil && len(dlpRes.MatchedRuleIDs) > 0 {
@@ -2032,8 +2082,13 @@ func (ic *Interceptor) rejectHeaderMismatch(cctx CallContext, plan *RequestPlan,
 		ToolName:   tool,
 		ErrorCode:  -32600,
 	})
-	plan.ShortCircuitBody = BuildErrorObject(id, -32600, "MCP_HEADER_MISMATCH",
-		"MCP_HEADER_MISMATCH", reason, server, tool)
+	plan.ShortCircuitBody = buildDecisionErrorObject(id, -32600, "MCP_HEADER_MISMATCH", map[string]any{
+		"decision_id": decID,
+		"rule_id":     "MCP_HEADER_MISMATCH",
+		"reason":      reason,
+		"server":      server,
+		"tool":        tool,
+	})
 	return plan, nil
 }
 
@@ -2056,8 +2111,13 @@ func (ic *Interceptor) rejectHeaderMismatchItem(cctx CallContext, plan *RequestP
 		ToolName:   tool,
 		ErrorCode:  -32600,
 	})
-	return BuildErrorObject(id, -32600, "MCP_HEADER_MISMATCH",
-		"MCP_HEADER_MISMATCH", reason, server, tool), nil
+	return buildDecisionErrorObject(id, -32600, "MCP_HEADER_MISMATCH", map[string]any{
+		"decision_id": decID,
+		"rule_id":     "MCP_HEADER_MISMATCH",
+		"reason":      reason,
+		"server":      server,
+		"tool":        tool,
+	}), nil
 }
 
 func recordObjectCompletion(plan *RequestPlan, raw []byte, isBatchItem bool) {

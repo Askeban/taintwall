@@ -193,8 +193,9 @@ type BlockedCallRecord struct {
 	Reason      string
 	ToolName    string
 	ErrorCode   int
-	Consumed    bool
-	ContentHash [32]byte
+	Consumed         bool
+	ConsumedByCallID string
+	ContentHash      [32]byte
 }
 
 // Session holds the per-session taint DAG state, F04/F05/F08 tracking maps, and F06 barrier state.
@@ -209,6 +210,7 @@ type Session struct {
 	principalTier         string
 	callerRole            string
 	principalLocked       bool
+	principalReady        chan struct{}
 	state                 State
 	turn                  int
 	nodeSeq               int
@@ -602,6 +604,9 @@ func (s *Session) TaintSources() []string {
 			add("__memory__")
 		case "user_input":
 			add("__user_input__")
+		case "llm_output_dlp":
+			// Sensitivity annotation on model output — never pollutes allow_flows untrusted taint sources.
+			continue
 		default:
 			add("__" + strings.ToLower(strings.TrimSpace(anc.Kind)) + "__")
 		}
@@ -685,12 +690,26 @@ func (s *Session) VerifyAndConsumeBlockedMCPCallID(callID, text string, preset c
 		return false
 	}
 	rec, ok := s.blockedMCPCallIDs[callID]
+	matchedByDecisionID := false
 	if !ok || rec == nil {
-		return false
+		// RFC-005: Framework harnesses that omit X-Tool-Call-ID still echo Taintwall's
+		// unforgeable random DecisionID ("dec_<16-hex>") in the JSON-RPC error payload.
+		for _, cand := range s.blockedMCPCallIDs {
+			if cand != nil && !cand.Consumed && strings.HasPrefix(cand.DecisionID, "dec_") && len(cand.DecisionID) >= 12 &&
+				strings.Contains(text, cand.DecisionID) {
+				rec = cand
+				ok = true
+				matchedByDecisionID = true
+				break
+			}
+		}
+		if !ok || rec == nil {
+			return false
+		}
 	}
 	sum := sha256.Sum256([]byte(text))
 	if rec.Consumed {
-		return sum == rec.ContentHash
+		return rec.ConsumedByCallID == callID && sum == rec.ContentHash
 	}
 
 	hasDec := rec.DecisionID != "" && strings.Contains(text, rec.DecisionID)
@@ -720,7 +739,11 @@ func (s *Session) VerifyAndConsumeBlockedMCPCallID(callID, text string, preset c
 		return false
 	}
 	rec.Consumed = true
+	rec.ConsumedByCallID = callID
 	rec.ContentHash = sum
+	if matchedByDecisionID && len(s.blockedMCPCallIDs) < MaxBlockedMCPCallIDs {
+		s.blockedMCPCallIDs[callID] = rec
+	}
 	return true
 }
 
@@ -1415,6 +1438,13 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		principalTier:         restoredPrincipalTier,
 		callerRole:            restoredCallerRole,
 		principalLocked:       restoredPrincipalLocked,
+		principalReady: func() chan struct{} {
+			ch := make(chan struct{})
+			if restoredPrincipalLocked {
+				close(ch)
+			}
+			return ch
+		}(),
 		state:                 initState,
 		ancestors:             initAncestors,
 		injectionPoint:        initInj,
@@ -1684,6 +1714,47 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 	return newState
 }
 
+// JoinStateStrict behaves like JoinState but surfaces SQLite state persistence errors
+// so callers (e.g. llm_output annotate/redact) can fail closed rather than release unpersisted state.
+func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kind, server, tool, tier string) (State, error) {
+	if sess == nil || add == StateClean {
+		if sess != nil {
+			return sess.State(), nil
+		}
+		return StateClean, nil
+	}
+	sess.mu.Lock()
+	sess.state |= add
+	sess.nodeSeq++
+	node := AncestorNode{
+		Node:   fmt.Sprintf("D%d", sess.nodeSeq),
+		Kind:   kind,
+		Server: server,
+		Tool:   tool,
+		Turn:   sess.turn,
+		Tier:   tier,
+		Label:  add.String(),
+	}
+	sess.ancestors = append(sess.ancestors, node)
+	if add.IsTainted() && sess.injectionPoint == nil {
+		cp := node
+		sess.injectionPoint = &cp
+	}
+	newState := sess.state
+	sid := sess.id
+	psid := sess.parentID
+	sess.updatedAt = time.Now()
+	sess.mu.Unlock()
+
+	if d.persister != nil {
+		if err := d.persister.SaveSessionState(ctx, sid, psid, uint8(newState)); err != nil {
+			return newState, err
+		}
+		d.PersistSessionMeta(ctx, sess)
+	}
+	return newState, nil
+}
+
 // RecordMCPToolReturn applies the F02 Two-Tier + C0/C1/C2 Confidentiality rule on an MCP tool return:
 //   - Tier 1 (Opaque-Only Exemption): !sourceSensitive && allSecretsVirtualized && !plaintextSecret -> C0 (no Sensitive join).
 //   - C1 Context: sourceSensitive (without raw plaintext secret) -> StateSensitive (C1_CONTEXT).
@@ -1880,6 +1951,55 @@ func (s *Session) PrincipalIdentity() (tier, role string) {
 // (failing closed with ErrPrincipalMismatch on any mid-session drift) and monotonically
 // elevates Turn-0 state to StateTainted when untrustedUserInput is true or tier is
 // external (customer | partner | anonymous). Identity can never downgrade taint.
+// LookupSessionPrincipalTier returns the locked/effective principal_tier for sessionID
+// (checking RAM first, then SQLite PrincipalPersister cold fallback).
+func (d *DAG) LookupSessionPrincipalTier(ctx context.Context, sessionID string) (string, bool) {
+	if d == nil || strings.TrimSpace(sessionID) == "" {
+		return "", false
+	}
+	d.mu.RLock()
+	s, ok := d.sessions[sessionID]
+	d.mu.RUnlock()
+	if ok && s != nil {
+		s.mu.Lock()
+		t, locked, readyCh := s.principalTier, s.principalLocked, s.principalReady
+		s.mu.Unlock()
+		if locked && t != "" {
+			return t, true
+		}
+		if !locked {
+			// CR-14: Known parent exists in RAM but has not yet locked its Turn-0 principal.
+			// Wait briefly for its principalReady barrier; if still unlocked, fail closed to "anonymous".
+			if readyCh != nil {
+				timer := time.NewTimer(50 * time.Millisecond)
+				select {
+				case <-readyCh:
+					timer.Stop()
+					s.mu.Lock()
+					t, locked = s.principalTier, s.principalLocked
+					s.mu.Unlock()
+					if locked && t != "" {
+						return t, true
+					}
+				case <-ctx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+			return "anonymous", true
+		}
+	}
+	if d.persister != nil {
+		if pp, ok := d.persister.(PrincipalPersister); ok {
+			pTier, _, pLocked, pFound, pErr := pp.LoadSessionPrincipal(ctx, sessionID)
+			if pErr == nil && pFound && pLocked && pTier != "" {
+				return pTier, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tier, role string, untrustedUserInput bool) error {
 	if sess == nil {
 		return nil
@@ -1889,6 +2009,17 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		normTier = "internal"
 	}
 	normRole := strings.TrimSpace(role)
+
+	// RFC-005 L0 Invariant: Sub-agent sessions monotonically inherit min_trust(parent, child)
+	// so an external/customer parent can NEVER escalate principal_tier via delegation.
+	sess.mu.Lock()
+	parentIDForTier := sess.parentID
+	sess.mu.Unlock()
+	if parentIDForTier != "" && d != nil {
+		if pTier, ok := d.LookupSessionPrincipalTier(ctx, parentIDForTier); ok {
+			normTier = config.MinTrustTier(pTier, normTier)
+		}
+	}
 
 	sess.mu.Lock()
 	newlyLocked := false
@@ -1904,6 +2035,13 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		sess.callerRole = normRole
 		sess.principalLocked = true
 		newlyLocked = true
+		if sess.principalReady != nil {
+			select {
+			case <-sess.principalReady:
+			default:
+				close(sess.principalReady)
+			}
+		}
 	}
 
 	isUntrustedPrincipal := untrustedUserInput || normTier == "anonymous" || normTier == "customer" || normTier == "partner"

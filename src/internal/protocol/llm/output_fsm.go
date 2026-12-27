@@ -81,6 +81,7 @@ type OutputFSM struct {
 	redactedCount     int
 	brandExemptCount  int
 	exemptedBrandURLs map[string]struct{}
+	placeholder       string
 }
 
 // NewOutputFSM creates a per-stream F05 output sanitizer.
@@ -104,6 +105,20 @@ func NewOutputFSMWithDomainSet(state taint.State, preset config.Preset, compiled
 		allowedDomains: compiledDomains,
 		sess:           sess,
 	}
+}
+
+// SetPlaceholder overrides the default neutral redaction literal ("[REDACTED]").
+func (f *OutputFSM) SetPlaceholder(s string) {
+	if f != nil {
+		f.placeholder = strings.TrimSpace(s)
+	}
+}
+
+func (f *OutputFSM) redactionPlaceholder() string {
+	if f != nil && f.placeholder != "" {
+		return f.placeholder
+	}
+	return config.DefaultRedactionPlaceholder
 }
 
 // RedactedCount returns the number of exfil vectors stripped/defanged/redacted.
@@ -135,7 +150,7 @@ func (f *OutputFSM) Feed(delta string) string {
 			f.buf.Reset()
 			f.inMermaid = false
 			f.redactedCount++
-			return safe + "[redacted by taintwall]"
+			return safe + f.redactionPlaceholder()
 		}
 		f.buf.Reset()
 		f.buf.WriteString(rem)
@@ -163,7 +178,7 @@ func (f *OutputFSM) Flush() string {
 	safe, rem := f.splitSafeAndPending(cur, true)
 	if rem != "" {
 		f.redactedCount++
-		return safe + "[redacted by taintwall]"
+		return safe + f.redactionPlaceholder()
 	}
 	return safe
 }
@@ -487,7 +502,7 @@ func (f *OutputFSM) sanitizeComplete(s string) string {
 	// OutputFSM only inspects assistant text content (never tool_calls.arguments).
 	out = opaqueHandleProseRE.ReplaceAllStringFunc(out, func(string) string {
 		f.redactedCount++
-		return "[redacted by taintwall]"
+		return f.redactionPlaceholder()
 	})
 
 	return out

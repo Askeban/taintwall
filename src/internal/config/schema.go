@@ -59,6 +59,7 @@ const (
 	DefaultApprovalTTL          = 15 * time.Minute
 	DefaultAuditRingSize        = 4096
 	DefaultAuditOverflow        = AuditOverflowDropWarn
+	DefaultRedactionPlaceholder = "[REDACTED]"
 )
 
 var (
@@ -123,6 +124,7 @@ type Config struct {
 	AuditOverflow        AuditOverflowPolicy         `yaml:"audit_overflow"`
 	AuditSigningKey      string                      `yaml:"audit_signing_key,omitempty"`
 	AuditSigningKeyEnv   string                      `yaml:"audit_signing_key_env,omitempty"`
+	RedactionPlaceholder string                      `yaml:"redaction_placeholder,omitempty"`
 	AllowedOutputDomains []string                    `yaml:"allowed_output_domains"`
 	TrustedTargets       []string                    `yaml:"trusted_targets,omitempty"`
 	Auth                 AuthConfig                  `yaml:"auth,omitempty"`
@@ -173,6 +175,7 @@ type DLPCustomRuleConfig struct {
 	SensitivityTier string   `yaml:"sensitivity_tier,omitempty"` // C2_SECRET (default) | C1_CONTEXT
 	Action          string   `yaml:"action,omitempty"`           // virtualize (default) | annotate | redact | block
 	Contexts        []string `yaml:"contexts,omitempty"`         // mcp_response | mcp_error | llm_tool_result | llm_user_delta | llm_output
+	OnlyForTiers    []string `yaml:"only_for_tiers,omitempty"`   // optional principal_tier filter (e.g. [anonymous, customer])
 }
 
 // PairedVeilgateConfig controls trusted non-destructive X-DLP-Hits header ingestion from Veilgate.
@@ -204,6 +207,7 @@ type DLPProviderConfig struct {
 	DefaultAction  string                  `yaml:"default_action,omitempty"` // annotate | virtualize | redact | block
 	DefaultTier    string                  `yaml:"default_tier,omitempty"`   // C1_CONTEXT | C2_SECRET
 	FailPolicy     string                  `yaml:"fail_policy,omitempty"`    // deny | escalate_taint
+	OnlyForTiers   []string                `yaml:"only_for_tiers,omitempty"` // optional principal_tier filter (e.g. [anonymous, customer])
 }
 
 // UpstreamsConfig configures downstream LLM providers and remote MCP servers.
@@ -284,6 +288,7 @@ func Default() Config {
 		SessionTTL:           DefaultSessionTTL,
 		SourceBarrierTimeout: DefaultSourceBarrierTimeout,
 		AuditOverflow:        DefaultAuditOverflow,
+		RedactionPlaceholder: DefaultRedactionPlaceholder,
 		Upstreams: UpstreamsConfig{
 			LLM: make(map[string]LLMUpstream),
 			MCP: make(map[string]MCPUpstream),
@@ -328,6 +333,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.AuditOverflow == "" {
 		c.AuditOverflow = DefaultAuditOverflow
+	}
+	if strings.TrimSpace(c.RedactionPlaceholder) == "" {
+		c.RedactionPlaceholder = DefaultRedactionPlaceholder
 	}
 	if strings.TrimSpace(c.DefaultAgentPolicy) == "" {
 		c.DefaultAgentPolicy = "inherit_global"
@@ -470,6 +478,11 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if rp := c.RedactionPlaceholder; rp != "" {
+		if len(rp) > 64 || strings.ContainsAny(rp, "\r\n\x00") || strings.Contains(rp, "«sec:") || strings.Contains(rp, "‹sec:") {
+			return fmt.Errorf("redaction_placeholder invalid: must be <=64 bytes with no control chars or opaque-handle prefixes")
+		}
+	}
 	if err := c.validateDLP(); err != nil {
 		return err
 	}
@@ -516,6 +529,11 @@ func (c *Config) validateDLP() error {
 		for j, ctxName := range r.Contexts {
 			if !isValidDLPContext(ctxName) {
 				return fmt.Errorf("dlp.custom_rules[%d].contexts[%d] %q invalid", i, j, ctxName)
+			}
+		}
+		for j, tierName := range r.OnlyForTiers {
+			if strings.TrimSpace(tierName) == "" || !IsValidPrincipalTier(tierName) {
+				return fmt.Errorf("dlp.custom_rules[%d].only_for_tiers[%d] %q invalid: must be internal, customer, partner, or anonymous", i, j, tierName)
 			}
 		}
 	}
@@ -572,8 +590,10 @@ func (c *Config) validateDLP() error {
 			if !isValidDLPContext(ctxName) {
 				return fmt.Errorf("dlp.providers[%d].contexts[%d] %q invalid", i, j, ctxName)
 			}
-			if strings.EqualFold(strings.TrimSpace(ctxName), "llm_output") {
-				return fmt.Errorf("dlp.providers[%d]: synchronous Tier-2/3 DLP is forbidden on streaming llm_output context", i)
+		}
+		for j, tierName := range p.OnlyForTiers {
+			if strings.TrimSpace(tierName) == "" || !IsValidPrincipalTier(tierName) {
+				return fmt.Errorf("dlp.providers[%d].only_for_tiers[%d] %q invalid: must be internal, customer, partner, or anonymous", i, j, tierName)
 			}
 		}
 		switch strings.ToUpper(strings.TrimSpace(p.DefaultTier)) {
@@ -861,6 +881,40 @@ func IsValidPrincipalTier(raw string) bool {
 	default:
 		return false
 	}
+}
+
+// PrincipalTierRank orders principal trust monotonically:
+// anonymous (0) < customer (1) < partner (2) < internal (3).
+// Unknown non-empty tiers fail closed to rank 0 (anonymous).
+func PrincipalTierRank(tier string) int {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "anonymous":
+		return 0
+	case "customer":
+		return 1
+	case "partner":
+		return 2
+	case "", "internal":
+		return 3
+	default:
+		return 0
+	}
+}
+
+// MinTrustTier returns the lower-trust principal tier of a and b (L0 monotonic clamp).
+func MinTrustTier(a, b string) string {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" {
+		na = "internal"
+	}
+	if nb == "" {
+		nb = "internal"
+	}
+	if PrincipalTierRank(na) <= PrincipalTierRank(nb) {
+		return na
+	}
+	return nb
 }
 
 func cloneStringSliceMap(m map[string][]string) map[string][]string {

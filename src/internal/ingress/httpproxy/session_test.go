@@ -102,3 +102,22 @@ func TestSessionChurnCanary(t *testing.T) {
 		t.Fatalf("unexpected alerts: %+v", alerts)
 	}
 }
+
+func TestParseRoute_PathSessionWithParentHeader(t *testing.T) {
+	req := httptest.NewRequest("POST", "/s/opschild1/mcp/corp", nil)
+	req.Header.Set("X-Parent-Session-ID", "triparent1")
+	info, err := ParseRoute(req, config.PresetMedium, false, nil)
+	if err != nil {
+		t.Fatalf("ParseRoute failed: %v", err)
+	}
+	if info.SessionID != "opschild1" || info.ParentSessionID != "triparent1" || info.LineageRaw != "triparent1~opschild1" {
+		t.Fatalf("unexpected route info: %+v", info)
+	}
+
+	// Conflicting URL lineage and X-Parent-Session-ID MUST fail closed with 400.
+	reqBad := httptest.NewRequest("POST", "/s/root1234~opschild1/mcp/corp", nil)
+	reqBad.Header.Set("X-Parent-Session-ID", "other9999")
+	if _, err := ParseRoute(reqBad, config.PresetMedium, false, nil); err == nil {
+		t.Fatalf("expected conflicting X-Parent-Session-ID to be rejected")
+	}
+}

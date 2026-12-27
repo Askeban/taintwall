@@ -56,6 +56,7 @@ type DLPInspectRequest struct {
 	SessionID       string            `json:"session_id"`
 	Server          string            `json:"server,omitempty"`
 	Tool            string            `json:"tool,omitempty"`
+	PrincipalTier   string            `json:"principal_tier,omitempty"`
 	UpstreamHeaders map[string]string `json:"-"`
 }
 

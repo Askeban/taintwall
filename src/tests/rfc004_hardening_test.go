@@ -169,7 +169,7 @@ func TestRFC004_G2A_OutputFSMScrubsProseHandlesPreservesToolCallArgs(t *testing.
 	// 4. Truncated-EOF unclosed handle fails closed to redaction marker.
 	fsmEOF := llm.NewOutputFSM(taint.StateSensitive, config.PresetMedium, nil, nil)
 	eofOut := fsmEOF.Feed("Leaked prefix: «sec:06b9243f9e0c") + fsmEOF.Flush()
-	if strings.Contains(eofOut, "06b9243f9e0c") || !strings.Contains(eofOut, "[redacted by taintwall]") {
+	if strings.Contains(eofOut, "06b9243f9e0c") || !strings.Contains(eofOut, "[REDACTED]") {
 		t.Fatalf("SECURITY: truncated-EOF handle was not redacted: %q", eofOut)
 	}
 }

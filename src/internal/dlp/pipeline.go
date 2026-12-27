@@ -26,12 +26,14 @@ const (
 type PipelineResult struct {
 	Bytes                 []byte
 	VirtualizedCount      int
+	RedactedCount         int
 	AllSecretsVirtualized bool
 	Blocked               bool
 	BlockedRuleID         string
 	UnavailableErr        error
 	ElevateSensitive      bool // C1_CONTEXT hit or explicit redact/pre-redacted sentinel
 	ElevateSecret         bool // C2_SECRET unvirtualized hit or fail_policy=escalate_taint
+	ElevateTainted        bool // RFC-002 fail_policy=escalate_taint provider outage/error
 	MatchedRuleIDs        []string
 }
 
@@ -76,6 +78,206 @@ func (p *Pipeline) HasActiveRules() bool {
 		return false
 	}
 	return p.custom != nil || len(p.providers) > 0 || p.cfg.PairedVeilgate.Enabled
+}
+
+// HasLLMOutputRules reports whether any Tier-1 custom rule explicitly opts into llm_output
+// or any Tier-2/3 provider supports non-streaming ContextLLMOutput.
+func (p *Pipeline) HasLLMOutputRules() bool {
+	if p == nil {
+		return false
+	}
+	if p.custom != nil && p.custom.SupportsExplicitContext(ContextLLMOutput) {
+		return true
+	}
+	for _, prov := range p.providers {
+		if prov.SupportsContext(ContextLLMOutput, false) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProcessLLMText runs the pluggable DLP pipeline over an extracted non-streaming LLM assistant
+// text block (RFC-005). Detection comes from Tier-1 custom rules and/or Tier-2/3 providers
+// (e.g. Presidio, GCP DLP, Nightfall). On llm_output, ActionVirtualize safely downgrades to
+// ActionRedact (never emitting raw «sec:...» tokens to callers).
+func (p *Pipeline) ProcessLLMText(ctx context.Context, req DLPInspectRequest, placeholder string) PipelineResult {
+	req.ContentContext = ContextLLMOutput
+	res := PipelineResult{
+		Bytes:                 req.PayloadBytes,
+		AllSecretsVirtualized: true,
+	}
+	if p == nil || len(req.PayloadBytes) == 0 || !p.HasLLMOutputRules() {
+		return res
+	}
+	if strings.TrimSpace(placeholder) == "" {
+		placeholder = config.DefaultRedactionPlaceholder
+	}
+	enforce := req.Mode == string(config.ModeEnforce)
+	work := req.PayloadBytes
+
+	allSpans, aborted := p.runLLMOutputTiers(ctx, req, work, enforce, &res)
+	if aborted {
+		return res
+	}
+
+	// CR-02 & CR-03: Aggregate ALL raw detection rule IDs and C1/C2 classifications BEFORE
+	// overlap resolution and BEFORE the observe-mode early return so an overlapping C1 redact
+	// never drops a C2 detection and observe mode never loses C2_SECRET annotate elevation.
+	p.aggregateLattice(allSpans, &res)
+	for _, sp := range allSpans {
+		if sp.SensitivityTier == TierC2Secret {
+			res.ElevateSensitive = true
+			res.ElevateSecret = true
+			res.AllSecretsVirtualized = false
+		}
+	}
+
+	resolved := ResolveSpans(allSpans)
+	for _, sp := range resolved {
+		if sp.Action == ActionBlock {
+			if enforce {
+				res.Blocked = true
+				res.BlockedRuleID = sp.RuleID
+				return res
+			}
+			res.ElevateSensitive = true
+			if sp.SensitivityTier == TierC2Secret {
+				res.ElevateSecret = true
+				res.AllSecretsVirtualized = false
+			}
+		}
+	}
+	if !enforce || len(resolved) == 0 {
+		return res
+	}
+	// Never emit raw «sec:...» handles to end users on llm_output; downgrade virtualize -> redact.
+	downgraded := make([]DLPSpan, len(resolved))
+	for i, sp := range resolved {
+		if sp.Action == ActionVirtualize {
+			sp.Action = ActionRedact
+		}
+		downgraded[i] = sp
+	}
+	spliced, changed := p.spliceBytesWithPlaceholder(req.SessionID, work, downgraded, placeholder, &res)
+	if changed {
+		res.Bytes = spliced
+	}
+	return res
+}
+
+func (p *Pipeline) runLLMOutputTiers(ctx context.Context, req DLPInspectRequest, work []byte, enforce bool, res *PipelineResult) ([]DLPSpan, bool) {
+	validUTF8 := utf8.Valid(work)
+	var allSpans []DLPSpan
+
+	// CR-04: Evaluate ONLY custom rules explicitly configured for llm_output BEFORE regex
+	// execution and 4096-span accounting so unrestricted MCP rules cannot cause false 503s.
+	if p.custom != nil && p.custom.SupportsExplicitContext(ContextLLMOutput) {
+		t1Req := req
+		t1Req.PayloadBytes = work
+		t1Res, err := p.custom.InspectExplicitContext(ctx, t1Req)
+		if err != nil {
+			if enforce {
+				res.Blocked = true
+				res.BlockedRuleID = "DLP_TIER1_ERROR"
+				res.UnavailableErr = err
+				return nil, true
+			}
+		} else {
+			allSpans = append(allSpans, t1Res.Spans...)
+		}
+	}
+
+	// Collect eligible Tier-2/3 providers for this principal tier.
+	var eligibleProvs []*HTTPProvider
+	anyProvBlocks := false
+	for _, prov := range p.providers {
+		if !prov.SupportsContext(ContextLLMOutput, false) || !prov.MatchesTier(req.PrincipalTier) {
+			continue
+		}
+		eligibleProvs = append(eligibleProvs, prov)
+		if prov.DefaultAction() == ActionBlock {
+			anyProvBlocks = true
+		}
+	}
+
+	// Tier 2/3 external HTTP/UDS providers (Presidio, GCP DLP, Nightfall, canonical_span).
+	if len(eligibleProvs) > 0 && len(work) > 0 {
+		if !validUTF8 {
+			if enforce {
+				for _, prov := range eligibleProvs {
+					if prov.FailPolicy() == "deny" {
+						res.Blocked = true
+						res.BlockedRuleID = "DLP_INVALID_UTF8"
+						res.UnavailableErr = ErrInvalidUTF8
+						return nil, true
+					}
+					// CR-06: RFC-002 escalate_taint MUST escalate to StateTaintedSecret.
+					res.ElevateTainted = true
+					res.ElevateSensitive = true
+					res.ElevateSecret = true
+					res.AllSecretsVirtualized = false
+				}
+			}
+			return allSpans, false
+		}
+		// CR-05: Native Tier-0 secrets masked before egress to external providers MUST ALSO be
+		// added to allSpans so masking never lets a bare credential slip past a blocking/redacting provider.
+		nativeAction := ActionRedact
+		if anyProvBlocks {
+			nativeAction = ActionBlock
+		}
+		var c2Mask []DLPSpan
+		for _, m := range handles.ScanSecrets(work) {
+			sp := DLPSpan{
+				StartByte:       m.Start,
+				EndByte:         m.End,
+				RuleID:          "native." + m.RuleID,
+				InfoType:        "SECRET_CREDENTIAL",
+				SensitivityTier: TierC2Secret,
+				Confidence:      "HIGH",
+				Action:          nativeAction,
+				EngineID:        "taintwall.stage1",
+			}
+			c2Mask = append(c2Mask, sp)
+			allSpans = append(allSpans, sp)
+		}
+		maskedWork := maskTier01Secrets(work, append(c2Mask, allSpans...))
+		extReq := req
+		extReq.PayloadBytes = maskedWork
+		for _, prov := range eligibleProvs {
+			pRes, pErr := prov.Inspect(ctx, extReq)
+			if pErr != nil {
+				if enforce && prov.FailPolicy() == "deny" {
+					res.Blocked = true
+					res.BlockedRuleID = "DLP_UNAVAILABLE"
+					res.UnavailableErr = pErr
+					return nil, true
+				}
+				// CR-06: RFC-002 escalate_taint -> StateTaintedSecret.
+				res.ElevateTainted = true
+				res.ElevateSensitive = true
+				res.ElevateSecret = true
+				res.AllSecretsVirtualized = false
+				continue
+			}
+			if vErr := ValidateSpans(work, pRes.Spans); vErr != nil {
+				if enforce && prov.FailPolicy() == "deny" {
+					res.Blocked = true
+					res.BlockedRuleID = "DLP_INVALID_SPAN"
+					res.UnavailableErr = vErr
+					return nil, true
+				}
+				res.ElevateTainted = true
+				res.ElevateSensitive = true
+				res.ElevateSecret = true
+				res.AllSecretsVirtualized = false
+				continue
+			}
+			allSpans = append(allSpans, pRes.Spans...)
+		}
+	}
+	return allSpans, false
 }
 
 // PairedVeilgateEnabled reports whether Taintwall should honor attested Veilgate X-DLP-Hits headers.
@@ -153,7 +355,7 @@ func (p *Pipeline) inspectBuffer(ctx context.Context, req DLPInspectRequest, buf
 		extReq := req
 		extReq.PayloadBytes = maskedPayload
 		for _, prov := range p.providers {
-			if !prov.SupportsContext(req.ContentContext, false) {
+			if !prov.SupportsContext(req.ContentContext, false) || !prov.MatchesTier(req.PrincipalTier) {
 				continue
 			}
 			res, err := prov.Inspect(ctx, extReq)
@@ -602,7 +804,7 @@ func (p *Pipeline) runAllTiers(ctx context.Context, req DLPInspectRequest, work 
 			extReq := req
 			extReq.PayloadBytes = maskedWork
 			for _, prov := range p.providers {
-				if !prov.SupportsContext(req.ContentContext, false) {
+				if !prov.SupportsContext(req.ContentContext, false) || !prov.MatchesTier(req.PrincipalTier) {
 					continue
 				}
 				pRes, err := prov.Inspect(ctx, extReq)
@@ -705,8 +907,15 @@ func (p *Pipeline) aggregateLattice(allSpans []DLPSpan, res *PipelineResult) {
 }
 
 func (p *Pipeline) spliceBytes(sessionID string, src []byte, resolved []DLPSpan, res *PipelineResult) ([]byte, bool) {
+	return p.spliceBytesWithPlaceholder(sessionID, src, resolved, config.DefaultRedactionPlaceholder, res)
+}
+
+func (p *Pipeline) spliceBytesWithPlaceholder(sessionID string, src []byte, resolved []DLPSpan, placeholder string, res *PipelineResult) ([]byte, bool) {
 	if len(resolved) == 0 {
 		return src, false
+	}
+	if strings.TrimSpace(placeholder) == "" {
+		placeholder = config.DefaultRedactionPlaceholder
 	}
 	var out bytes.Buffer
 	out.Grow(len(src) + len(resolved)*24)
@@ -727,7 +936,7 @@ func (p *Pipeline) spliceBytes(sessionID string, src []byte, resolved []DLPSpan,
 					res.VirtualizedCount++
 					changed = true
 				} else {
-					out.WriteString("[REDACTED]")
+					out.WriteString(placeholder)
 					res.AllSecretsVirtualized = false
 					res.ElevateSecret = true
 					changed = true
@@ -738,7 +947,8 @@ func (p *Pipeline) spliceBytes(sessionID string, src []byte, resolved []DLPSpan,
 				res.ElevateSecret = true
 			}
 		case ActionRedact:
-			out.WriteString("[REDACTED]")
+			out.WriteString(placeholder)
+			res.RedactedCount++
 			res.ElevateSensitive = true
 			changed = true
 			if sp.SensitivityTier == TierC2Secret {

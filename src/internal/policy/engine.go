@@ -1355,6 +1355,11 @@ func (e *Engine) agentPermitsTool(agentID, server, tool string) (bool, string) {
 	if cs.hasAllowList {
 		if !mapHasQualifiedLower(cs.allowExact, server, toolLower) {
 			if _, okB := cs.allowExact[toolLower]; !okB {
+				if strings.TrimSpace(server) == "" {
+					if _, nativeOK := cs.allowNativeTools[toolLower]; nativeOK {
+						return true, ""
+					}
+				}
 				return false, "AGENT_TOOL_NOT_ALLOWED"
 			}
 		}
@@ -1893,4 +1898,61 @@ func (e *Engine) AgentToolOverride(agentID, server, toolName string) (config.MCP
 		return ov, true
 	}
 	return config.MCPToolConfig{}, false
+}
+
+// MatchSingleFlowGrantDomains finds a SINGLE eligible L1.5 allow_flows grant for agentID
+// whose To matches (server, tool), whose From prerequisites match all session taintSources
+// (never wildcard on egress/destructive), whose max_calls budget is not exhausted, AND whose
+// TargetDomains authorize ALL extractedTargets (CR-08: never unions domains across grants).
+func (e *Engine) MatchSingleFlowGrantDomains(
+	agentID, server, tool string,
+	effSink registry.SinkClass, egressCapable bool,
+	taintSources []string, flowCounts map[string]int,
+	targetProv taint.TargetProvenanceResult,
+) (string, []string, bool) {
+	if e == nil || len(taintSources) == 0 {
+		return "", nil, false
+	}
+	if targetProv.HasMalformedRoutingArg || len(targetProv.ExtractedTargets) == 0 {
+		return "", nil, false
+	}
+	sc, ok := e.agents[agentID]
+	if !ok || len(sc.allowFlows) == 0 {
+		return "", nil, false
+	}
+	srvLower := lowerTrimASCIIOrAlloc(server)
+	toolLower := lowerTrimASCIIOrAlloc(tool)
+	for _, g := range sc.allowFlows {
+		if len(g.targetDomains) == 0 {
+			continue
+		}
+		if !matchToolPatternList(g.to, srvLower, toolLower) {
+			continue
+		}
+		if (egressCapable || effSink == registry.SinkDestructive) && g.hasWildcardFrom {
+			continue
+		}
+		if !allTaintSourcesMatched(g.from, taintSources, srvLower) {
+			continue
+		}
+		if g.maxCalls > 0 && flowCounts[g.id] >= g.maxCalls {
+			continue
+		}
+		allMatched := true
+		for _, tgt := range targetProv.ExtractedTargets {
+			if !taint.MatchesDomainAllowlist(tgt, g.targetDomains) {
+				allMatched = false
+				break
+			}
+		}
+		if !allMatched {
+			continue
+		}
+		doms := make([]string, 0, len(g.targetDomains))
+		for dom := range g.targetDomains {
+			doms = append(doms, dom)
+		}
+		return g.id, doms, true
+	}
+	return "", nil, false
 }

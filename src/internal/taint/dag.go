@@ -602,6 +602,9 @@ func (s *Session) TaintSources() []string {
 			add("__memory__")
 		case "user_input":
 			add("__user_input__")
+		case "llm_output_dlp":
+			// Sensitivity annotation on model output — never pollutes allow_flows untrusted taint sources.
+			continue
 		default:
 			add("__" + strings.ToLower(strings.TrimSpace(anc.Kind)) + "__")
 		}

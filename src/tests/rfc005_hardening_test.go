@@ -394,3 +394,23 @@ func TestRFC005_NeutralPlaceholder_And_F04DecisionIDFallback(t *testing.T) {
 	}
 	_ = io.Discard
 }
+
+func TestRFC005_LLMOutputDLP_DoesNotPolluteAllowFlowsTaintSources(t *testing.T) {
+	ctx := context.Background()
+	dag := taint.NewDAG(0, 0, nil)
+	sess, _, err := dag.GetOrCreateSession(ctx, "sess-flow-dlp", "", "finance-ap", config.PresetMedium)
+	if err != nil {
+		t.Fatalf("GetOrCreateSession: %v", err)
+	}
+	dag.RecordMCPToolReturn(ctx, sess, "corp", "read_invoice", true, false, true, false)
+	dag.JoinState(ctx, sess, taint.StateSensitive, "llm_output_dlp", "ollama", "presidio.IBAN_CODE", "tier1_dlp_output")
+	sources := sess.TaintSources()
+	for _, s := range sources {
+		if strings.Contains(s, "llm_output_dlp") {
+			t.Fatalf("llm_output_dlp sensitivity annotation MUST NOT pollute allow_flows taint sources: %v", sources)
+		}
+	}
+	if !sess.State().IsSensitive() || !sess.State().IsTainted() {
+		t.Fatalf("expected Tainted+Sensitive preserved, got %v", sess.State())
+	}
+}

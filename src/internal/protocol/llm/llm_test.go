@@ -168,10 +168,10 @@ func TestOutputFSM_F05CovertExfilChunkSplitAndBufferOverflow(t *testing.T) {
 		t.Fatalf("expected provenance & allowlisted URLs preserved, got: %s", full)
 	}
 
-	// 3. Buffer overflow (>2048 B open candidate) fails closed to [redacted by taintwall].
+	// 3. Buffer overflow (>2048 B open candidate) fails closed to [REDACTED].
 	ovFSM := NewOutputFSM(taint.StateTaintedSensitive, config.PresetMedium, nil, sess)
 	ovOut := ovFSM.Feed("![unclosed_" + strings.Repeat("a", MaxOutputBuf+100)) + ovFSM.Flush()
-	if !strings.Contains(ovOut, "[redacted by taintwall]") {
+	if !strings.Contains(ovOut, "[REDACTED]") {
 		t.Fatalf("expected fail-closed redaction on >2048B candidate, got %q", ovOut)
 	}
 

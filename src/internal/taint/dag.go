@@ -685,8 +685,22 @@ func (s *Session) VerifyAndConsumeBlockedMCPCallID(callID, text string, preset c
 		return false
 	}
 	rec, ok := s.blockedMCPCallIDs[callID]
+	matchedByDecisionID := false
 	if !ok || rec == nil {
-		return false
+		// RFC-005: Framework harnesses that omit X-Tool-Call-ID still echo Taintwall's
+		// unforgeable random DecisionID ("dec_<16-hex>") in the JSON-RPC error payload.
+		for _, cand := range s.blockedMCPCallIDs {
+			if cand != nil && strings.HasPrefix(cand.DecisionID, "dec_") && len(cand.DecisionID) >= 12 &&
+				strings.Contains(text, cand.DecisionID) {
+				rec = cand
+				ok = true
+				matchedByDecisionID = true
+				break
+			}
+		}
+		if !ok || rec == nil {
+			return false
+		}
 	}
 	sum := sha256.Sum256([]byte(text))
 	if rec.Consumed {
@@ -721,6 +735,9 @@ func (s *Session) VerifyAndConsumeBlockedMCPCallID(callID, text string, preset c
 	}
 	rec.Consumed = true
 	rec.ContentHash = sum
+	if matchedByDecisionID && len(s.blockedMCPCallIDs) < MaxBlockedMCPCallIDs {
+		s.blockedMCPCallIDs[callID] = rec
+	}
 	return true
 }
 
@@ -1880,6 +1897,34 @@ func (s *Session) PrincipalIdentity() (tier, role string) {
 // (failing closed with ErrPrincipalMismatch on any mid-session drift) and monotonically
 // elevates Turn-0 state to StateTainted when untrustedUserInput is true or tier is
 // external (customer | partner | anonymous). Identity can never downgrade taint.
+// LookupSessionPrincipalTier returns the locked/effective principal_tier for sessionID
+// (checking RAM first, then SQLite PrincipalPersister cold fallback).
+func (d *DAG) LookupSessionPrincipalTier(ctx context.Context, sessionID string) (string, bool) {
+	if d == nil || strings.TrimSpace(sessionID) == "" {
+		return "", false
+	}
+	d.mu.RLock()
+	s, ok := d.sessions[sessionID]
+	d.mu.RUnlock()
+	if ok && s != nil {
+		s.mu.Lock()
+		t, locked := s.principalTier, s.principalLocked
+		s.mu.Unlock()
+		if locked && t != "" {
+			return t, true
+		}
+	}
+	if d.persister != nil {
+		if pp, ok := d.persister.(PrincipalPersister); ok {
+			pTier, _, pLocked, pFound, pErr := pp.LoadSessionPrincipal(ctx, sessionID)
+			if pErr == nil && pFound && pLocked && pTier != "" {
+				return pTier, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tier, role string, untrustedUserInput bool) error {
 	if sess == nil {
 		return nil
@@ -1889,6 +1934,17 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		normTier = "internal"
 	}
 	normRole := strings.TrimSpace(role)
+
+	// RFC-005 L0 Invariant: Sub-agent sessions monotonically inherit min_trust(parent, child)
+	// so an external/customer parent can NEVER escalate principal_tier via delegation.
+	sess.mu.Lock()
+	parentIDForTier := sess.parentID
+	sess.mu.Unlock()
+	if parentIDForTier != "" && d != nil {
+		if pTier, ok := d.LookupSessionPrincipalTier(ctx, parentIDForTier); ok {
+			normTier = config.MinTrustTier(pTier, normTier)
+		}
+	}
 
 	sess.mu.Lock()
 	newlyLocked := false

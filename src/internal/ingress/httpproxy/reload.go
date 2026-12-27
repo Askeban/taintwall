@@ -381,6 +381,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 	}
 	if p.mcpInterceptor != nil {
 		if nextDLP, dlpErr := dlp.NewPipeline(nextCfg.DLP, p.handleStore); dlpErr == nil {
+			p.dlpPipeline.Store(nextDLP)
 			p.mcpInterceptor.ConfigureDLP(nextDLP)
 		}
 		p.mcpInterceptor.SwapPolicy(nextCfg, nextEng)

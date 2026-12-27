@@ -118,6 +118,7 @@ type Proxy struct {
 	tokenVerifier  *auth.Verifier
 	credBroker     auth.CredentialBroker
 	mcpInterceptor *mcp.Interceptor
+	dlpPipeline    atomic.Pointer[dlp.Pipeline]
 	transport      *http.Transport
 	noRedirClient  *http.Client
 	llmUpstreams   map[string]*url.URL
@@ -289,6 +290,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		llmUpstreams:   llmURLs,
 		mcpUpstreams:   mcpURLs,
 	}
+	p.dlpPipeline.Store(dlpPipe)
 	p.policySnap.Store(buildRuntimePolicy(clonePolicyConfig(cfg), eng))
 	if !cfg.Auth.ModeBEnabled {
 		for aid, sc := range cfg.Agents {
@@ -1022,13 +1024,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				stripDLPHeaders(resp.Trailer)
 			}()
 
-			// F05 LLM Output Exfil FSM on SSE & JSON responses in enforce mode.
-			if route.Kind == RouteLLM && effMode == config.ModeEnforce && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// F05 LLM Output Exfil FSM + RFC-005 BYO-DLP (ContextLLMOutput) on 2xx LLM responses.
+			if route.Kind == RouteLLM && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				ct := strings.ToLower(resp.Header.Get("Content-Type"))
 				isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 					strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
+				dlpPipe := p.dlpPipeline.Load()
+				hasLLMOutputDLP := dlpPipe != nil && dlpPipe.HasLLMOutputRules()
+				if effMode != config.ModeEnforce && !hasLLMOutputDLP {
+					return nil
+				}
 				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomainsForAgent(route.AgentID), sess)
+				fsm.SetPlaceholder(curCfg.RedactionPlaceholder)
 				if strings.Contains(ct, "text/event-stream") {
+					if effMode != config.ModeEnforce {
+						return nil
+					}
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
 					}
@@ -1053,9 +1064,79 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if int64(len(rawResp)) > curCfg.MaxBodyBytes {
 						return fmt.Errorf("upstream LLM JSON response exceeds max_body_bytes (%d)", curCfg.MaxBodyBytes)
 					}
-					outBody, changed := llm.SanitizeLLMJSONResponse(rawResp, fsm)
-					if changed && fsm.RedactedCount() > 0 {
-						p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+					outBody := rawResp
+					if effMode == config.ModeEnforce {
+						var changed bool
+						outBody, changed = llm.SanitizeLLMJSONResponse(outBody, fsm)
+						if changed && fsm.RedactedCount() > 0 {
+							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+						}
+					}
+					if hasLLMOutputDLP {
+						pTier, _ := sess.PrincipalIdentity()
+						dlpOut := llm.ApplyDLPToLLMJSONResponse(r.Context(), outBody, dlpPipe, dlp.DLPInspectRequest{
+							ContentContext: dlp.ContextLLMOutput,
+							Mode:           string(effMode),
+							SessionID:      route.SessionID,
+							PrincipalTier:  pTier,
+						}, curCfg.RedactionPlaceholder)
+						if dlpOut.ElevateSensitive || dlpOut.ElevateSecret {
+							addState := taint.StateSensitive
+							tierTag := "tier1_dlp_output"
+							if dlpOut.ElevateSecret {
+								addState |= taint.StateSecret
+								tierTag = "tier2_dlp_output"
+							}
+							p.dag.JoinState(r.Context(), sess, addState, "llm_output_dlp", route.UpstreamName, strings.Join(dlpOut.MatchedRuleIDs, ","), tierTag)
+						}
+						if dlpOut.Blocked && effMode == config.ModeEnforce {
+							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+							snap := sess.Snapshot()
+							decID := audit.NewDecisionID()
+							_ = p.auditRing.Enqueue(audit.DecisionRecord{
+								DecisionID:          decID,
+								PolicyVersion:       curEng.PolicyVersion(),
+								SessionID:           route.SessionID,
+								AgentID:             route.AgentID,
+								TraceID:             traceID,
+								Turn:                snap.Turn,
+								SessionState:        snap.StateName,
+								EffectiveState:      sess.State().String(),
+								Action:              "DENY_AND_STRIP",
+								RuleLayer:           policy.LayerL1,
+								RuleID:              policy.RuleF05OutputExfil,
+								Detail:              "DLP_OUTPUT_BLOCKED:" + dlpOut.BlockedRuleID,
+								TrifectaLegs:        audit.ComputeTrifectaLegs(sess.State(), true),
+								InjectionPoint:      snap.InjectionPoint,
+								TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+								TaintedAncestors:    snap.Ancestors,
+							})
+							code := http.StatusForbidden
+							errCode := "DLP_OUTPUT_BLOCKED"
+							if dlpOut.UnavailableErr != nil {
+								code = http.StatusServiceUnavailable
+								errCode = "DLP_UNAVAILABLE"
+							}
+							errPayload, _ := json.Marshal(map[string]any{
+								"error": map[string]any{
+									"code":        errCode,
+									"rule_id":     dlpOut.BlockedRuleID,
+									"decision_id": decID,
+									"message":     "response blocked by configured DLP output policy",
+								},
+							})
+							resp.StatusCode = code
+							resp.Status = fmt.Sprintf("%d %s", code, http.StatusText(code))
+							resp.Header.Set("Content-Type", "application/json")
+							resp.Body = io.NopCloser(bytes.NewReader(errPayload))
+							resp.ContentLength = int64(len(errPayload))
+							resp.Header.Set("Content-Length", strconv.Itoa(len(errPayload)))
+							return nil
+						}
+						if dlpOut.Changed {
+							outBody = dlpOut.Body
+							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+						}
 					}
 					resp.Body = io.NopCloser(bytes.NewReader(outBody))
 					resp.ContentLength = int64(len(outBody))

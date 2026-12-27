@@ -47,7 +47,8 @@ type compiledCustomRule struct {
 	action     DLPAction
 	re         *regexp.Regexp
 	hasPrefix  bool
-	contexts   map[ContentContext]bool // nil = all contexts
+	contexts     map[ContentContext]bool // nil = all contexts
+	onlyForTiers map[string]bool         // nil = all principal tiers
 }
 
 // CustomRuleEngine executes startup-compiled Tier-1 YAML rules using a branchless
@@ -142,14 +143,24 @@ func NewCustomRuleEngine(cfgs []config.DLPCustomRuleConfig) (*CustomRuleEngine, 
 		if !allPrefixed {
 			eng.unprefixed = append(eng.unprefixed, idx)
 		}
+		var tierMap map[string]bool
+		if len(rc.OnlyForTiers) > 0 {
+			tierMap = make(map[string]bool, len(rc.OnlyForTiers))
+			for _, tn := range rc.OnlyForTiers {
+				if nt := strings.ToLower(strings.TrimSpace(tn)); nt != "" {
+					tierMap[nt] = true
+				}
+			}
+		}
 		eng.rules = append(eng.rules, compiledCustomRule{
-			id:        strings.TrimSpace(rc.ID),
-			infoType:  infoType,
-			tier:      tier,
-			action:    act,
-			re:        re,
-			hasPrefix: allPrefixed,
-			contexts:  ctxMap,
+			id:           strings.TrimSpace(rc.ID),
+			infoType:     infoType,
+			tier:         tier,
+			action:       act,
+			re:           re,
+			hasPrefix:    allPrefixed,
+			contexts:     ctxMap,
+			onlyForTiers: tierMap,
 		})
 	}
 
@@ -182,8 +193,29 @@ func NewCustomRuleEngine(cfgs []config.DLPCustomRuleConfig) (*CustomRuleEngine, 
 
 func (e *CustomRuleEngine) ID() string { return "taintwall.custom_rules" }
 func (e *CustomRuleEngine) Tier() int  { return 1 }
-func (e *CustomRuleEngine) SupportsContext(_ ContentContext, _ bool) bool {
-	return e != nil && len(e.rules) > 0
+func (e *CustomRuleEngine) SupportsContext(cc ContentContext, _ bool) bool {
+	if e == nil || len(e.rules) == 0 {
+		return false
+	}
+	for _, r := range e.rules {
+		if r.contexts == nil || r.contexts[cc] {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsExplicitContext reports whether any custom rule explicitly lists cc in its contexts.
+func (e *CustomRuleEngine) SupportsExplicitContext(cc ContentContext) bool {
+	if e == nil || len(e.rules) == 0 {
+		return false
+	}
+	for _, r := range e.rules {
+		if r.contexts != nil && r.contexts[cc] {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *CustomRuleEngine) runAC(input []byte) bitset256 {
@@ -225,6 +257,15 @@ func (e *CustomRuleEngine) Inspect(_ context.Context, req DLPInspectRequest) (DL
 		}
 		if rule.contexts != nil && !rule.contexts[req.ContentContext] {
 			continue
+		}
+		if rule.onlyForTiers != nil {
+			nt := strings.ToLower(strings.TrimSpace(req.PrincipalTier))
+			if nt == "" {
+				nt = "internal"
+			}
+			if !rule.onlyForTiers[nt] {
+				continue
+			}
 		}
 		remaining := MaxSpansPerResponse - len(spans)
 		locs := rule.re.FindAllIndex(req.PayloadBytes, remaining+1)

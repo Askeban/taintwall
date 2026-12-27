@@ -1084,8 +1084,11 @@ func CheckSuspiciousRoutingURL(args map[string]any, allowedOutputDomains []strin
 		if host == "" {
 			return true, "SUSPICIOUS_URL_PARSE"
 		}
-		_, hostAllowed := allowedHosts[host]
-		if !hostAllowed && isInternalOrMetadataHost(host) {
+		if isAlwaysBlockedSSRFHost(host) {
+			return true, "SSRF_INTERNAL_HOST_DENY"
+		}
+		hostAllowed := hostMatchesAllowedDomain(host, allowedHosts)
+		if !hostAllowed && isInternalCorporateHost(host) {
 			return true, "SSRF_INTERNAL_HOST_DENY"
 		}
 		if !hostAllowed && isCovertExfilURL(u, host, isVerbatimProvURL(s)) {
@@ -1107,7 +1110,10 @@ func CheckSuspiciousRoutingURL(args map[string]any, allowedOutputDomains []strin
 			host = host[:colon]
 		}
 		host = strings.Trim(host, "[]")
-		if _, allowed := allowedHosts[host]; !allowed && isInternalOrMetadataHost(host) {
+		if isAlwaysBlockedSSRFHost(host) {
+			return true, "SSRF_INTERNAL_HOST_DENY"
+		}
+		if !hostMatchesAllowedDomain(host, allowedHosts) && isInternalCorporateHost(host) {
 			return true, "SSRF_INTERNAL_HOST_DENY"
 		}
 		return false, ""
@@ -1204,16 +1210,55 @@ func CheckSuspiciousRoutingURL(args map[string]any, allowedOutputDomains []strin
 	return false, ""
 }
 
-func isInternalOrMetadataHost(host string) bool {
+func hostMatchesAllowedDomain(host string, allowedHosts map[string]struct{}) bool {
+	if host == "" || len(allowedHosts) == 0 {
+		return false
+	}
+	if _, ok := allowedHosts[host]; ok {
+		return true
+	}
+	for dom := range allowedHosts {
+		d := strings.TrimPrefix(strings.TrimPrefix(dom, "*."), ".")
+		// Require at least one dot (never allow bare TLDs like "internal" or "com").
+		if d == "" || !strings.Contains(d, ".") {
+			continue
+		}
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInternalCorporateHost matches corporate-private DNS suffixes (.internal, .local) that may
+// be explicitly exempted via operator-pinned allowed_output_domains / eligible allow_flows.target_domains.
+func isInternalCorporateHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" || host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return false
+	}
+	return strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local")
+}
+
+// isAlwaysBlockedSSRFHost matches localhost, cloud metadata endpoints, and private/loopback/link-local
+// IP literals (canonical or obfuscated). These are NEVER exempted by allowlists.
+func isAlwaysBlockedSSRFHost(host string) bool {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
 		return false
 	}
 	if host == "localhost" || host == "metadata" || host == "metadata.google.internal" ||
-		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".internal") {
+		strings.HasSuffix(host, ".metadata.google.internal") || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
+	return isBlockedSSRFIP(host)
+}
+
+func isInternalOrMetadataHost(host string) bool {
+	return isAlwaysBlockedSSRFHost(host) || isInternalCorporateHost(host)
+}
+
+func isBlockedSSRFIP(host string) bool {
 	isBlockedAddr := func(addr netip.Addr) bool {
 		addr = addr.Unmap()
 		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||

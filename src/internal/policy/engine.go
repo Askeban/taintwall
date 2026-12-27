@@ -1355,6 +1355,11 @@ func (e *Engine) agentPermitsTool(agentID, server, tool string) (bool, string) {
 	if cs.hasAllowList {
 		if !mapHasQualifiedLower(cs.allowExact, server, toolLower) {
 			if _, okB := cs.allowExact[toolLower]; !okB {
+				if strings.TrimSpace(server) == "" {
+					if _, nativeOK := cs.allowNativeTools[toolLower]; nativeOK {
+						return true, ""
+					}
+				}
 				return false, "AGENT_TOOL_NOT_ALLOWED"
 			}
 		}
@@ -1893,4 +1898,49 @@ func (e *Engine) AgentToolOverride(agentID, server, toolName string) (config.MCP
 		return ov, true
 	}
 	return config.MCPToolConfig{}, false
+}
+
+// AgentEligibleFlowTargetDomains returns operator-pinned target_domains from L1.5 allow_flows
+// grants for agentID whose To matches (server, tool), whose From prerequisites match all session
+// taintSources (never wildcard on egress/destructive), and whose max_calls budget is not exhausted.
+func (e *Engine) AgentEligibleFlowTargetDomains(
+	agentID, server, tool string,
+	effSink registry.SinkClass, egressCapable bool,
+	taintSources []string, flowCounts map[string]int,
+) []string {
+	if e == nil || len(taintSources) == 0 {
+		return nil
+	}
+	sc, ok := e.agents[agentID]
+	if !ok || len(sc.allowFlows) == 0 {
+		return nil
+	}
+	srvLower := lowerTrimASCIIOrAlloc(server)
+	toolLower := lowerTrimASCIIOrAlloc(tool)
+	seen := make(map[string]struct{})
+	var out []string
+	for _, g := range sc.allowFlows {
+		if len(g.targetDomains) == 0 {
+			continue
+		}
+		if !matchToolPatternList(g.to, srvLower, toolLower) {
+			continue
+		}
+		if (egressCapable || effSink == registry.SinkDestructive) && g.hasWildcardFrom {
+			continue
+		}
+		if !allTaintSourcesMatched(g.from, taintSources, srvLower) {
+			continue
+		}
+		if g.maxCalls > 0 && flowCounts[g.id] >= g.maxCalls {
+			continue
+		}
+		for dom := range g.targetDomains {
+			if _, dup := seen[dom]; !dup {
+				seen[dom] = struct{}{}
+				out = append(out, dom)
+			}
+		}
+	}
+	return out
 }

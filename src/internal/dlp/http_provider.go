@@ -102,6 +102,7 @@ type HTTPProvider struct {
 	defaultTier   SensitivityTier
 	failPolicy    string
 	contexts      map[ContentContext]bool
+	onlyForTiers  map[string]bool
 	client        *http.Client
 	sem           chan struct{}
 	cb            *circuitBreaker
@@ -195,6 +196,16 @@ func NewHTTPProvider(cfg config.DLPProviderConfig) (*HTTPProvider, error) {
 		}
 	}
 
+	var tierMap map[string]bool
+	if len(cfg.OnlyForTiers) > 0 {
+		tierMap = make(map[string]bool, len(cfg.OnlyForTiers))
+		for _, tn := range cfg.OnlyForTiers {
+			if nt := strings.ToLower(strings.TrimSpace(tn)); nt != "" {
+				tierMap[nt] = true
+			}
+		}
+	}
+
 	return &HTTPProvider{
 		id:            strings.TrimSpace(cfg.ID),
 		tier:          tier,
@@ -206,6 +217,7 @@ func NewHTTPProvider(cfg config.DLPProviderConfig) (*HTTPProvider, error) {
 		defaultTier:   sensTier,
 		failPolicy:    fp,
 		contexts:      ctxMap,
+		onlyForTiers:  tierMap,
 		client: &http.Client{
 			Transport: tr,
 			// Never follow HTTP 3xx redirects (prevents Authorization/payload exfiltration).
@@ -222,6 +234,17 @@ func (p *HTTPProvider) ID() string          { return p.id }
 func (p *HTTPProvider) Tier() int           { return p.tier }
 func (p *HTTPProvider) FailPolicy() string  { return p.failPolicy }
 func (p *HTTPProvider) DefaultAction() DLPAction { return p.defaultAction }
+
+func (p *HTTPProvider) MatchesTier(tier string) bool {
+	if p == nil || p.onlyForTiers == nil {
+		return true
+	}
+	nt := strings.ToLower(strings.TrimSpace(tier))
+	if nt == "" {
+		nt = "internal"
+	}
+	return p.onlyForTiers[nt]
+}
 
 func (p *HTTPProvider) SupportsContext(cc ContentContext, streaming bool) bool {
 	if streaming && cc == ContextLLMOutput {

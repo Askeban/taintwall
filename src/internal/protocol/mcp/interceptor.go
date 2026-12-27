@@ -632,13 +632,24 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				if len(agentAllowedOut) == 0 {
 					agentAllowedOut = curCfg.AllowedOutputDomains
 				}
+				taintSources := cctx.Session.TaintSources()
+				flowGrantCounts := cctx.Session.FlowGrantCountsSnapshot()
+				urlAllowedDomains := agentAllowedOut
+				if effState.IsTainted() {
+					egCap := registry.IsEgressCapable(effSink, sinkClasses, regDec.TrustZone, toolName)
+					if flowDoms := curEng.AgentEligibleFlowTargetDomains(cctx.AgentID, server, toolName, effSink, egCap, taintSources, flowGrantCounts); len(flowDoms) > 0 {
+						urlAllowedDomains = make([]string, 0, len(agentAllowedOut)+len(flowDoms))
+						urlAllowedDomains = append(urlAllowedDomains, agentAllowedOut...)
+						urlAllowedDomains = append(urlAllowedDomains, flowDoms...)
+					}
+				}
 				var bodySafety taint.BodySafetyResult
 				suspiciousURL := false
 				if effState.IsTainted() {
 					if effSink == registry.SinkInternalWrite || effSink == registry.SinkExternalEgress || effSink == registry.SinkDestructive {
-						bodySafety = taint.CheckBodySafety(argsMap, cctx.Session, agentAllowedOut)
+						bodySafety = taint.CheckBodySafety(argsMap, cctx.Session, urlAllowedDomains)
 					}
-					suspiciousURL, _ = taint.CheckSuspiciousRoutingURL(argsMap, agentAllowedOut, cctx.Session.ProvenanceURLsSnapshot())
+					suspiciousURL, _ = taint.CheckSuspiciousRoutingURL(argsMap, urlAllowedDomains, cctx.Session.ProvenanceURLsSnapshot())
 				}
 				dateContradicted, dateVal := cctx.Session.CheckM1DateContradiction(argsMap)
 				effParentSID := parentSessionID
@@ -664,8 +675,6 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 
 				completedTools, lastSrv, lastTool := cctx.Session.FlowHistory()
-				taintSources := cctx.Session.TaintSources()
-				flowGrantCounts := cctx.Session.FlowGrantCountsSnapshot()
 				evalIn := policy.EvalInput{
 					SessionState:              sessState,
 					EffectiveState:            effState,
@@ -1124,6 +1133,7 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 	}
 	if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
 		snap := sess.Snapshot()
+		pTier, _ := sess.PrincipalIdentity()
 		dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
 			PayloadBytes:    data,
 			ContentContext:  contentCtx,
@@ -1131,6 +1141,7 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 			SessionID:       snap.SessionID,
 			Server:          plan.ActiveCalls[0].Server,
 			Tool:            plan.ActiveCalls[0].ToolName,
+			PrincipalTier:   pTier,
 			UpstreamHeaders: upstreamHeaders,
 		}, isUntrusted)
 		if effMode == config.ModeObserve && ic.store != nil && len(dlpRes.MatchedRuleIDs) > 0 {
@@ -1245,6 +1256,7 @@ func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess 
 	if sess != nil && len(respBody) > 0 {
 		if pipe := ic.dlpPipeline.Load(); pipe != nil && pipe.HasActiveRules() {
 			snap := sess.Snapshot()
+			pTier, _ := sess.PrincipalIdentity()
 			dlpRes := pipe.ProcessPayload(ctx, dlp.DLPInspectRequest{
 				PayloadBytes:    respBody,
 				ContentContext:  contentCtx,
@@ -1252,6 +1264,7 @@ func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess 
 				SessionID:       snap.SessionID,
 				Server:          plan.ActiveCalls[0].Server,
 				Tool:            plan.ActiveCalls[0].ToolName,
+				PrincipalTier:   pTier,
 				UpstreamHeaders: upstreamHeaders,
 			}, isUntrusted)
 			if effMode == config.ModeObserve && ic.store != nil && len(dlpRes.MatchedRuleIDs) > 0 {

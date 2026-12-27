@@ -118,7 +118,6 @@ type Proxy struct {
 	tokenVerifier  *auth.Verifier
 	credBroker     auth.CredentialBroker
 	mcpInterceptor *mcp.Interceptor
-	dlpPipeline    atomic.Pointer[dlp.Pipeline]
 	transport      *http.Transport
 	noRedirClient  *http.Client
 	llmUpstreams   map[string]*url.URL
@@ -290,8 +289,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		llmUpstreams:   llmURLs,
 		mcpUpstreams:   mcpURLs,
 	}
-	p.dlpPipeline.Store(dlpPipe)
-	p.policySnap.Store(buildRuntimePolicy(clonePolicyConfig(cfg), eng))
+	p.policySnap.Store(buildRuntimePolicy(clonePolicyConfig(cfg), eng, dlpPipe))
 	if !cfg.Auth.ModeBEnabled {
 		for aid, sc := range cfg.Agents {
 			if sc.Mode == config.ModeObserve {
@@ -1029,7 +1027,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ct := strings.ToLower(resp.Header.Get("Content-Type"))
 				isAnthropic := strings.Contains(strings.ToLower(route.UpstreamName), "anthropic") ||
 					strings.HasSuffix(strings.ToLower(route.UpstreamPath), "/messages")
-				dlpPipe := p.dlpPipeline.Load()
+				dlpPipe := curSnap.dlpPipeline
 				hasLLMOutputDLP := dlpPipe != nil && dlpPipe.HasLLMOutputRules()
 				if effMode != config.ModeEnforce && !hasLLMOutputDLP {
 					return nil
@@ -1080,14 +1078,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							SessionID:      route.SessionID,
 							PrincipalTier:  pTier,
 						}, curCfg.RedactionPlaceholder)
-						if dlpOut.ElevateSensitive || dlpOut.ElevateSecret {
-							addState := taint.StateSensitive
+						matchedRuleStr := strings.Join(dlpOut.MatchedRuleIDs, ",")
+						if dlpOut.ElevateTainted || dlpOut.ElevateSensitive || dlpOut.ElevateSecret {
+							var addState taint.State
 							tierTag := "tier1_dlp_output"
+							if dlpOut.ElevateSensitive {
+								addState |= taint.StateSensitive
+							}
 							if dlpOut.ElevateSecret {
-								addState |= taint.StateSecret
+								addState |= taint.StateSensitive | taint.StateSecret
 								tierTag = "tier2_dlp_output"
 							}
-							p.dag.JoinState(r.Context(), sess, addState, "llm_output_dlp", route.UpstreamName, strings.Join(dlpOut.MatchedRuleIDs, ","), tierTag)
+							if dlpOut.ElevateTainted {
+								// CR-06: RFC-002 fail_policy=escalate_taint -> StateTaintedSecret.
+								addState |= taint.StateTainted | taint.StateSensitive | taint.StateSecret
+								tierTag = "tier2_dlp_escalate"
+							}
+							// Arch-3: Persist label durably before releasing annotated/redacted text in enforce mode.
+							if _, pErr := p.dag.JoinStateStrict(r.Context(), sess, addState, "llm_output_dlp", route.UpstreamName, matchedRuleStr, tierTag); pErr != nil && effMode == config.ModeEnforce {
+								dlpOut.Blocked = true
+								dlpOut.BlockedRuleID = "DLP_STATE_PERSIST_ERROR"
+								dlpOut.UnavailableErr = pErr
+							}
 						}
 						if dlpOut.Blocked && effMode == config.ModeEnforce {
 							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
@@ -1136,6 +1148,47 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						if dlpOut.Changed {
 							outBody = dlpOut.Body
 							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+							// CR-07: Emit metadata-only audit DecisionRecord (never logs response text).
+							snap := sess.Snapshot()
+							_ = p.auditRing.Enqueue(audit.DecisionRecord{
+								DecisionID:          audit.NewDecisionID(),
+								PolicyVersion:       curEng.PolicyVersion(),
+								SessionID:           route.SessionID,
+								AgentID:             route.AgentID,
+								TraceID:             traceID,
+								Turn:                snap.Turn,
+								SessionState:        snap.StateName,
+								EffectiveState:      sess.State().String(),
+								Action:              "REDACT",
+								RuleLayer:           policy.LayerL1,
+								RuleID:              policy.RuleF05OutputExfil,
+								Detail:              "DLP_OUTPUT_REDACTED:" + matchedRuleStr,
+								TrifectaLegs:        audit.ComputeTrifectaLegs(sess.State(), true),
+								InjectionPoint:      snap.InjectionPoint,
+								TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+								TaintedAncestors:    snap.Ancestors,
+							})
+						} else if len(dlpOut.MatchedRuleIDs) > 0 || dlpOut.ElevateTainted {
+							// CR-07: Emit metadata-only audit DecisionRecord for annotate / escalate_taint matches.
+							snap := sess.Snapshot()
+							_ = p.auditRing.Enqueue(audit.DecisionRecord{
+								DecisionID:          audit.NewDecisionID(),
+								PolicyVersion:       curEng.PolicyVersion(),
+								SessionID:           route.SessionID,
+								AgentID:             route.AgentID,
+								TraceID:             traceID,
+								Turn:                snap.Turn,
+								SessionState:        snap.StateName,
+								EffectiveState:      sess.State().String(),
+								Action:              "ALLOW_ANNOTATE",
+								RuleLayer:           policy.LayerL1,
+								RuleID:              policy.RuleF05OutputExfil,
+								Detail:              "DLP_OUTPUT_ANNOTATED:" + matchedRuleStr,
+								TrifectaLegs:        audit.ComputeTrifectaLegs(sess.State(), false),
+								InjectionPoint:      snap.InjectionPoint,
+								TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+								TaintedAncestors:    snap.Ancestors,
+							})
 						}
 					}
 					resp.Body = io.NopCloser(bytes.NewReader(outBody))

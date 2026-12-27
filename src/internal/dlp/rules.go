@@ -237,7 +237,17 @@ func (e *CustomRuleEngine) runAC(input []byte) bitset256 {
 	return hit
 }
 
-func (e *CustomRuleEngine) Inspect(_ context.Context, req DLPInspectRequest) (DLPInspectResponse, error) {
+func (e *CustomRuleEngine) Inspect(ctx context.Context, req DLPInspectRequest) (DLPInspectResponse, error) {
+	return e.inspectWithFilter(ctx, req, false)
+}
+
+// InspectExplicitContext evaluates ONLY rules that explicitly list req.ContentContext
+// in their contexts slice, skipping non-matching rules before regex matching and span accounting.
+func (e *CustomRuleEngine) InspectExplicitContext(ctx context.Context, req DLPInspectRequest) (DLPInspectResponse, error) {
+	return e.inspectWithFilter(ctx, req, true)
+}
+
+func (e *CustomRuleEngine) inspectWithFilter(_ context.Context, req DLPInspectRequest, requireExplicitContext bool) (DLPInspectResponse, error) {
 	if e == nil || len(e.rules) == 0 || len(req.PayloadBytes) == 0 {
 		return DLPInspectResponse{}, nil
 	}
@@ -255,7 +265,11 @@ func (e *CustomRuleEngine) Inspect(_ context.Context, req DLPInspectRequest) (DL
 		if !hit.has(idx) {
 			continue
 		}
-		if rule.contexts != nil && !rule.contexts[req.ContentContext] {
+		if requireExplicitContext {
+			if rule.contexts == nil || !rule.contexts[req.ContentContext] {
+				continue
+			}
+		} else if rule.contexts != nil && !rule.contexts[req.ContentContext] {
 			continue
 		}
 		if rule.onlyForTiers != nil {

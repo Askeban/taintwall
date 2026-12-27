@@ -1900,25 +1900,28 @@ func (e *Engine) AgentToolOverride(agentID, server, toolName string) (config.MCP
 	return config.MCPToolConfig{}, false
 }
 
-// AgentEligibleFlowTargetDomains returns operator-pinned target_domains from L1.5 allow_flows
-// grants for agentID whose To matches (server, tool), whose From prerequisites match all session
-// taintSources (never wildcard on egress/destructive), and whose max_calls budget is not exhausted.
-func (e *Engine) AgentEligibleFlowTargetDomains(
+// MatchSingleFlowGrantDomains finds a SINGLE eligible L1.5 allow_flows grant for agentID
+// whose To matches (server, tool), whose From prerequisites match all session taintSources
+// (never wildcard on egress/destructive), whose max_calls budget is not exhausted, AND whose
+// TargetDomains authorize ALL extractedTargets (CR-08: never unions domains across grants).
+func (e *Engine) MatchSingleFlowGrantDomains(
 	agentID, server, tool string,
 	effSink registry.SinkClass, egressCapable bool,
 	taintSources []string, flowCounts map[string]int,
-) []string {
+	targetProv taint.TargetProvenanceResult,
+) (string, []string, bool) {
 	if e == nil || len(taintSources) == 0 {
-		return nil
+		return "", nil, false
+	}
+	if targetProv.HasMalformedRoutingArg || len(targetProv.ExtractedTargets) == 0 {
+		return "", nil, false
 	}
 	sc, ok := e.agents[agentID]
 	if !ok || len(sc.allowFlows) == 0 {
-		return nil
+		return "", nil, false
 	}
 	srvLower := lowerTrimASCIIOrAlloc(server)
 	toolLower := lowerTrimASCIIOrAlloc(tool)
-	seen := make(map[string]struct{})
-	var out []string
 	for _, g := range sc.allowFlows {
 		if len(g.targetDomains) == 0 {
 			continue
@@ -1935,12 +1938,21 @@ func (e *Engine) AgentEligibleFlowTargetDomains(
 		if g.maxCalls > 0 && flowCounts[g.id] >= g.maxCalls {
 			continue
 		}
-		for dom := range g.targetDomains {
-			if _, dup := seen[dom]; !dup {
-				seen[dom] = struct{}{}
-				out = append(out, dom)
+		allMatched := true
+		for _, tgt := range targetProv.ExtractedTargets {
+			if !taint.MatchesDomainAllowlist(tgt, g.targetDomains) {
+				allMatched = false
+				break
 			}
 		}
+		if !allMatched {
+			continue
+		}
+		doms := make([]string, 0, len(g.targetDomains))
+		for dom := range g.targetDomains {
+			doms = append(doms, dom)
+		}
+		return g.id, doms, true
 	}
-	return out
+	return "", nil, false
 }

@@ -33,6 +33,7 @@ type PipelineResult struct {
 	UnavailableErr        error
 	ElevateSensitive      bool // C1_CONTEXT hit or explicit redact/pre-redacted sentinel
 	ElevateSecret         bool // C2_SECRET unvirtualized hit or fail_policy=escalate_taint
+	ElevateTainted        bool // RFC-002 fail_policy=escalate_taint provider outage/error
 	MatchedRuleIDs        []string
 }
 
@@ -119,9 +120,20 @@ func (p *Pipeline) ProcessLLMText(ctx context.Context, req DLPInspectRequest, pl
 	if aborted {
 		return res
 	}
-	resolved := ResolveSpans(allSpans)
-	p.aggregateLattice(resolved, &res)
 
+	// CR-02 & CR-03: Aggregate ALL raw detection rule IDs and C1/C2 classifications BEFORE
+	// overlap resolution and BEFORE the observe-mode early return so an overlapping C1 redact
+	// never drops a C2 detection and observe mode never loses C2_SECRET annotate elevation.
+	p.aggregateLattice(allSpans, &res)
+	for _, sp := range allSpans {
+		if sp.SensitivityTier == TierC2Secret {
+			res.ElevateSensitive = true
+			res.ElevateSecret = true
+			res.AllSecretsVirtualized = false
+		}
+	}
+
+	resolved := ResolveSpans(allSpans)
 	for _, sp := range resolved {
 		if sp.Action == ActionBlock {
 			if enforce {
@@ -158,11 +170,12 @@ func (p *Pipeline) runLLMOutputTiers(ctx context.Context, req DLPInspectRequest,
 	validUTF8 := utf8.Valid(work)
 	var allSpans []DLPSpan
 
-	// Tier 1: Only custom rules explicitly configured for llm_output (and matching principal_tier).
+	// CR-04: Evaluate ONLY custom rules explicitly configured for llm_output BEFORE regex
+	// execution and 4096-span accounting so unrestricted MCP rules cannot cause false 503s.
 	if p.custom != nil && p.custom.SupportsExplicitContext(ContextLLMOutput) {
 		t1Req := req
 		t1Req.PayloadBytes = work
-		t1Res, err := p.custom.Inspect(ctx, t1Req)
+		t1Res, err := p.custom.InspectExplicitContext(ctx, t1Req)
 		if err != nil {
 			if enforce {
 				res.Blocked = true
@@ -171,46 +184,68 @@ func (p *Pipeline) runLLMOutputTiers(ctx context.Context, req DLPInspectRequest,
 				return nil, true
 			}
 		} else {
-			// Filter strictly to spans from rules that opted into llm_output (avoid MCP-only wildcard rules mutating prose).
-			for _, sp := range t1Res.Spans {
-				if p.customRuleExplicitlyTargetsLLMOutput(sp.RuleID) {
-					allSpans = append(allSpans, sp)
-				}
-			}
+			allSpans = append(allSpans, t1Res.Spans...)
+		}
+	}
+
+	// Collect eligible Tier-2/3 providers for this principal tier.
+	var eligibleProvs []*HTTPProvider
+	anyProvBlocks := false
+	for _, prov := range p.providers {
+		if !prov.SupportsContext(ContextLLMOutput, false) || !prov.MatchesTier(req.PrincipalTier) {
+			continue
+		}
+		eligibleProvs = append(eligibleProvs, prov)
+		if prov.DefaultAction() == ActionBlock {
+			anyProvBlocks = true
 		}
 	}
 
 	// Tier 2/3 external HTTP/UDS providers (Presidio, GCP DLP, Nightfall, canonical_span).
-	if len(p.providers) > 0 && len(work) > 0 {
+	if len(eligibleProvs) > 0 && len(work) > 0 {
 		if !validUTF8 {
 			if enforce {
-				for _, prov := range p.providers {
-					if !prov.SupportsContext(ContextLLMOutput, false) || !prov.MatchesTier(req.PrincipalTier) {
-						continue
-					}
+				for _, prov := range eligibleProvs {
 					if prov.FailPolicy() == "deny" {
 						res.Blocked = true
 						res.BlockedRuleID = "DLP_INVALID_UTF8"
 						res.UnavailableErr = ErrInvalidUTF8
 						return nil, true
 					}
+					// CR-06: RFC-002 escalate_taint MUST escalate to StateTaintedSecret.
+					res.ElevateTainted = true
 					res.ElevateSensitive = true
+					res.ElevateSecret = true
+					res.AllSecretsVirtualized = false
 				}
 			}
 			return allSpans, false
 		}
-		// Mask any C2 secrets before sending text to external DLP provider.
+		// CR-05: Native Tier-0 secrets masked before egress to external providers MUST ALSO be
+		// added to allSpans so masking never lets a bare credential slip past a blocking/redacting provider.
+		nativeAction := ActionRedact
+		if anyProvBlocks {
+			nativeAction = ActionBlock
+		}
 		var c2Mask []DLPSpan
 		for _, m := range handles.ScanSecrets(work) {
-			c2Mask = append(c2Mask, DLPSpan{StartByte: m.Start, EndByte: m.End, SensitivityTier: TierC2Secret, Action: ActionVirtualize})
+			sp := DLPSpan{
+				StartByte:       m.Start,
+				EndByte:         m.End,
+				RuleID:          "native." + m.RuleID,
+				InfoType:        "SECRET_CREDENTIAL",
+				SensitivityTier: TierC2Secret,
+				Confidence:      "HIGH",
+				Action:          nativeAction,
+				EngineID:        "taintwall.stage1",
+			}
+			c2Mask = append(c2Mask, sp)
+			allSpans = append(allSpans, sp)
 		}
 		maskedWork := maskTier01Secrets(work, append(c2Mask, allSpans...))
 		extReq := req
 		extReq.PayloadBytes = maskedWork
-		for _, prov := range p.providers {
-			if !prov.SupportsContext(ContextLLMOutput, false) || !prov.MatchesTier(req.PrincipalTier) {
-				continue
-			}
+		for _, prov := range eligibleProvs {
 			pRes, pErr := prov.Inspect(ctx, extReq)
 			if pErr != nil {
 				if enforce && prov.FailPolicy() == "deny" {
@@ -219,7 +254,11 @@ func (p *Pipeline) runLLMOutputTiers(ctx context.Context, req DLPInspectRequest,
 					res.UnavailableErr = pErr
 					return nil, true
 				}
+				// CR-06: RFC-002 escalate_taint -> StateTaintedSecret.
+				res.ElevateTainted = true
 				res.ElevateSensitive = true
+				res.ElevateSecret = true
+				res.AllSecretsVirtualized = false
 				continue
 			}
 			if vErr := ValidateSpans(work, pRes.Spans); vErr != nil {
@@ -229,25 +268,16 @@ func (p *Pipeline) runLLMOutputTiers(ctx context.Context, req DLPInspectRequest,
 					res.UnavailableErr = vErr
 					return nil, true
 				}
+				res.ElevateTainted = true
 				res.ElevateSensitive = true
+				res.ElevateSecret = true
+				res.AllSecretsVirtualized = false
 				continue
 			}
 			allSpans = append(allSpans, pRes.Spans...)
 		}
 	}
 	return allSpans, false
-}
-
-func (p *Pipeline) customRuleExplicitlyTargetsLLMOutput(ruleID string) bool {
-	if p == nil || p.custom == nil {
-		return false
-	}
-	for _, r := range p.custom.rules {
-		if r.id == ruleID {
-			return r.contexts != nil && r.contexts[ContextLLMOutput]
-		}
-	}
-	return false
 }
 
 // PairedVeilgateEnabled reports whether Taintwall should honor attested Veilgate X-DLP-Hits headers.

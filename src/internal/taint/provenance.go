@@ -1102,6 +1102,9 @@ func CheckSuspiciousRoutingURL(args map[string]any, allowedOutputDomains []strin
 		if s == "" {
 			return false, ""
 		}
+		if strings.Contains(s, "@") {
+			return true, "SUSPICIOUS_URL_USERINFO"
+		}
 		if strings.Contains(s, "://") || strings.ContainsAny(s, "/?#") || containsSecretOrHandle(s) {
 			return inspectURLStr(s)
 		}

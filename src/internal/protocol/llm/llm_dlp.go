@@ -20,6 +20,7 @@ type LLMOutputDLPResult struct {
 	UnavailableErr   error
 	ElevateSensitive bool
 	ElevateSecret    bool
+	ElevateTainted   bool
 	RedactedCount    int
 	MatchedRuleIDs   []string
 }
@@ -41,8 +42,16 @@ func ApplyDLPToLLMJSONResponse(
 	if strings.TrimSpace(placeholder) == "" {
 		placeholder = config.DefaultRedactionPlaceholder
 	}
+	// CR-09: UseNumber preserves 64-bit integer precision (e.g. tool_use.input.id) on re-marshal.
+	// CR-10: Fail closed on JSON decode errors in enforce mode rather than releasing uninspected output.
 	var root map[string]any
-	if err := json.Unmarshal(body, &root); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil || root == nil {
+		if baseReq.Mode == string(config.ModeEnforce) {
+			out.Blocked = true
+			out.BlockedRuleID = "DLP_OUTPUT_DECODE_ERROR"
+		}
 		return out
 	}
 
@@ -60,6 +69,9 @@ func ApplyDLPToLLMJSONResponse(
 		}
 		if res.ElevateSecret {
 			out.ElevateSecret = true
+		}
+		if res.ElevateTainted {
+			out.ElevateTainted = true
 		}
 		out.RedactedCount += res.RedactedCount
 		for _, rid := range res.MatchedRuleIDs {

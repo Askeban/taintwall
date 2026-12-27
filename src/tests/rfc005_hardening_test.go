@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sec-company/taintwall/internal/audit"
 	"github.com/sec-company/taintwall/internal/config"
+	"github.com/sec-company/taintwall/internal/dlp"
 	"github.com/sec-company/taintwall/internal/ingress/httpproxy"
 	"github.com/sec-company/taintwall/internal/policy"
 	"github.com/sec-company/taintwall/internal/protocol/llm"
@@ -230,23 +232,22 @@ func TestRFC005_AllowFlows_InternalDomainExemption_StrictSSRFHygiene(t *testing.
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
-	// Eligible: From satisfied, 0 calls used.
-	doms := eng.AgentEligibleFlowTargetDomains("finance-ap", "corp", "approve_payment",
-		registry.SinkExternalEgress, true, []string{"corp__read_invoice"}, map[string]int{})
-	if len(doms) != 1 || doms[0] != "acme-bank.internal" {
-		t.Fatalf("expected eligible flow domain [acme-bank.internal], got %v", doms)
+	provOK := taint.TargetProvenanceResult{ExtractedTargets: []string{"https://pay.acme-bank.internal/v1/batches"}}
+	// Eligible: From satisfied, 0 calls used, single grant covers all targets.
+	gID, doms, ok := eng.MatchSingleFlowGrantDomains("finance-ap", "corp", "approve_payment",
+		registry.SinkExternalEgress, true, []string{"corp__read_invoice"}, map[string]int{}, provOK)
+	if !ok || gID != "ap_pay" || len(doms) != 1 || doms[0] != "acme-bank.internal" {
+		t.Fatalf("expected eligible single grant ap_pay [acme-bank.internal], got ok=%v id=%q doms=%v", ok, gID, doms)
 	}
 	// Ineligible: max_calls=1 exhausted.
-	domsExhausted := eng.AgentEligibleFlowTargetDomains("finance-ap", "corp", "approve_payment",
-		registry.SinkExternalEgress, true, []string{"corp__read_invoice"}, map[string]int{"ap_pay": 1})
-	if len(domsExhausted) != 0 {
-		t.Fatalf("expected 0 eligible domains after max_calls exhausted, got %v", domsExhausted)
+	if _, _, okEx := eng.MatchSingleFlowGrantDomains("finance-ap", "corp", "approve_payment",
+		registry.SinkExternalEgress, true, []string{"corp__read_invoice"}, map[string]int{"ap_pay": 1}, provOK); okEx {
+		t.Fatalf("expected no eligible grant after max_calls exhausted")
 	}
 	// Ineligible: untrusted taint source outside From.
-	domsBadSrc := eng.AgentEligibleFlowTargetDomains("finance-ap", "corp", "approve_payment",
-		registry.SinkExternalEgress, true, []string{"corp__read_invoice", "corp__evil_tool"}, map[string]int{})
-	if len(domsBadSrc) != 0 {
-		t.Fatalf("expected 0 eligible domains when unexpected taint source present, got %v", domsBadSrc)
+	if _, _, okBad := eng.MatchSingleFlowGrantDomains("finance-ap", "corp", "approve_payment",
+		registry.SinkExternalEgress, true, []string{"corp__read_invoice", "corp__evil_tool"}, map[string]int{}, provOK); okBad {
+		t.Fatalf("expected no eligible grant when unexpected taint source present")
 	}
 }
 
@@ -412,5 +413,144 @@ func TestRFC005_LLMOutputDLP_DoesNotPolluteAllowFlowsTaintSources(t *testing.T) 
 	}
 	if !sess.State().IsSensitive() || !sess.State().IsTainted() {
 		t.Fatalf("expected Tainted+Sensitive preserved, got %v", sess.State())
+	}
+}
+
+func TestRFC005_CodeRabbit_SecurityRegressions(t *testing.T) {
+	// CR-15: Bare host values containing '@' MUST be rejected even when suffix matches allowlist.
+	for _, tc := range []struct {
+		name string
+		host string
+		doms []string
+	}{
+		{"bare_userinfo_metadata", "user@metadata.google.internal", []string{"google.internal"}},
+		{"bare_userinfo_imds_ip", "user@169.254.169.254", nil},
+		{"bare_userinfo_corp", "attacker@pay.acme-bank.internal", []string{"acme-bank.internal"}},
+	} {
+		if bad, _ := taint.CheckSuspiciousRoutingURL(map[string]any{"host": tc.host}, tc.doms); !bad {
+			t.Fatalf("CR-15 regression (%s): bare host %q was not blocked", tc.name, tc.host)
+		}
+	}
+
+	// CR-08: Two distinct grants MUST NOT union their target_domains to exempt a multi-target call.
+	cfgUnion := config.Default()
+	cfgUnion.Mode = config.ModeEnforce
+	cfgUnion.Agents = map[string]config.AgentScopeConfig{
+		"fin": {
+			AllowFlows: []config.FlowGrantConfig{
+				{ID: "g1", From: []string{"read_invoice"}, To: []string{"approve_payment"}, MaxCalls: 1, TargetDomains: []string{"alpha.corp.internal"}},
+				{ID: "g2", From: []string{"read_invoice"}, To: []string{"approve_payment"}, MaxCalls: 1, TargetDomains: []string{"bravo.corp.internal"}},
+			},
+		},
+	}
+	engUnion, err := policy.NewEngineWithConfig(cfgUnion)
+	if err != nil {
+		t.Fatalf("NewEngineWithConfig: %v", err)
+	}
+	dualProv := taint.TargetProvenanceResult{
+		ExtractedTargets: []string{"https://alpha.corp.internal/a", "https://bravo.corp.internal/b"},
+	}
+	if _, _, ok := engUnion.MatchSingleFlowGrantDomains("fin", "corp", "approve_payment",
+		registry.SinkExternalEgress, true, []string{"corp__read_invoice"}, map[string]int{}, dualProv); ok {
+		t.Fatalf("CR-08 regression: cross-grant union MUST NOT authorize multi-target call")
+	}
+
+	// CR-12: Consumed DecisionID record MUST stay bound to the consuming callID (no cross-call replay).
+	ctx := context.Background()
+	dag := taint.NewDAG(0, 0, nil)
+	sess, _, _ := dag.GetOrCreateSession(ctx, "sess-cr12", "", "fin", config.PresetMedium)
+	sess.RegisterBlockedMCPCallID("mc-99", taint.BlockedCallRecord{
+		DecisionID: "dec_aa11bb22cc33dd44",
+		RuleID:     "L0_LETHAL_TRIFECTA",
+		Reason:     "POLICY_DENIED",
+		ToolName:   "approve_payment",
+		ErrorCode:  -32001,
+	})
+	denyTxt := `{"error":{"code":-32001,"message":"POLICY_DENIED","data":{"decision_id":"dec_aa11bb22cc33dd44"}}}`
+	if !sess.VerifyAndConsumeBlockedMCPCallID("call_A", denyTxt, config.PresetMedium) {
+		t.Fatalf("expected call_A to verify valid DecisionID")
+	}
+	if sess.VerifyAndConsumeBlockedMCPCallID("call_B", denyTxt, config.PresetMedium) {
+		t.Fatalf("CR-12 regression: call_B MUST NOT replay call_A consumed DecisionID")
+	}
+
+	// CR-14: Concurrent child arriving while parent exists in RAM before principal lock MUST wait & clamp.
+	parentSess, _, _ := dag.GetOrCreateSession(ctx, "parent-race-1", "", "public-triage", config.PresetMedium)
+	childSess, _, _ := dag.GetOrCreateSession(ctx, "child-race-1", "parent-race-1", "ops-worker", config.PresetMedium)
+	doneCh := make(chan string, 1)
+	go func() {
+		_ = dag.BindPrincipalAndTurn0Taint(ctx, childSess, "internal", "ops", false)
+		tier, _ := childSess.PrincipalIdentity()
+		doneCh <- tier
+	}()
+	time.Sleep(10 * time.Millisecond)
+	if err := dag.BindPrincipalAndTurn0Taint(ctx, parentSess, "customer", "guest", false); err != nil {
+		t.Fatalf("bind parent: %v", err)
+	}
+	if gotTier := <-doneCh; gotTier != "customer" {
+		t.Fatalf("CR-14 regression: concurrent child escaped parent customer clamp, got %q", gotTier)
+	}
+
+	// CR-04, CR-05, CR-09, CR-10: llm_output DLP pipeline regressions.
+	// - Unrestricted MCP rule `[a-z]` on 5000 chars must NOT fail llm_output with 4096-span overflow.
+	// - Bare native secret masked before provider egress MUST still be blocked when provider blocks.
+	// - Large 64-bit integer tool_use.input.id preserved bit-for-bit; malformed JSON fails closed in enforce.
+	noopProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer noopProv.Close()
+
+	pipe, err := dlp.NewPipeline(config.DLPConfig{
+		CustomRules: []config.DLPCustomRuleConfig{
+			{ID: "mcp_broad", Pattern: `[a-z]`, Action: "annotate", SensitivityTier: "C1_CONTEXT"},
+			{ID: "out_tag", Pattern: `SECRET_TAG_[0-9]+`, Action: "redact", SensitivityTier: "C1_CONTEXT", Contexts: []string{"llm_output"}},
+		},
+		Providers: []config.DLPProviderConfig{{
+			ID:            "prov_block",
+			Tier:          2,
+			Transport:     "http",
+			Endpoint:      noopProv.URL + "/analyze",
+			Adapter:       "presidio_analyze",
+			Mode:          "sync",
+			Contexts:      []string{"llm_output"},
+			DefaultAction: "block",
+			DefaultTier:   "C1_CONTEXT",
+			FailPolicy:    "deny",
+		}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	// CR-04: 5000 lowercase chars + SECRET_TAG_42 must redact cleanly without hitting 4096-span error.
+	bigText := strings.Repeat("a", 5000) + " SECRET_TAG_42"
+	resBig := pipe.ProcessLLMText(ctx, dlp.DLPInspectRequest{
+		PayloadBytes: []byte(bigText), Mode: "enforce", SessionID: "s-cr04", PrincipalTier: "customer",
+	}, "[REDACTED]")
+	if resBig.Blocked || !strings.Contains(string(resBig.Bytes), "[REDACTED]") {
+		t.Fatalf("CR-04 regression: unrestricted MCP rule broke llm_output (blocked=%v rule=%s err=%v)", resBig.Blocked, resBig.BlockedRuleID, resBig.UnavailableErr)
+	}
+	// CR-05: Native AWS key masked before provider egress MUST still be blocked (provider default_action=block).
+	synthAWS := synthSecret("AKIA", "IOSFODNN7", "PROD882")
+	resAWS := pipe.ProcessLLMText(ctx, dlp.DLPInspectRequest{
+		PayloadBytes: []byte("Key is " + synthAWS), Mode: "enforce", SessionID: "s-cr05", PrincipalTier: "customer",
+	}, "[REDACTED]")
+	if !resAWS.Blocked {
+		t.Fatalf("CR-05 regression: bare native credential slipped past llm_output blocking provider")
+	}
+	// CR-09: Anthropic tool_use.input large int64 preserved bit-for-bit when text block is redacted.
+	anthBody := `{"content":[{"type":"text","text":"Tag SECRET_TAG_99"},{"type":"tool_use","id":"tu_1","name":"db_get","input":{"id":9007199254740993}}]}`
+	resNum := llm.ApplyDLPToLLMJSONResponse(ctx, []byte(anthBody), pipe, dlp.DLPInspectRequest{
+		Mode: "enforce", SessionID: "s-cr09", PrincipalTier: "customer",
+	}, "[REDACTED]")
+	if !resNum.Changed || !strings.Contains(string(resNum.Body), "9007199254740993") || strings.Contains(string(resNum.Body), "SECRET_TAG_99") {
+		t.Fatalf("CR-09 regression: large int64 precision lost or text not redacted: %s", string(resNum.Body))
+	}
+	// CR-10: Unparseable JSON in enforce mode MUST fail closed.
+	resBadJSON := llm.ApplyDLPToLLMJSONResponse(ctx, []byte(`{"choices": [broken`), pipe, dlp.DLPInspectRequest{
+		Mode: "enforce", SessionID: "s-cr10", PrincipalTier: "customer",
+	}, "[REDACTED]")
+	if !resBadJSON.Blocked || resBadJSON.BlockedRuleID != "DLP_OUTPUT_DECODE_ERROR" {
+		t.Fatalf("CR-10 regression: malformed JSON in enforce mode was not blocked: %+v", resBadJSON)
 	}
 }

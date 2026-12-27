@@ -70,7 +70,7 @@ Real black-box autonomous red-teaming of RFC-004 (`b62fe5e`) achieved **`0` C2 c
 ### 3.3 `agents[].allow_native_tools` + L0 Monotonic Sub-Agent Principal Tier Inheritance
 - **Native Tools (`internal/protocol/llm/dual.go`):** Unbound native tools (`resolvedServer == ""`) explicitly listed in `agents[].allow_native_tools` bypass `allow_tools` scope stripping while remaining subject to `deny_tools` and `L0_FLOW_TRANSITION`.
 - **L0 Monotonic Trust Clamp (`internal/taint/dag.go` + `internal/ingress/httpproxy/proxy.go`):**
-  - Trust lattice: `anonymous (0) < customer (1) < partner (2) < internal (3) < admin (4)`.
+  - Trust lattice: `anonymous (0) < customer (1) < partner (2) < internal (3)`.
   - When a session references `X-Parent-Session-ID` (or `Lineage` ancestors), look up the parent's locked `principal_tier` (RAM → SQLite cold fallback) and enforce `effective_tier = MinTrustTier(parent_tier, child_tier)` before locking Turn-0 principal state.
   - Unknown parent on `Medium`/`Easy` fails closed on tier too (never upgrades above `customer` if parent is unknown? Only clamps when parent tier is known, preserving unknown-parent `StateTainted` semantics without breaking non-identity configs).
 

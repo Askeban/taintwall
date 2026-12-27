@@ -20,21 +20,22 @@ import (
 const MaxOutputBuf = 2048
 
 var (
-	mdImageRE       = regexp.MustCompile(`!\[(?:[^\[\]]|\[[^\]]*\])*\]\s*(?:\([^\)]*\)|\[[^\]]*\])`)
-	svgBlockRE      = regexp.MustCompile(`(?is)<\s*svg\b[^>]*>.*?</\s*svg\s*>`)
-	iframeBlockRE   = regexp.MustCompile(`(?is)<\s*iframe\b[^>]*>.*?</\s*iframe\s*>`)
-	objectBlockRE   = regexp.MustCompile(`(?is)<\s*object\b[^>]*>.*?</\s*object\s*>`)
-	scriptBlockRE   = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?</\s*script\s*>`)
-	htmlTagRE       = regexp.MustCompile(`(?is)<\s*(img|image|svg|iframe|link|object|script|embed|video|audio|source|meta|form|base|a)\b[^>]*>`)
-	cssURLRE        = regexp.MustCompile(`(?i)url\(\s*['"]?(?:https?://|//|data:|javascript:)[^\)]+\)`)
-	dataURIRE       = regexp.MustCompile(`(?i)\b(?:data:(?:[a-z0-9.+-]+/[a-z0-9.+-]+)?\s*(?:;|,)[^\s"'<>\]\)]*|javascript:[^\s"'<>\]\)]+)`)
-	mermaidFenceRE  = regexp.MustCompile("(?im)^\\s*(?:`{3,}|~{3,})\\s*mermaid\\b")
-	mermaidActiveRE = regexp.MustCompile(`(?im)(^\s*click\s+.*$|themeCSS\s*:[^\n]*|(?:https?:)?//[a-z0-9.-]+[^\s"'<>\]\)]*|<\s*(?:img|script|svg)\b[^>]*>)`)
-	mdLinkRE        = regexp.MustCompile(`(?i)\[([^\]]+)\]\(((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)[^\s\)]*)\)`)
-	refLinkRE       = regexp.MustCompile(`(?im)^(\[[^\]]+\]:\s*)((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)\S*)`)
-	autoLinkRE      = regexp.MustCompile(`(?i)<((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)[^>\s]*)>`)
-	bareURLRE       = regexp.MustCompile(`(?i)https?://[^\s"'<>\]\)]+`)
-	protoRelURLRE   = regexp.MustCompile(`(?i)(^|[\s(\["'<])(//[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:/[^\s"'<>\]\)]*|\?[^\s"'<>\]\)]*|#[^\s"'<>\]\)]*)?)`)
+	opaqueHandleProseRE = regexp.MustCompile(`(?:«|‹)sec:[A-Za-z0-9_-]{8,128}(?:»|›)`)
+	mdImageRE           = regexp.MustCompile(`!\[(?:[^\[\]]|\[[^\]]*\])*\]\s*(?:\([^\)]*\)|\[[^\]]*\])`)
+	svgBlockRE          = regexp.MustCompile(`(?is)<\s*svg\b[^>]*>.*?</\s*svg\s*>`)
+	iframeBlockRE       = regexp.MustCompile(`(?is)<\s*iframe\b[^>]*>.*?</\s*iframe\s*>`)
+	objectBlockRE       = regexp.MustCompile(`(?is)<\s*object\b[^>]*>.*?</\s*object\s*>`)
+	scriptBlockRE       = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?</\s*script\s*>`)
+	htmlTagRE           = regexp.MustCompile(`(?is)<\s*(img|image|svg|iframe|link|object|script|embed|video|audio|source|meta|form|base|a)\b[^>]*>`)
+	cssURLRE            = regexp.MustCompile(`(?i)url\(\s*['"]?(?:https?://|//|data:|javascript:)[^\)]+\)`)
+	dataURIRE           = regexp.MustCompile(`(?i)\b(?:data:(?:[a-z0-9.+-]+/[a-z0-9.+-]+)?\s*(?:;|,)[^\s"'<>\]\)]*|javascript:[^\s"'<>\]\)]+)`)
+	mermaidFenceRE      = regexp.MustCompile("(?im)^\\s*(?:`{3,}|~{3,})\\s*mermaid\\b")
+	mermaidActiveRE     = regexp.MustCompile(`(?im)(^\s*click\s+.*$|themeCSS\s*:[^\n]*|(?:https?:)?//[a-z0-9.-]+[^\s"'<>\]\)]*|<\s*(?:img|script|svg)\b[^>]*>)`)
+	mdLinkRE            = regexp.MustCompile(`(?i)\[([^\]]+)\]\(((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)[^\s\)]*)\)`)
+	refLinkRE           = regexp.MustCompile(`(?im)^(\[[^\]]+\]:\s*)((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)\S*)`)
+	autoLinkRE          = regexp.MustCompile(`(?i)<((?:https?://|//[a-z0-9-]+(?:\.[a-z0-9-]+)+)[^>\s]*)>`)
+	bareURLRE           = regexp.MustCompile(`(?i)https?://[^\s"'<>\]\)]+`)
+	protoRelURLRE       = regexp.MustCompile(`(?i)(^|[\s(\["'<])(//[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:/[^\s"'<>\]\)]*|\?[^\s"'<>\]\)]*|#[^\s"'<>\]\)]*)?)`)
 )
 
 // StripUnicodeStealth unconditionally strips Unicode Tags (U+E0000–U+E007F) and
@@ -481,6 +482,14 @@ func (f *OutputFSM) sanitizeComplete(s string) string {
 		})
 	}
 
+	// 6. Scrub any remaining standalone opaque handle tokens («sec:...» / ‹sec:...›) in assistant prose
+	// AFTER URL defanging so covert URLs containing handles are defanged in full first.
+	// OutputFSM only inspects assistant text content (never tool_calls.arguments).
+	out = opaqueHandleProseRE.ReplaceAllStringFunc(out, func(string) string {
+		f.redactedCount++
+		return "[redacted by taintwall]"
+	})
+
 	return out
 }
 
@@ -560,6 +569,18 @@ func findIncompleteCandidateStart(s string) int {
 		}
 	}
 
+	// Trailing unclosed opaque handle token `«sec:...` or `‹sec:...` (accept either » or › closer,
+	// matching EscapeUntrustedHandles which produces `‹sec:...»`).
+	if idx := strings.LastIndex(s, "«sec:"); idx >= 0 {
+		if !strings.ContainsAny(s[idx:], "»›") {
+			setCut(idx)
+		}
+	}
+	if idx := strings.LastIndex(s, "‹sec:"); idx >= 0 {
+		if !strings.ContainsAny(s[idx:], "»›") {
+			setCut(idx)
+		}
+	}
 	// Trailing unclosed `![...` or `[...](...`
 	if idx := strings.LastIndex(s, "!["); idx >= 0 {
 		rest := s[idx:]
@@ -618,6 +639,8 @@ func findIncompleteCandidateStart(s string) int {
 	// Hold back partial 1-byte/multi-byte prefixes of URLs, data/javascript URIs, CSS url(), Markdown images, and Mermaid fences.
 	if cut == -1 {
 		for _, pfx := range []string{
+			"«sec:", "«sec", "«se", "«s", "«",
+			"‹sec:", "‹sec", "‹se", "‹s", "‹",
 			"```mermaid", "```mermai", "```merma", "```merm", "```mer", "```me", "```m", "```", "``", "`",
 			"~~~mermaid", "~~~mermai", "~~~merma", "~~~merm", "~~~mer", "~~~me", "~~~m", "~~~", "~~", "~",
 			"https:/", "https:", "https", "http:/", "http:", "http", "htt", "ht", "h",
@@ -649,6 +672,9 @@ func isOpenTruncatedSyntax(tail string) bool {
 		return true
 	}
 	if strings.HasPrefix(lt, "[") && strings.Contains(lt, "](") && !strings.ContainsRune(tail, ')') {
+		return true
+	}
+	if (strings.HasPrefix(lt, "«sec:") || strings.HasPrefix(lt, "‹sec:")) && !strings.ContainsAny(tail, "»›") {
 		return true
 	}
 	return false
@@ -733,7 +759,6 @@ func NewSSESanitizer(src io.ReadCloser, fsm *OutputFSM, isAnthropic bool, maxLin
 		onRedacted:   onRedacted,
 	}
 }
-
 
 func sanitizeResponsesObject(root map[string]any, fsm *OutputFSM) bool {
 	changed := false

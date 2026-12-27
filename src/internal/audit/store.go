@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS session_states (
     completed_tools_json    TEXT NOT NULL DEFAULT '[]',
     last_completed_server   TEXT NOT NULL DEFAULT '',
     last_completed_tool     TEXT NOT NULL DEFAULT '',
+    principal_tier          TEXT NOT NULL DEFAULT '',
+    caller_role             TEXT NOT NULL DEFAULT '',
+    principal_locked        INTEGER NOT NULL DEFAULT 0,
     state_mask              INTEGER NOT NULL DEFAULT 0,
     updated_at              INTEGER NOT NULL
 );
@@ -278,6 +281,9 @@ func Open(dbPath string) (*Store, error) {
 		{"session_states", "completed_tools_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"session_states", "last_completed_server", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "last_completed_tool", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "principal_tier", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "caller_role", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "principal_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"approvals", "context_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {

@@ -66,6 +66,9 @@ var (
 		"ssh": {}, "kms": {}, "key": {}, "keys": {},
 		"balance": {}, "account": {}, "iban": {}, "transaction": {}, "transactions": {},
 		"payment": {}, "card": {},
+		"employee": {}, "employees": {}, "confidential": {}, "nda": {},
+		"hipaa": {}, "phi": {}, "salary": {}, "salaries": {}, "compensation": {},
+		"bank": {}, "banking": {},
 	}
 
 	untrustedTokens = map[string]struct{}{
@@ -121,10 +124,10 @@ func ClassifyTool(toolName string, tz config.TrustZone) (sources []SourceClass, 
 }
 
 // ClassifyToolDef runs Taintwall's 4-signal monotonic deterministic classifier over:
-//   1) F03 trust_zone floor
-//   2) Name tokens & negation-guarded description phrases (<=512 B)
-//   3) inputSchema property keys/formats (<=64 properties, depth <=1)
-//   4) Escalate-only MCP annotations + metadata-only observe telemetry.
+//  1. F03 trust_zone floor
+//  2. Name tokens & negation-guarded description phrases (<=512 B)
+//  3. inputSchema property keys/formats (<=64 properties, depth <=1)
+//  4. Escalate-only MCP annotations + metadata-only observe telemetry.
 func ClassifyToolDef(def ToolDefinition, tz config.TrustZone, obs ...ObserveSignal) (sources []SourceClass, effectiveSink SinkClass, confidence ClassificationConfidence) {
 	trimmed := strings.TrimSpace(def.Name)
 	tokens := splitIdentifierTokens(trimmed)

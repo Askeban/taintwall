@@ -863,3 +863,47 @@ func (s *Store) LoadKills(ctx context.Context) ([]KilledEntity, error) {
 	}
 	return out, rows.Err()
 }
+
+// SaveSessionPrincipal persists immutable Turn-0 principal_tier, caller_role, and
+// principal_locked to SQLite `session_states` (first-write-wins lock; never overwritten once locked).
+func (s *Store) SaveSessionPrincipal(ctx context.Context, sessionID, tier, role string, locked bool) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	lockInt := 0
+	if locked {
+		lockInt = 1
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, principal_tier, caller_role, principal_locked, state_mask, updated_at
+) VALUES (?, '', ?, ?, ?, 0, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    principal_tier   = CASE WHEN session_states.principal_locked = 0 THEN excluded.principal_tier   ELSE session_states.principal_tier END,
+    caller_role      = CASE WHEN session_states.principal_locked = 0 THEN excluded.caller_role      ELSE session_states.caller_role END,
+    principal_locked = CASE WHEN session_states.principal_locked = 0 THEN excluded.principal_locked ELSE session_states.principal_locked END,
+    updated_at       = excluded.updated_at
+`, sessionID, tier, role, lockInt, time.Now().UnixMilli())
+	return err
+}
+
+// LoadSessionPrincipal restores Turn-0 principal_tier, caller_role, and principal_locked from SQLite `session_states`.
+func (s *Store) LoadSessionPrincipal(ctx context.Context, sessionID string) (tier, role string, locked, found bool, err error) {
+	if s == nil || s.db == nil {
+		return "", "", false, false, nil
+	}
+	var lockInt int
+	err = s.db.QueryRowContext(ctx, `
+SELECT principal_tier, caller_role, principal_locked
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&tier, &role, &lockInt)
+	if err == sql.ErrNoRows {
+		return "", "", false, false, nil
+	}
+	if err != nil {
+		return "", "", false, false, err
+	}
+	return tier, role, lockInt != 0, true, nil
+}

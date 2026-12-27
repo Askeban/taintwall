@@ -15,15 +15,16 @@ import (
 
 // DualEnforceResult captures the outcome of LLM-plane tools[] splicing and 400 guards.
 type DualEnforceResult struct {
-	Body              []byte
-	TotalTools        int
-	StrippedTools     int
-	StubbedTools      int
-	StrippedNames     []string
-	PRR               float64 // stripped / total (0.0..1.0)
-	PRRBps            int     // basis points (0..10000)
-	TriggeredRuleID   string
-	TriggeredLayer    string
+	Body            []byte
+	TotalTools      int
+	StrippedTools   int
+	StubbedTools    int
+	StrippedNames   []string
+	PRR             float64 // stripped / total (0.0..1.0)
+	PRRBps          int     // basis points (0..10000)
+	TriggeredRuleID string
+	TriggeredLayer  string
+	TriggeredRules  []string
 }
 
 // EnforceToolsSplice evaluates each tool in an OpenAI/Anthropic LLM request's
@@ -76,6 +77,7 @@ func EnforceToolsSplice(
 
 	kept := make([]json.RawMessage, 0, len(rawTools))
 	strippedSet := make(map[string]bool)
+	triggeredRuleSet := make(map[string]struct{})
 	callableCount := 0
 
 	var parentAgentID string
@@ -86,6 +88,7 @@ func EnforceToolsSplice(
 	var hasM1Entities, hasM1Phrase bool
 	var taintSources []string
 	var flowGrantCounts map[string]int
+	var principalTier, callerRole string
 	if sess != nil {
 		parentAgentID = sess.ParentAgentID()
 		ancestorAgentIDs = sess.AncestorAgentIDs()
@@ -95,6 +98,7 @@ func EnforceToolsSplice(
 		hasM1Phrase = sess.HasM1PhraseText()
 		taintSources = sess.TaintSources()
 		flowGrantCounts = sess.FlowGrantCountsSnapshot()
+		principalTier, callerRole = sess.PrincipalIdentity()
 	}
 
 	effPreset := cfg.Preset
@@ -119,10 +123,20 @@ func EnforceToolsSplice(
 			var cfgSinks []string
 			if srvCfg, ok := cfg.Upstreams.MCP[bound.ServerName]; ok {
 				if tCfg, hasTool := srvCfg.Tools[bound.ToolName]; hasTool {
-					cfgSinks = tCfg.Sinks
+					cfgSinks = append([]string(nil), tCfg.Sinks...)
 				}
 			}
 			effSink, sinkClasses := registry.ResolveEffectiveSinkCached(reg, bound.ServerName, bound.ToolName, tz, cfgSinks)
+			if ov, hasOv := eng.AgentToolOverride(agentID, bound.ServerName, bound.ToolName); hasOv && len(ov.Sinks) > 0 {
+				if len(sinkClasses) == 0 {
+					sinkClasses = []registry.SinkClass{effSink}
+				}
+				ovSink, ovClasses := registry.ResolveEffectiveSink(bound.ToolName, tz, ov.Sinks)
+				if ovSink > effSink {
+					effSink = ovSink
+				}
+				sinkClasses = append(sinkClasses, ovClasses...)
+			}
 			unpinnedOrDrift, day0Poisoned := reg.ToolLayer0Status(bound.ServerName, bound.ToolName)
 			hasRoutingKey := reg.ToolHasDeclaredRoutingKey(bound.ServerName, bound.ToolName, taint.IsRoutingKey)
 			hasOptRoutingKey := reg.ToolHasOptionalOnlyRoutingKey(bound.ServerName, bound.ToolName, taint.IsRoutingKey)
@@ -133,6 +147,8 @@ func EnforceToolsSplice(
 				EffectiveState:            effectiveState,
 				Preset:                    effPreset,
 				AgentID:                   agentID,
+				PrincipalTier:             principalTier,
+				CallerRole:                callerRole,
 				ParentAgentID:             parentAgentID,
 				AncestorAgentIDs:          ancestorAgentIDs,
 				ParentTainted:             parentTainted,
@@ -188,6 +204,8 @@ func EnforceToolsSplice(
 					EffectiveState:      effectiveState,
 					Preset:              effPreset,
 					AgentID:             checkAgent,
+					PrincipalTier:       principalTier,
+					CallerRole:          callerRole,
 					ParentAgentID:       parentAgentID,
 					AncestorAgentIDs:    ancestorAgentIDs,
 					ParentTainted:       parentTainted,
@@ -201,6 +219,31 @@ func EnforceToolsSplice(
 				})
 				if scopeDec.RuleID == policy.RuleL0AgentScope || scopeDec.RuleID == policy.RuleL0FlowTransition {
 					dec = scopeDec
+				}
+			}
+			// RFC-004 (G3): Unbound native LLM tools (e.g., Bash, WebFetch, curl) have no MCP leg for HITL pause.
+			// When session is Tainted, classify unbound tool names via registry.ClassifyTool and enforce EvalLLM
+			// strictly on destructive / external-egress sinks (preserving benign helper tools like record_fact/think).
+			if !dec.StripTool && effectiveState.IsTainted() && !eng.AgentAllowNativeTool(checkAgent, spec.Name) {
+				_, nativeSink := registry.ClassifyTool(spec.Name, config.TrustZoneInternal)
+				if nativeSink == registry.SinkDestructive || nativeSink == registry.SinkExternalEgress {
+					nativeDec := eng.EvalLLM(policy.EvalInput{
+						SessionState:   effectiveState,
+						EffectiveState: effectiveState,
+						Preset:         effPreset,
+						AgentID:        checkAgent,
+						PrincipalTier:  principalTier,
+						CallerRole:     callerRole,
+						Server:         "",
+						Tool:           spec.Name,
+						TrustZone:      config.TrustZoneInternal,
+						EffectiveSink:  nativeSink,
+						HITLDisabled:   true,
+					})
+					if nativeDec.StripTool || nativeDec.Action == policy.ActionDeny {
+						nativeDec.StripTool = true
+						dec = nativeDec
+					}
 				}
 			}
 			// Unrecognized/unbound LLM tool: strip under Hard Tainted+Sensitive OR under ANY preset on C2_SECRET.
@@ -220,6 +263,14 @@ func EnforceToolsSplice(
 			res.StrippedTools++
 			res.StrippedNames = append(res.StrippedNames, spec.Name)
 			strippedSet[spec.Name] = true
+			rid := dec.RuleID
+			if rid == "" {
+				rid = policy.RuleL1Preset
+			}
+			if _, seen := triggeredRuleSet[rid]; !seen {
+				triggeredRuleSet[rid] = struct{}{}
+				res.TriggeredRules = append(res.TriggeredRules, rid)
+			}
 			if res.TriggeredRuleID == "" || dec.RuleLayer == policy.LayerL0 {
 				res.TriggeredRuleID = dec.RuleID
 				res.TriggeredLayer = dec.RuleLayer

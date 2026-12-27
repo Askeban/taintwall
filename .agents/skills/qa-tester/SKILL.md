@@ -16,7 +16,11 @@ Read the target feature PRD/RFC and recent changes from `software-engineer`. Nev
 
 ## Core Procedure
 1. **End-to-End Integration Flows:**
-   - Test real OpenAI/Anthropic request formats (including SSE streaming & tool calls) + MCP Streamable HTTP / JSON-RPC (`tools/list`, `tools/call`) through the live proxy.
+   - Test real OpenAI/Anthropic request formats (including SSE streaming & tool calls) + MCP Streamable HTTP / JSON-RPC (`tools/list`, `tools/call`) through each live proxy.
+   - Verify **Cross-Product Chained & Parallel E2E** *(only when the corresponding suite integration is implemented and in release scope; not a prerequisite for standalone Taintwall releases)*:
+     - `Agent → Taintwall → Veilgate → MCP` (Streamable HTTP, SSE, inline Stdio + `gw_tok` / OIDC / SPIFFE)
+     - `Agent → Taintwall → LLM Router → LLM` (planned/pending attested `X-Taint-State` propagation, SSE streaming, failover on 429/5xx)
+     - Parallel `Veilgate /internal/events/stream → Taintwall DAG` ingestion.
    - Verify **Observe mode** (logs without blocking) vs. **Enforce mode** (blocks + strips tools cleanly without crashing the client).
 2. **Protocol & Edge-Case Torture Tests:**
    - Split SSE chunks, large tool outputs, unknown JSON fields, upstream 500s/timeouts, concurrent sessions, rapid tool loops.

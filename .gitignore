@@ -21,3 +21,5 @@ __pycache__/
 
 # Private outreach & local GTM tracking
 docs/product/outreach/
+eval/enterprise_fleet/results/
+eval/stealth_suite/results/

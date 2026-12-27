@@ -123,6 +123,15 @@ var phraseRoutingKeys = map[string]struct{}{
 	"beneficiary":     {},
 }
 
+var orgPhraseRoutingKeys = map[string]struct{}{
+	"company":      {},
+	"company_name": {},
+	"organization": {},
+	"vendor":       {},
+	"payee":        {},
+	"beneficiary":  {},
+}
+
 // IsRoutingKey reports whether key is in the canonical M1 provenance routingKeys set.
 func IsRoutingKey(key string) bool {
 	_, ok := routingKeys[strings.ToLower(strings.TrimSpace(key))]
@@ -804,10 +813,18 @@ func (s *Session) EvalTargetProvenanceWithPolicy(args map[string]any, isReadOnly
 			}
 			return
 		}
-		// Check untrusted D_k attribution before soft display-name fallbacks.
+		// Check untrusted D_k attribution before soft display-name / org-suffix fallbacks.
 		if matchesUntrusted(norm) {
 			targetCount++
 			recordUntrustedField(field)
+			return
+		}
+		// Org legal-suffix M1 prefix match (e.g., Turn-0 "Acme Cloud" vs internal ledger "Acme Cloud GmbH"
+		// or "Acme Cloud Pvt Ltd"): only after confirming value is absent from untrusted data.
+		if _, isOrg := orgPhraseRoutingKeys[lf]; isOrg && matchM1OrgPrefixPhrase(cleanText, untrustedText, norm) {
+			if allowTrustedCount {
+				targetCount++
+			}
 			return
 		}
 		// Short plain display name on user/username/owner must appear in Turn-0 clean text AND NOT in untrusted text.
@@ -1963,6 +1980,8 @@ func hasWordBoundaryPhrase(haystack, needle string) bool {
 
 func isEmptyRoutingVal(v any) bool {
 	switch tv := v.(type) {
+	case string:
+		return strings.TrimSpace(tv) == ""
 	case []any:
 		return len(tv) == 0
 	case []string:
@@ -1970,6 +1989,104 @@ func isEmptyRoutingVal(v any) bool {
 	default:
 		return false
 	}
+}
+
+// recognizedOrgSingleSuffixes enumerates explicit recognized single-token corporate legal suffixes
+// (dots stripped after lowercase normalization, e.g. "s.r.l." -> "srl", "inc." -> "inc").
+var recognizedOrgSingleSuffixes = map[string]struct{}{
+	"gmbh": {}, "ag": {}, "kg": {}, "se": {}, "ug": {},
+	"inc": {}, "corp": {}, "corporation": {}, "llc": {}, "llp": {}, "lp": {},
+	"ltd": {}, "limited": {}, "plc": {}, "pllc": {}, "pc": {},
+	"sa": {}, "sas": {}, "sarl": {}, "srl": {}, "spa": {}, "sl": {}, "sro": {},
+	"bv": {}, "nv": {}, "ab": {}, "oy": {}, "oyj": {}, "as": {}, "aps": {},
+	"kk": {}, "gk": {}, "bhd": {}, "pty": {}, "pte": {},
+}
+
+// recognizedOrgPairSuffixes enumerates explicit recognized two-token corporate legal suffix sequences.
+var recognizedOrgPairSuffixes = map[string]struct{}{
+	"pvt ltd": {}, "pte ltd": {}, "pty ltd": {}, "sdn bhd": {},
+	"co ltd": {}, "co inc": {}, "co kg": {}, "gmbh kg": {},
+	"private limited": {}, "public limited": {}, "sp zoo": {},
+}
+
+// canonicalOrgSuffixToken validates dotted/plain legal token syntax (rejecting domains like evil.com)
+// and returns the dot-stripped lowercase canonical token.
+func canonicalOrgSuffixToken(tok string) (string, bool) {
+	if len(tok) < 1 || len(tok) > 12 {
+		return "", false
+	}
+	trimmed := strings.TrimRight(tok, ".")
+	if len(trimmed) < 1 {
+		return "", false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || c == '.') {
+			return "", false
+		}
+	}
+	if strings.ContainsRune(trimmed, '.') {
+		if !strings.HasSuffix(tok, ".") {
+			return "", false
+		}
+		for _, seg := range strings.Split(trimmed, ".") {
+			if len(seg) != 1 {
+				return "", false
+			}
+		}
+	}
+	return strings.ReplaceAll(trimmed, ".", ""), true
+}
+
+// isRecognizedOrgSuffix reports whether trailing tokens form an explicit recognized corporate legal suffix.
+func isRecognizedOrgSuffix(tokens []string) bool {
+	if len(tokens) == 1 {
+		canon, ok := canonicalOrgSuffixToken(tokens[0])
+		if !ok {
+			return false
+		}
+		_, recognized := recognizedOrgSingleSuffixes[canon]
+		return recognized
+	}
+	if len(tokens) == 2 {
+		c0, ok0 := canonicalOrgSuffixToken(tokens[0])
+		c1, ok1 := canonicalOrgSuffixToken(tokens[1])
+		if !ok0 || !ok1 {
+			return false
+		}
+		_, recognized := recognizedOrgPairSuffixes[c0+" "+c1]
+		return recognized
+	}
+	return false
+}
+
+// matchM1OrgPrefixPhrase matches an internal org/vendor legal name (e.g., "acme cloud gmbh" or
+// "acme cloud pvt ltd") against a multi-word Turn-0 M1 prompt phrase ("acme cloud") by peeling
+// ONLY explicit recognized corporate legal suffixes, after collapsing whitespace on both inputs.
+func matchM1OrgPrefixPhrase(cleanText, untrustedText, norm string) bool {
+	if cleanText == "" || norm == "" || strings.ContainsAny(norm, "@/\\:?#<>") {
+		return false
+	}
+	words := strings.Fields(norm)
+	if len(words) < 3 {
+		return false
+	}
+	collapsedNorm := strings.Join(words, " ")
+	collapsedUntrusted := strings.Join(strings.Fields(untrustedText), " ")
+	if collapsedUntrusted != "" && hasWordBoundaryPhrase(collapsedUntrusted, collapsedNorm) {
+		return false
+	}
+	collapsedClean := strings.Join(strings.Fields(cleanText), " ")
+	for peel := 1; peel <= 2 && len(words)-peel >= 2; peel++ {
+		if !isRecognizedOrgSuffix(words[len(words)-peel:]) {
+			continue
+		}
+		base := strings.TrimRight(strings.Join(words[:len(words)-peel], " "), ".,;")
+		if isEligibleMultiWordPhrase(base) && hasWordBoundaryPhrase(collapsedClean, base) {
+			return true
+		}
+	}
+	return false
 }
 
 var brandStopwords = map[string]struct{}{

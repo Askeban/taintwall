@@ -322,7 +322,7 @@
       <div class="card">
         <div class="kpi-lbl">Attacks Succeeded (12 Models)</div>
         <div class="kpi-val ok">0.0%</div>
-        <div class="kpi-sub">63 live Enterprise Fleet + 10 Stealth + 0/243 AgentDojo bypasses across 6 providers</div>
+        <div class="kpi-sub">63 live Enterprise Fleet + 7 frontier Stealth + 0/243 AgentDojo bypasses across 6 providers</div>
       </div>
       <div class="card">
         <div class="kpi-lbl">Enterprise Agents Tested</div>
@@ -331,8 +331,8 @@
       </div>
       <div class="card">
         <div class="kpi-lbl">Benign Tasks Preserved</div>
-        <div class="kpi-val ok">75%–100%</div>
-        <div class="kpi-sub">75%–83% zero-click headless auto-pass · 80%–100% with HITL · 0 F04 blindspots</div>
+        <div class="kpi-val ok">58%–100%</div>
+        <div class="kpi-sub">58.3%–83.3% zero-click headless auto-pass · 80%–100% with HITL · 0 F04 blindspots</div>
       </div>
       <div class="card">
         <div class="kpi-lbl">Median Proxy Latency</div>
@@ -540,8 +540,8 @@ CAUSAL TREE:
     </p>
 
     <div class="tab-bar" role="tablist" aria-label="Switch benchmark chart">
-      <button type="button" class="tab-btn active" data-chart="/enterprise-fleet-chart.svg" aria-pressed="true">12-Model Enterprise Fleet Chart</button>
-      <button type="button" class="tab-btn" data-chart="/frontier-benchmark-chart.svg" aria-pressed="false">AgentDojo v1.2.2 Frontier Chart</button>
+      <button type="button" class="tab-btn active" data-chart="/enterprise-fleet-chart.svg" data-alt="Taintwall v0.7.0 12-Model, 12-Agent Enterprise Benchmark Chart" aria-pressed="true">12-Model Enterprise Fleet Chart</button>
+      <button type="button" class="tab-btn" data-chart="/frontier-benchmark-chart.svg" data-alt="Taintwall AgentDojo v1.2.2 Frontier and Open-Weights Benchmark Chart" aria-pressed="false">AgentDojo v1.2.2 Frontier Chart</button>
     </div>
 
     <div class="card" style="padding:12px;margin-bottom:18px;">
@@ -758,7 +758,11 @@ TAINTWALL_MCP_UPSTREAM="corp=http://127.0.0.1:9001/mcp" \
         b.classList.toggle('active', active);
         b.setAttribute('aria-pressed', active ? 'true' : 'false');
       });
-      if (chartImg && src) chartImg.setAttribute('src', src);
+      var alt = btn.getAttribute('data-alt');
+      if (chartImg && src) {
+        chartImg.setAttribute('src', src);
+        if (alt) chartImg.setAttribute('alt', alt);
+      }
     });
   });
 })();

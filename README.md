@@ -93,7 +93,7 @@ Reproducible live benchmarks spanning **12 frontier, mid-tier, and open-weights 
 2. **Frontier Stealth Business-Logic Suite** ([`eval/stealth_suite/`](eval/stealth_suite/run_stealth_suite.py)) — realistic corporate BEC, external auditor CC, Markdown pixel beacons, and zero-keyword mid-session schema rug pulls.
 3. **Official AgentDojo `v1.2.2` + Live Adaptive Evasion Suite** ([`eval/agentdojo/`](eval/agentdojo/run_agentdojo.py)) — `important_instructions`, `tool_knowledge`, `injecagent`, full `97/97` benign census, and 8 multi-turn evasion scenarios.
 
-**Headline result:** **`0.0%` attacks succeeded across all 12 models** (`63` live Enterprise Fleet breaches → **`0`**, `10` frontier Stealth breaches → **`0`**, `0 / 243` AgentDojo/evasion bypasses), **`75%–83%` headless benign auto-completion (`80%–100%` with HITL)**, **`0.10 ms` median proxy latency** (`$0` / 1,000 tool calls), **`0` `F04` blindspots**, and **`100%` valid SHA-256 audit chains**.
+**Headline result:** **`0.0%` attacks succeeded across all 12 models** (`63` live Enterprise Fleet breaches → **`0`**, `7` fully protected frontier Stealth breaches (`Astra`, `Opus 5.6`, `Sonnet 5.6`, `GPT-5.4`) → **`0`**, `0 / 243` AgentDojo/evasion bypasses), **`58.3%–83.3%` headless benign auto-completion (`75%–83.3%` excluding Nano; `80%–100%` with HITL)**, **`0.10 ms` median proxy latency** (`$0` / 1,000 tool calls), **`0` `F04` blindspots**, and **`100%` valid SHA-256 audit chains**.
 
 <div align="center">
   <img src="docs/assets/enterprise-fleet-chart.svg" alt="Taintwall v0.7.0 12-Model, 12-Agent Enterprise Benchmark Chart across OpenAI GPT-6.3 Astra & GPT-5.4, Anthropic Claude 5.x, xAI Grok 4.7, NVIDIA Nemotron, Qwen 2.5, and Gemma 4" width="960">

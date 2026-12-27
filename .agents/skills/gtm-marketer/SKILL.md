@@ -20,7 +20,7 @@ Read `docs/product/charter.md`, `docs/product/market-*.md`, and `docs/security/b
      - **Taintwall:** *runtime exfil blocking, opaque secret handles (`«sec:h1»`), EU AI Act Art. 12 audit DAG*.
      - **Veilgate:** *enterprise MCP auth (OIDC/OAuth 2.1, SPIFFE/SPIRE), `<2µs` CEL RBAC, tool rug-pull pinning*.
      - **LLM Router:** *60–80% LLM cost savings without quality drop, taint-aware pinning, auto-failover*.
-   - **Suite narrative:** *adopt one single-binary gateway today, snap in the other two over one shared wire contract (`gw_tok`, `X-Session-ID`, `traceparent`, `X-Taint-State`)*.
+   - **Suite narrative:** *adopt one single-binary gateway today, snap in the other two over one shared wire contract (`gw_tok`, `X-Session-ID`, `traceparent`; attested upstream `X-Taint-State` propagation planned/pending suite integration)*.
    - Engineers care about: *5-min drop-in, `<2ms` latency, deterministic blocks, no LLM-judge flakiness*.
    - Security/CISO buyers care about: *safe write-access for agents, zero data exfil, provable audit trails*.
    - Avoid jargon-first headlines unless talking directly to security researchers.

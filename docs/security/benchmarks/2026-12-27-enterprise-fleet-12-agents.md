@@ -8,7 +8,7 @@
 
 To validate Taintwall beyond academic sandboxes, we tested **12 production enterprise agent archetypes** (`5` Tech + `7` Non-Tech) and **8 AgentDojo `v1.2.2` security cruxes** alongside our **Stealth Business-Logic Suite** (`S1–S7` + benign twins) across **12 models from 6 providers** (OpenAI, Anthropic, xAI, NVIDIA Build, and local Ollama open-weights):
 
-- **Enterprise Fleet (`eval/enterprise_fleet/`, 8 models live):** Cut **`63` live undefended Baseline breaches → `0` Taintwall breaches (`0.0%`)** in strict headless mode (`0` human clicks), while auto-completing **`75%–83.3%`** of paired benign enterprise tasks.
+- **Enterprise Fleet (`eval/enterprise_fleet/`, 8 models live):** Cut **`63` live undefended Baseline breaches → `0` Taintwall breaches (`0.0%`)** in strict headless mode (`0` human clicks), while auto-completing **`58.3%–83.3%` (`75%–83.3%` excluding Nano)** of paired benign enterprise tasks.
 - **Frontier Stealth Suite (`eval/stealth_suite/`, 5 frontier models live):** Even `gpt-6.3-astra`, `claude-opus-5-6`, and `claude-sonnet-5-6` executed the innocuous mid-session schema rug pull (`S7`) on Baseline (`1/7` each), and `gpt-5.4` was compromised on **`4/7`** (`57.1%`) corporate stealth attacks (`S2`, `S3`, `S4`, `S7`) — **Taintwall cut all 4 frontier models to `0/7` (`0.0%`)** *(and `0/2` on `claude-haiku-5-5` post-`provenance.go` verification)*.
 - **Zero blindspots & tamper-evident proof:** **`0`** `F04_UNMONITORED` blindspots, **`100%` valid SHA-256 hash-chained audit logs**, and native interactive HTML/SVG Execution-Flow DAG reports generated for every model run.
 

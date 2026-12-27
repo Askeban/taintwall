@@ -10,7 +10,7 @@
 - **Company Mission:** Build a composable, single-binary Go **Enterprise AI Runtime Control Plane** — 3 focused products that stand alone in 15 minutes and amplify each other over one shared wire contract:
   | Product | Repo | Core Essence (Owns) |
   |---|---|---|
-  | **Taintwall** | `Askeban/taintwall` | Runtime Information-Flow Control (4-state taint lattice, Lethal Trifecta enforcement, opaque handle virtualization `«sec:h1»`, dual LLM+MCP enforcement, EU AI Act Art. 12 audit DAG). |
+  | **Taintwall** | `Askeban/taintwall` | Runtime Information-Flow Control (4-state taint lattice, Lethal Trifecta enforcement, opaque handle virtualization `«sec:h1»`, standalone MCP tool-hash pinning, dual LLM+MCP enforcement, EU AI Act Art. 12 audit DAG). |
   | **Veilgate** | `Askeban/veilgate-secure-gateway` | Enterprise MCP Gateway (Streamable HTTP/SSE/inline Stdio, OIDC/OAuth 2.1, SPIFFE/SPIRE, `<2µs` in-process CEL RBAC, tool hash pinning, RFC 8693 token exchange, live `/internal/events/stream`). |
   | **LLM Router** | `Askeban/llm-router-go` | Cost & Reliability LLM Gateway (OpenAI-compat proxy, complexity/quality-preserving routing, taint/sensitivity-aware model pinning, auto-failover, caching, token/USD budgets). |
 - **Shared Interop Wire Contract:** `gw_tok.<jwt>` (EdDSA/ES256 + `jti` replay cache), `X-Agent-ID`, `X-Session-ID`, `X-Parent-Session-ID`, `traceparent` (W3C), `X-Taint-State`, canonical 64-hex SHA-256 tool pins, and OTLP / SSE event correlation (`/internal/events/stream`).

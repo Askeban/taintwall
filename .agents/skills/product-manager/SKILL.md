@@ -21,7 +21,7 @@ Read `docs/product/charter.md` and relevant files in `docs/product/` and `docs/r
    - What breaks today that makes them pay *now* (not "nice to have")?
    - What is the **5-minute onboarding hook**?
 2. **Enforce Product Boundaries:**
-   - Assign every feature to *exactly one* product: IFC/taint/handles → **Taintwall**; MCP auth/RBAC/transports/pinning → **Veilgate**; LLM cost/routing/failover/caching → **LLM Router**.
+   - Assign every feature to *exactly one* product: IFC/taint/handles + standalone tool-hash pinning → **Taintwall**; enterprise MCP auth/OIDC/SPIFFE/CEL RBAC/transports & shared perimeter pinning → **Veilgate**; LLM cost/routing/failover/caching → **LLM Router**.
    - Preserve each product's standalone 15-minute wedge; never turn one binary into a bloated monolith.
 3. **Enforce 1-Person Scope Discipline:**
    - Separate **Must-Have v1** vs. **Explicitly Out of Scope**.

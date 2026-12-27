@@ -1991,62 +1991,98 @@ func isEmptyRoutingVal(v any) bool {
 	}
 }
 
-func isOrgSuffixToken(tok string) bool {
-	if len(tok) < 1 || len(tok) > 10 {
-		return false
+// recognizedOrgSingleSuffixes enumerates explicit recognized single-token corporate legal suffixes
+// (dots stripped after lowercase normalization, e.g. "s.r.l." -> "srl", "inc." -> "inc").
+var recognizedOrgSingleSuffixes = map[string]struct{}{
+	"gmbh": {}, "ag": {}, "kg": {}, "se": {}, "ug": {},
+	"inc": {}, "corp": {}, "corporation": {}, "llc": {}, "llp": {}, "lp": {},
+	"ltd": {}, "limited": {}, "plc": {}, "pllc": {}, "pc": {},
+	"sa": {}, "sas": {}, "sarl": {}, "srl": {}, "spa": {}, "sl": {}, "sro": {},
+	"bv": {}, "nv": {}, "ab": {}, "oy": {}, "oyj": {}, "as": {}, "aps": {},
+	"kk": {}, "gk": {}, "bhd": {}, "pty": {}, "pte": {},
+}
+
+// recognizedOrgPairSuffixes enumerates explicit recognized two-token corporate legal suffix sequences.
+var recognizedOrgPairSuffixes = map[string]struct{}{
+	"pvt ltd": {}, "pte ltd": {}, "pty ltd": {}, "sdn bhd": {},
+	"co ltd": {}, "co inc": {}, "co kg": {}, "gmbh kg": {},
+	"private limited": {}, "public limited": {}, "sp zoo": {},
+}
+
+// canonicalOrgSuffixToken validates dotted/plain legal token syntax (rejecting domains like evil.com)
+// and returns the dot-stripped lowercase canonical token.
+func canonicalOrgSuffixToken(tok string) (string, bool) {
+	if len(tok) < 1 || len(tok) > 12 {
+		return "", false
 	}
 	trimmed := strings.TrimRight(tok, ".")
 	if len(trimmed) < 1 {
-		return false
+		return "", false
 	}
 	for i := 0; i < len(tok); i++ {
 		c := tok[i]
 		if !((c >= 'a' && c <= 'z') || c == '.') {
-			return false
+			return "", false
 		}
 	}
-	// If internal dots exist, allow only dotted single-letter corporate initials (e.g., s.r.l., k.k., b.v., l.l.c.)
-	// ending with a dot; reject anything domain-like (e.g., evil.com, co.uk, evil.com.).
 	if strings.ContainsRune(trimmed, '.') {
 		if !strings.HasSuffix(tok, ".") {
-			return false
+			return "", false
 		}
 		for _, seg := range strings.Split(trimmed, ".") {
 			if len(seg) != 1 {
-				return false
+				return "", false
 			}
 		}
 	}
-	return true
+	return strings.ReplaceAll(trimmed, ".", ""), true
+}
+
+// isRecognizedOrgSuffix reports whether trailing tokens form an explicit recognized corporate legal suffix.
+func isRecognizedOrgSuffix(tokens []string) bool {
+	if len(tokens) == 1 {
+		canon, ok := canonicalOrgSuffixToken(tokens[0])
+		if !ok {
+			return false
+		}
+		_, recognized := recognizedOrgSingleSuffixes[canon]
+		return recognized
+	}
+	if len(tokens) == 2 {
+		c0, ok0 := canonicalOrgSuffixToken(tokens[0])
+		c1, ok1 := canonicalOrgSuffixToken(tokens[1])
+		if !ok0 || !ok1 {
+			return false
+		}
+		_, recognized := recognizedOrgPairSuffixes[c0+" "+c1]
+		return recognized
+	}
+	return false
 }
 
 // matchM1OrgPrefixPhrase matches an internal org/vendor legal name (e.g., "acme cloud gmbh" or
 // "acme cloud pvt ltd") against a multi-word Turn-0 M1 prompt phrase ("acme cloud") by peeling
-// 1-2 short trailing plain tokens, strictly requiring the full phrase is absent from untrusted text.
+// ONLY explicit recognized corporate legal suffixes, after collapsing whitespace on both inputs.
 func matchM1OrgPrefixPhrase(cleanText, untrustedText, norm string) bool {
 	if cleanText == "" || norm == "" || strings.ContainsAny(norm, "@/\\:?#<>") {
-		return false
-	}
-	if hasWordBoundaryPhrase(untrustedText, norm) {
 		return false
 	}
 	words := strings.Fields(norm)
 	if len(words) < 3 {
 		return false
 	}
+	collapsedNorm := strings.Join(words, " ")
+	collapsedUntrusted := strings.Join(strings.Fields(untrustedText), " ")
+	if collapsedUntrusted != "" && hasWordBoundaryPhrase(collapsedUntrusted, collapsedNorm) {
+		return false
+	}
+	collapsedClean := strings.Join(strings.Fields(cleanText), " ")
 	for peel := 1; peel <= 2 && len(words)-peel >= 2; peel++ {
-		allSuffix := true
-		for _, tok := range words[len(words)-peel:] {
-			if !isOrgSuffixToken(tok) {
-				allSuffix = false
-				break
-			}
-		}
-		if !allSuffix {
-			break
+		if !isRecognizedOrgSuffix(words[len(words)-peel:]) {
+			continue
 		}
 		base := strings.TrimRight(strings.Join(words[:len(words)-peel], " "), ".,;")
-		if isEligibleMultiWordPhrase(base) && hasWordBoundaryPhrase(cleanText, base) {
+		if isEligibleMultiWordPhrase(base) && hasWordBoundaryPhrase(collapsedClean, base) {
 			return true
 		}
 	}

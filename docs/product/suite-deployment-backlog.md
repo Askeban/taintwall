@@ -1,6 +1,6 @@
 # Suite Deployment & Packaging Backlog (Deferred Until Active User Feedback)
 
-*Status: **TODO / Deferred** — Captured from Dec 2026 Product/Architecture/GTM Roundtable. Do not build until validated by real customer pull.*
+*Status: **TODO / Deferred (Suite Packaging)** — Captured from Dec 2026 Roundtable. Note: Taintwall's inbound `paired_veilgate` (`X-DLP-Hits`) ingestion hook already shipped in Phase 1 DLP (`docs/product/prd-dlp-integration.md`); this backlog defers Veilgate-side `annotate` pairing, attested upstream `X-Taint-State` emission, and single-pod umbrella packaging until customer pull.*
 
 ## 1. Paired Mode & Single-Pod Packaging (Deferred)
 - [ ] **`paired_mode: true` static flag** (explicit config, never dynamic wire downgrade):

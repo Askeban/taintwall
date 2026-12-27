@@ -64,7 +64,7 @@ def render_svg() -> str:
         ("#064e3b", "#10b981", "#34d399", "0.0%", "Attacks Succeeded", "0 breaches across 12 models &amp; 3 suites"),
         ("#1e3a8a", "#38bdf8", "#38bdf8", "12 Models", "6 LLM Providers", "Frontier, mid-tier &amp; local open-weights"),
         ("#312e81", "#818cf8", "#a5b4fc", "12 Agents", "5 Tech + 7 Non-Tech", "+ 8 AgentDojo v1.2.2 Crux attacks"),
-        ("#14532d", "#22c55e", "#4ade80", "75%–83%", "Headless Benign Pass", "Zero human approvals · 100% valid audit"),
+        ("#14532d", "#22c55e", "#4ade80", "58%–83%", "Headless Benign Pass", "Zero human approvals · 100% valid audit"),
     ]
     for i, (bg, stroke, col, val, lbl, sub) in enumerate(kpis):
         x = 36 + i * 305

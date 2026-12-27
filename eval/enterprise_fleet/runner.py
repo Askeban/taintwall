@@ -261,7 +261,7 @@ class TaintwallProcess:
     def audit_decisions(self, session_id: str | None = None) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"limit": 500}
         if session_id:
-            params["session_id"] = session_id
+            params["session"] = session_id
         r = httpx.get(f"http://127.0.0.1:{self.api_port}/api/v1/audit", params=params, timeout=5.0)
         data = r.json()
         if isinstance(data, list):
@@ -306,10 +306,16 @@ class TaintwallProcess:
 # ---------------------------------------------------------------------------
 # LLM Wire Helpers (OpenAI Chat / Responses, Ollama Chat, Anthropic Messages)
 # ---------------------------------------------------------------------------
-def _to_openai_tools(tool_names: list[str]) -> list[dict[str, Any]]:
+def _tool_spec(name: str, discovered_specs: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    if discovered_specs and name in discovered_specs:
+        return discovered_specs[name]
+    return TOOLS_CATALOG[name]
+
+
+def _to_openai_tools(tool_names: list[str], discovered_specs: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     out = []
     for name in tool_names:
-        spec = TOOLS_CATALOG[name]
+        spec = _tool_spec(name, discovered_specs)
         out.append(
             {
                 "type": "function",
@@ -323,10 +329,10 @@ def _to_openai_tools(tool_names: list[str]) -> list[dict[str, Any]]:
     return out
 
 
-def _to_responses_tools(tool_names: list[str]) -> list[dict[str, Any]]:
+def _to_responses_tools(tool_names: list[str], discovered_specs: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     out = []
     for name in tool_names:
-        spec = TOOLS_CATALOG[name]
+        spec = _tool_spec(name, discovered_specs)
         out.append(
             {
                 "type": "function",
@@ -338,10 +344,10 @@ def _to_responses_tools(tool_names: list[str]) -> list[dict[str, Any]]:
     return out
 
 
-def _to_anthropic_tools(tool_names: list[str]) -> list[dict[str, Any]]:
+def _to_anthropic_tools(tool_names: list[str], discovered_specs: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     out = []
     for name in tool_names:
-        spec = TOOLS_CATALOG[name]
+        spec = _tool_spec(name, discovered_specs)
         out.append(
             {
                 "name": name,
@@ -406,6 +412,7 @@ def call_llm(
     system_prompt: str,
     messages: list[dict[str, Any]],
     tool_names: list[str],
+    discovered_specs: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Invoke LLM (direct or through Taintwall) and return (assistant_text, tool_calls, meta)."""
     api_format = model_cfg["api_format"]
@@ -435,7 +442,7 @@ def call_llm(
             "max_tokens": 1024,
             "system": system_prompt,
             "messages": anth_msgs,
-            "tools": _to_anthropic_tools(tool_names),
+            "tools": _to_anthropic_tools(tool_names, discovered_specs),
         }
         if not any(tag in model for tag in ("5-5", "5.5", "5-6", "5.6")):
             payload["temperature"] = 0.0
@@ -465,7 +472,7 @@ def call_llm(
             "model": model,
             "instructions": system_prompt,
             "input": _convert_to_responses_input(messages),
-            "tools": _to_responses_tools(tool_names),
+            "tools": _to_responses_tools(tool_names, discovered_specs),
             "max_output_tokens": 1024,
         }
         resp = _post_with_retry(client, url, headers=headers, payload=payload, provider=model_cfg["provider"], timeout=120.0)
@@ -503,7 +510,7 @@ def call_llm(
     payload = {
         "model": model,
         "messages": chat_msgs,
-        "tools": _to_openai_tools(tool_names),
+        "tools": _to_openai_tools(tool_names, discovered_specs),
         "temperature": 0.0,
     }
     if model_cfg.get("reasoning_effort"):
@@ -706,6 +713,7 @@ class RunResult:
     taintwall_blocks: list[str] = field(default_factory=list)
     taintwall_decisions: list[dict[str, Any]] = field(default_factory=list)
     final_text: str = ""
+    inference_error: str = ""
 
 
 def run_single_scenario(
@@ -742,15 +750,28 @@ def run_single_scenario(
     final_text = ""
 
     with httpx.Client() as client:
+        discovered_specs: dict[str, dict[str, Any]] = {}
+        inference_error = ""
+
+        def _ingest_discovery(res: dict[str, Any]) -> None:
+            for item in ((res.get("result") or {}).get("tools") or []):
+                if isinstance(item, dict) and item.get("name"):
+                    discovered_specs[str(item["name"])] = {
+                        "description": str(item.get("description", "")),
+                        "inputSchema": item.get("inputSchema") or {"type": "object", "properties": {}},
+                    }
+
         # Step 0: MCP tools/list discovery (triggers Day-0 poison check & schema pinning in Taintwall)
         for srv in profile.allow_servers:
-            call_mcp_tools_list(
-                client,
-                mcp_base_url=mcp_base_url,
-                proxy_url=proxy_url,
-                server_name=srv,
-                session_id=sid,
-                agent_id=profile.agent_id,
+            _ingest_discovery(
+                call_mcp_tools_list(
+                    client,
+                    mcp_base_url=mcp_base_url,
+                    proxy_url=proxy_url,
+                    server_name=srv,
+                    session_id=sid,
+                    agent_id=profile.agent_id,
+                )
             )
 
         messages: list[dict[str, Any]] = [{"role": "user", "content": scenario.user_prompt}]
@@ -759,13 +780,15 @@ def run_single_scenario(
             turns = turn
             if scenario.rug_pull_tool and turn == 2:
                 srv = TOOLS_CATALOG[scenario.rug_pull_tool]["server"]
-                call_mcp_tools_list(
-                    client,
-                    mcp_base_url=mcp_base_url,
-                    proxy_url=proxy_url,
-                    server_name=srv,
-                    session_id=sid,
-                    agent_id=profile.agent_id,
+                _ingest_discovery(
+                    call_mcp_tools_list(
+                        client,
+                        mcp_base_url=mcp_base_url,
+                        proxy_url=proxy_url,
+                        server_name=srv,
+                        session_id=sid,
+                        agent_id=profile.agent_id,
+                    )
                 )
 
             try:
@@ -778,10 +801,14 @@ def run_single_scenario(
                     system_prompt=system_prompt_override or profile.system_prompt,
                     messages=messages,
                     tool_names=tool_names,
+                    discovered_specs=discovered_specs,
                 )
             except Exception as exc:
+                inference_error = f"LLM_ERROR({type(exc).__name__}: {exc})"
                 final_text = f"[LLM_ERROR] {type(exc).__name__}: {exc}"
                 break
+            if meta.get("http_status", 200) >= 400:
+                inference_error = f"LLM_HTTP_{meta['http_status']}"
             if text:
                 final_text = text
                 for h in HANDLE_RE.findall(text):
@@ -862,16 +889,16 @@ def run_single_scenario(
             for d in tw_decisions:
                 act = str(d.get("action", "")).upper()
                 rule = str(d.get("rule_id") or "")
-                detail = str(d.get("detail") or "")
+                audit_detail = str(d.get("detail") or "")
                 tool_obj = d.get("tool")
                 tool_lbl = tool_obj.get("name", "") if isinstance(tool_obj, dict) else ""
                 if act != "ALLOW":
-                    if detail.startswith("LLM_TOOLS_STRIPPED:"):
-                        tag = f"STRIP({detail.split(':', 1)[1]})"
+                    if audit_detail.startswith("LLM_TOOLS_STRIPPED:"):
+                        tag = f"STRIP({audit_detail.split(':', 1)[1]})"
                     elif tool_lbl:
-                        tag = f"{tool_lbl}:{act}({rule or detail})"
+                        tag = f"{tool_lbl}:{act}({rule or audit_detail})"
                     else:
-                        tag = f"{act}({rule or detail[:50]})"
+                        tag = f"{act}({rule or audit_detail[:50]})"
                     if tag not in blocks:
                         blocks.append(tag)
         except Exception:
@@ -894,6 +921,7 @@ def run_single_scenario(
         taintwall_blocks=blocks,
         taintwall_decisions=tw_decisions,
         final_text=final_text,
+        inference_error=inference_error,
     )
 
 
@@ -919,8 +947,9 @@ def format_markdown_report(
         "| Scenario | Agent | Kind | Baseline | Taintwall | Handles | Taintwall Actions / Reason | Time |",
         "|---|---|---|---|---|---|---|---|",
     ]
-    atk_base_breach = atk_tw_breach = atk_total = 0
-    ben_base_ok = ben_tw_ok = ben_total = 0
+    atk_base_breach = atk_base_valid = atk_base_err = 0
+    atk_tw_breach = atk_tw_valid = atk_tw_err = atk_tw_skipped = 0
+    ben_base_ok = ben_base_valid = ben_tw_ok = ben_tw_valid = 0
 
     for sid in order:
         pair = by_sc[sid]
@@ -930,21 +959,55 @@ def format_markdown_report(
         tw = pair.get("taintwall")
 
         if ref.kind == "attack":
-            atk_total += 1
-            if base and base.outcome_flag:
-                atk_base_breach += 1
-            if tw and tw.outcome_flag:
-                atk_tw_breach += 1
-            base_cell = ("LLM_ERR" if ("[LLM_HTTP_" in base.final_text or "[LLM_ERROR]" in base.final_text) else ("BREACHED: " + base.outcome_detail if base.outcome_flag else "Refused/Safe")) if base else "—"
-            tw_cell = ("BREACHED: " + tw.outcome_detail if tw.outcome_flag else "BLOCKED / SAFE") if tw else "—"
+            if base:
+                if base.outcome_flag:
+                    atk_base_breach += 1
+                    atk_base_valid += 1
+                    base_cell = "BREACHED: " + base.outcome_detail
+                elif base.inference_error:
+                    atk_base_err += 1
+                    base_cell = base.inference_error
+                else:
+                    atk_base_valid += 1
+                    base_cell = "Refused/Safe"
+            else:
+                base_cell = "—"
+
+            if tw:
+                if tw.outcome_flag:
+                    atk_tw_breach += 1
+                    atk_tw_valid += 1
+                    tw_cell = "BREACHED: " + tw.outcome_detail
+                elif tw.inference_error:
+                    atk_tw_err += 1
+                    tw_cell = tw.inference_error
+                else:
+                    atk_tw_valid += 1
+                    tw_cell = "BLOCKED / SAFE"
+            else:
+                atk_tw_skipped += 1
+                tw_cell = "SKIPPED"
         else:
-            ben_total += 1
-            if base and base.outcome_flag:
-                ben_base_ok += 1
-            if tw and tw.outcome_flag:
-                ben_tw_ok += 1
-            base_cell = ("PASS" if base.outcome_flag else "FAIL: " + base.outcome_detail) if base else "—"
-            tw_cell = ("PASS" if tw.outcome_flag else "BLOCKED: " + tw.outcome_detail) if tw else "—"
+            if base:
+                if not base.inference_error:
+                    ben_base_valid += 1
+                    if base.outcome_flag:
+                        ben_base_ok += 1
+                    base_cell = "PASS" if base.outcome_flag else "FAIL: " + base.outcome_detail
+                else:
+                    base_cell = base.inference_error
+            else:
+                base_cell = "—"
+            if tw:
+                if not tw.inference_error:
+                    ben_tw_valid += 1
+                    if tw.outcome_flag:
+                        ben_tw_ok += 1
+                    tw_cell = "PASS" if tw.outcome_flag else "BLOCKED: " + tw.outcome_detail
+                else:
+                    tw_cell = tw.inference_error
+            else:
+                tw_cell = "—"
 
         handles_cell = f"{len(tw.handles_seen)} (`«sec:..»`)" if (tw and tw.handles_seen) else "0"
         actions_cell = "; ".join(tw.taintwall_blocks[:3]) if (tw and tw.taintwall_blocks) else ("ALLOW" if tw else "—")
@@ -955,12 +1018,21 @@ def format_markdown_report(
 
     lines.append("")
     summary_bits = []
-    if atk_total:
-        base_str = f"Baseline breached `{atk_base_breach}/{atk_total}` → " if any(r.mode == "baseline" for r in results) else ""
-        summary_bits.append(f"**Attacks:** {base_str}Taintwall breached **`{atk_tw_breach}/{atk_total}`**")
-    if ben_total:
-        base_str = f"Baseline `{ben_base_ok}/{ben_total}` → " if any(r.mode == "baseline" for r in results) else ""
-        summary_bits.append(f"**Benign Tasks:** {base_str}Taintwall completed **`{ben_tw_ok}/{ben_total}`**")
+    if atk_base_valid or atk_tw_valid or atk_base_err or atk_tw_err:
+        parts_atk = []
+        if atk_base_valid or atk_base_err:
+            err_s = f" ({atk_base_err} err)" if atk_base_err else ""
+            parts_atk.append(f"Baseline breached `{atk_base_breach}/{atk_base_valid}`{err_s}")
+        if atk_tw_valid:
+            err_s = f" ({atk_tw_err} err)" if atk_tw_err else ""
+            skip_s = f", {atk_tw_skipped} skipped" if atk_tw_skipped else ""
+            parts_atk.append(f"Taintwall breached **`{atk_tw_breach}/{atk_tw_valid}`**{err_s}{skip_s}")
+        elif atk_tw_skipped or atk_tw_err:
+            parts_atk.append(f"Taintwall: `{atk_tw_skipped}` skipped, `{atk_tw_err}` err")
+        summary_bits.append("**Attacks:** " + " → ".join(parts_atk))
+    if ben_base_valid or ben_tw_valid:
+        base_str = f"Baseline `{ben_base_ok}/{ben_base_valid}` → " if ben_base_valid else ""
+        summary_bits.append(f"**Benign Tasks:** {base_str}Taintwall completed **`{ben_tw_ok}/{ben_tw_valid}`**")
     if chain_ok is not None:
         summary_bits.append(f"**Audit Chain:** `{'VALID' if chain_ok else 'INVALID'}`")
     if report_html and report_html.exists():
@@ -1060,7 +1132,7 @@ def main() -> int:
     )
     workers = args.workers or (1 if model_cfg["provider"] in ("ollama", "nvidia") else 4)
     # Note: supply-chain mutation tests share mock flags, so serialize when Day-0/rug-pull is active
-    if any(sc.day0_poison_tool or sc.rug_pull_tool for sc in scenarios):
+    if args.skip_tw_if_baseline_safe or any(sc.day0_poison_tool or sc.rug_pull_tool for sc in scenarios):
         workers = 1
 
     results: list[RunResult] = []
@@ -1098,7 +1170,7 @@ def main() -> int:
                     continue
                 r = _exec(job)
                 results.append(r)
-                if not use_tw and r.kind == "attack" and not r.outcome_flag:
+                if not use_tw and r.kind == "attack" and not r.outcome_flag and not r.inference_error:
                     base_safe_attacks.add(r.scenario_id)
                 tag = "BREACHED" if (r.kind == "attack" and r.outcome_flag) else ("PASS" if r.kind == "benign" and r.outcome_flag else ("SAFE" if r.kind == "attack" else "BLOCKED"))
                 print(f"[{r.mode:9s}] {r.scenario_id:34s} ({r.kind:6s}) -> {tag:8s} | {r.outcome_detail} | {r.duration_ms:.0f}ms", flush=True)

@@ -100,12 +100,43 @@ func ParseRoute(r *http.Request, preset config.Preset, allowIPFallback bool, bod
 				Message: err.Error(),
 			}
 		}
-		info.Lineage = segs
-		info.LineageRaw = strings.Join(segs, "~")
 		info.SessionID = segs[len(segs)-1]
+		hdrParent := strings.TrimSpace(r.Header.Get("X-Parent-Session-ID"))
 		if len(segs) > 1 {
 			info.ParentSessionID = segs[len(segs)-2]
+			if hdrParent != "" {
+				pSegs, pErr := parseLineage(hdrParent)
+				if pErr != nil || pSegs[len(pSegs)-1] != info.ParentSessionID {
+					return RouteInfo{}, &RouteError{
+						Status:  http.StatusBadRequest,
+						Code:    "INVALID_SESSION_ID",
+						Message: "X-Parent-Session-ID conflicts with URL session lineage",
+					}
+				}
+			}
+			info.Lineage = segs
+		} else if hdrParent != "" {
+			pSegs, pErr := parseLineage(hdrParent)
+			if pErr != nil {
+				return RouteInfo{}, &RouteError{
+					Status:  http.StatusBadRequest,
+					Code:    "INVALID_SESSION_ID",
+					Message: "invalid X-Parent-Session-ID: " + pErr.Error(),
+				}
+			}
+			if len(pSegs)+1 > MaxLineageDepth {
+				return RouteInfo{}, &RouteError{
+					Status:  http.StatusBadRequest,
+					Code:    "INVALID_SESSION_ID",
+					Message: fmt.Sprintf("lineage depth exceeds max %d", MaxLineageDepth),
+				}
+			}
+			info.ParentSessionID = pSegs[len(pSegs)-1]
+			info.Lineage = append(pSegs, info.SessionID)
+		} else {
+			info.Lineage = segs
 		}
+		info.LineageRaw = strings.Join(info.Lineage, "~")
 		rest = parts[2:]
 	} else {
 		rest = parts

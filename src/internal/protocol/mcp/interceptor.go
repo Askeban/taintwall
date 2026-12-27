@@ -1607,9 +1607,6 @@ func buildDecisionErrorObject(id json.RawMessage, code int, message string, data
 	if len(trimmedID) > 0 && json.Valid(trimmedID) {
 		idVal = json.RawMessage(trimmedID)
 	}
-	if decID, ok := data["decision_id"].(string); ok && decID != "" && !strings.Contains(message, decID) {
-		message = message + " (" + decID + ")"
-	}
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      idVal,

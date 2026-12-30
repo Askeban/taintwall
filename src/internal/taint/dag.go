@@ -242,6 +242,8 @@ type Session struct {
 	state                 State
 	localState            State // locally acquired taint (excludes purely trace-imported taint; RFC-006 M4)
 	stateDirty            bool  // true when last durable session state save failed (pins in RAM & retried before correlation)
+	principalDirty        bool  // true until locked/tightened principal_tier is durably persisted
+	bindingDirty          bool  // true until initial declared_principal_tier/trace binding is durably persisted
 	turn                  int
 	nodeSeq               int
 	ancestors             []AncestorNode
@@ -1779,26 +1781,35 @@ func (d *DAG) saveSessionStates(ctx context.Context, sid, psid string, aggState,
 }
 
 // flushDirtySessionState retries persisting a session whose previous durable save failed.
+// Loops if a concurrent JoinState updates the masks mid-save so it never returns nil while stateDirty remains true.
 func (d *DAG) flushDirtySessionState(ctx context.Context, sess *Session) error {
 	if d == nil || d.persister == nil || sess == nil {
 		return nil
 	}
-	sess.mu.Lock()
-	if !sess.stateDirty {
+	for attempts := 0; attempts < 4; attempts++ {
+		sess.mu.Lock()
+		if !sess.stateDirty {
+			sess.mu.Unlock()
+			return nil
+		}
+		sid, psid, aggSt, localSt := sess.id, sess.parentID, sess.state, sess.localState
 		sess.mu.Unlock()
-		return nil
+		if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
+			return err
+		}
+		sess.mu.Lock()
+		if sess.state == aggSt && sess.localState == localSt {
+			sess.stateDirty = false
+			sess.mu.Unlock()
+			return nil
+		}
+		stillDirty := sess.stateDirty
+		sess.mu.Unlock()
+		if !stillDirty {
+			return nil
+		}
 	}
-	sid, psid, aggSt, localSt := sess.id, sess.parentID, sess.state, sess.localState
-	sess.mu.Unlock()
-	if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
-		return err
-	}
-	sess.mu.Lock()
-	if sess.state == aggSt && sess.localState == localSt {
-		sess.stateDirty = false
-	}
-	sess.mu.Unlock()
-	return nil
+	return errors.New("SESSION_STATE_DIRTY: concurrent updates prevented clean durable flush")
 }
 
 // EvictIdle removes sessions idle past TTL from RAM only after atomically persisting their state to SQLite.
@@ -1841,7 +1852,7 @@ func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
 	evictedCount := 0
 	for _, s := range persistedOK {
 		s.mu.Lock()
-		idle := now.Sub(s.updatedAt) > d.ttl && len(s.inFlight) == 0 && !s.stateDirty
+		idle := now.Sub(s.updatedAt) > d.ttl && len(s.inFlight) == 0 && !s.stateDirty && !s.principalDirty && !s.bindingDirty
 		sid := s.id
 		s.mu.Unlock()
 		if idle && d.sessions[sid] == s {
@@ -2321,6 +2332,14 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		}
 		localChanged = true
 	}
+	if d != nil && d.persister != nil {
+		if newlyLocked || tierTightened {
+			sess.principalDirty = true
+		}
+		if newlyLocked {
+			sess.bindingDirty = true
+		}
+	}
 	sidCopy, pidCopy, aidCopy := sess.id, sess.parentID, sess.agentID
 	lockedTier, lockedRole := sess.principalTier, sess.callerRole
 	declCopy := sess.declaredPrincipalTier
@@ -2328,6 +2347,8 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 	aggStCopy := sess.state
 	localStCopy := sess.localState
 	dirtyCopy := sess.stateDirty
+	needPrincipalSave := newlyLocked || tierTightened || sess.principalDirty
+	needBindingSave := newlyLocked || sess.bindingDirty
 	var injCopy *AncestorNode
 	if localStCopy != StateClean {
 		if sess.localInjectionPoint != nil {
@@ -2338,15 +2359,48 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 	}
 	sess.mu.Unlock()
 
+	var principalErr error
 	if d != nil && d.persister != nil {
-		if newlyLocked || tierTightened {
+		if needPrincipalSave {
 			if pp, ok := d.persister.(PrincipalPersister); ok {
-				_ = pp.SaveSessionPrincipal(ctx, sidCopy, lockedTier, lockedRole, true)
+				wCtx, cancel := detachWriteCtx(ctx)
+				pErr := pp.SaveSessionPrincipal(wCtx, sidCopy, lockedTier, lockedRole, true)
+				cancel()
+				if pErr != nil {
+					principalErr = pErr
+				} else {
+					sess.mu.Lock()
+					if sess.principalTier == lockedTier && sess.callerRole == lockedRole {
+						sess.principalDirty = false
+					}
+					sess.mu.Unlock()
+				}
+			} else {
+				sess.mu.Lock()
+				sess.principalDirty = false
+				sess.mu.Unlock()
 			}
 		}
-		if newlyLocked {
+		if needBindingSave {
 			if bp, ok := d.persister.(SessionBindingPersister); ok {
-				_ = bp.SaveSessionBinding(ctx, sidCopy, declCopy, traceIDCopy, traceCorrCopy, strictScopeCopy)
+				wCtx, cancel := detachWriteCtx(ctx)
+				bErr := bp.SaveSessionBinding(wCtx, sidCopy, declCopy, traceIDCopy, traceCorrCopy, strictScopeCopy)
+				cancel()
+				if bErr != nil {
+					if principalErr == nil {
+						principalErr = bErr
+					}
+				} else {
+					sess.mu.Lock()
+					if sess.declaredPrincipalTier == declCopy && sess.traceID == traceIDCopy && sess.traceCorrelated == traceCorrCopy && sess.strictScopeAncestors == strictScopeCopy {
+						sess.bindingDirty = false
+					}
+					sess.mu.Unlock()
+				}
+			} else {
+				sess.mu.Lock()
+				sess.bindingDirty = false
+				sess.mu.Unlock()
 			}
 		}
 		if changed || localChanged || newlyLocked || dirtyCopy {
@@ -2368,5 +2422,5 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 			return err
 		}
 	}
-	return nil
+	return principalErr
 }

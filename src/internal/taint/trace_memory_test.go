@@ -741,3 +741,145 @@ func TestR5_Major_TracePublishEvictionTOCTOURecoversDurableRevokedPeer(t *testin
 		t.Fatalf("R5 Major regression: TOCTOU eviction hid durable revoked peer! sids=%v aids=%v", sids, aids)
 	}
 }
+
+type gatedFlushAndPrincipalPersister struct {
+	mu                 sync.Mutex
+	failNextState      int
+	failNextPrincipal  int
+	onFirstFlushSave   func()
+	flushHookFired     bool
+	savedStateMask     uint8
+	savedLocalMask     uint8
+	savedPrincipalTier string
+}
+
+func (g *gatedFlushAndPrincipalPersister) LoadSessionState(context.Context, string) (string, uint8, bool, error) {
+	return "", 0, false, nil
+}
+func (g *gatedFlushAndPrincipalPersister) SaveSessionState(context.Context, string, string, uint8) error {
+	return nil
+}
+func (g *gatedFlushAndPrincipalPersister) LoadMemoryTaint(context.Context, string, string) (uint8, bool, error) {
+	return 0, false, nil
+}
+func (g *gatedFlushAndPrincipalPersister) SaveMemoryTaint(context.Context, string, string, uint8) error {
+	return nil
+}
+func (g *gatedFlushAndPrincipalPersister) SaveSessionStatesAtomic(ctx context.Context, sessionID, parentID string, stateMask, localStateMask uint8) error {
+	g.mu.Lock()
+	var hook func()
+	if g.onFirstFlushSave != nil && !g.flushHookFired {
+		g.flushHookFired = true
+		hook = g.onFirstFlushSave
+	}
+	if g.failNextState > 0 {
+		g.failNextState--
+		g.mu.Unlock()
+		return errors.New("injected state save error")
+	}
+	g.savedStateMask |= stateMask
+	g.savedLocalMask |= localStateMask
+	g.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return nil
+}
+func (g *gatedFlushAndPrincipalPersister) LoadSessionLocalState(context.Context, string) (uint8, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.savedLocalMask, true, nil
+}
+func (g *gatedFlushAndPrincipalPersister) SaveSessionPrincipal(ctx context.Context, sessionID, tier, role string, locked bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failNextPrincipal > 0 {
+		g.failNextPrincipal--
+		return errors.New("injected principal save error")
+	}
+	g.savedPrincipalTier = tier
+	return nil
+}
+func (g *gatedFlushAndPrincipalPersister) LoadSessionPrincipal(context.Context, string) (string, string, bool, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.savedPrincipalTier, "", g.savedPrincipalTier != "", g.savedPrincipalTier != "", nil
+}
+
+// TestR6_Minor_FlushDirtyRetriesConcurrentJoinAndPrincipalSaveRetries verifies both Round-6 Minor fixes:
+//  1. flushDirtySessionState retries if a concurrent JoinState mutates masks mid-save and fails closed
+//     rather than returning nil while stateDirty remains true.
+//  2. BindPrincipalAndTurn0Taint surfaces SaveSessionPrincipal failure and retries on the next bind.
+func TestR6_Minor_FlushDirtyRetriesConcurrentJoinAndPrincipalSaveRetries(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("FlushDirtyNeverReturnsNilWhileDirtyAfterConcurrentFailedJoin", func(t *testing.T) {
+		gp := &gatedFlushAndPrincipalPersister{}
+		d := NewDAG(time.Hour, time.Second, gp)
+		sess, _, _ := d.GetOrCreateSession(ctx, "r6-flush-sess", "", "ag-r6", config.PresetMedium)
+
+		// Make JoinState(StateTainted) fail both attempts so stateDirty=true.
+		gp.mu.Lock()
+		gp.failNextState = 2
+		gp.mu.Unlock()
+		d.JoinState(ctx, sess, StateTainted, "mcp_tool", "corp", "t1", "")
+
+		// During the first flush save (which succeeds for mask 2), run a concurrent JoinState(StateSensitive)
+		// whose saves fail, leaving stateDirty=true with mask 3!
+		gp.mu.Lock()
+		gp.onFirstFlushSave = func() {
+			gp.mu.Lock()
+			gp.failNextState = 10 // fail concurrent JoinState AND retry flush!
+			gp.mu.Unlock()
+			d.JoinState(ctx, sess, StateSensitive, "mcp_tool", "corp", "t2", "")
+		}
+		gp.mu.Unlock()
+
+		// flushDirtySessionState / CorrelateSessionWithTrace MUST NOT return nil while stateDirty remains true!
+		if err := d.CorrelateSessionWithTrace(ctx, sess, "r6-trace-1", false, time.Minute); err == nil {
+			t.Fatalf("R6-1 regression: CorrelateSessionWithTrace returned nil while session remained stateDirty=true!")
+		}
+
+		// Once storage recovers, retry succeeds, clears stateDirty, and persists full mask 3 (Tainted+Sensitive).
+		gp.mu.Lock()
+		gp.failNextState = 0
+		gp.mu.Unlock()
+		if err := d.CorrelateSessionWithTrace(ctx, sess, "r6-trace-1", false, time.Minute); err != nil {
+			t.Fatalf("expected recovery flush+correlate to succeed, got %v", err)
+		}
+		gp.mu.Lock()
+		gotMask := gp.savedStateMask
+		gp.mu.Unlock()
+		if gotMask != uint8(StateTaintedSensitive) {
+			t.Fatalf("expected persisted mask %d after retry, got %d", StateTaintedSensitive, gotMask)
+		}
+	})
+
+	t.Run("BindPrincipalFailsOnSaveErrorAndRetriesOnNextBind", func(t *testing.T) {
+		gp := &gatedFlushAndPrincipalPersister{failNextPrincipal: 1}
+		d := NewDAG(time.Hour, time.Second, gp)
+		sess, _, _ := d.GetOrCreateSession(ctx, "r6-princ-sess", "", "ag-r6", config.PresetMedium)
+
+		// First bind fails SaveSessionPrincipal -> MUST return error and keep principalDirty=true.
+		if err := d.BindPrincipalAndTurn0Taint(ctx, sess, "customer", "", false); err == nil {
+			t.Fatalf("R6-2 regression: BindPrincipalAndTurn0Taint discarded SaveSessionPrincipal error")
+		}
+		gp.mu.Lock()
+		tierBefore := gp.savedPrincipalTier
+		gp.mu.Unlock()
+		if tierBefore != "" {
+			t.Fatalf("expected empty persisted tier after failed save, got %q", tierBefore)
+		}
+
+		// Second bind with unchanged tier MUST retry SaveSessionPrincipal and persist "customer"!
+		if err := d.BindPrincipalAndTurn0Taint(ctx, sess, "customer", "", false); err != nil {
+			t.Fatalf("expected retry bind to succeed, got %v", err)
+		}
+		gp.mu.Lock()
+		tierAfter := gp.savedPrincipalTier
+		gp.mu.Unlock()
+		if tierAfter != "customer" {
+			t.Fatalf("R6-2 regression: retry bind did not persist customer tier, got %q", tierAfter)
+		}
+	})
+}

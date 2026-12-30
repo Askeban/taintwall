@@ -1232,6 +1232,9 @@ func (d *DAG) CorrelateSessionWithTrace(ctx context.Context, sess *Session, trac
 	sess.traceID = traceID
 	sess.traceCorrelated = true
 	sess.traceTTL = effTTL
+	if needsBindPersist || nextStrictScope != prevStrictScope {
+		sess.bindingDirty = false
+	}
 
 	metaChanged := false
 	// CR-10: Apply strict traceparent_inherit_scope even when the trace is Clean!

@@ -460,7 +460,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// RFC-004: Always strip client-supplied identity headers before forwarding;
 	// only capture them if RemoteAddr explicitly matches auth.trusted_proxy_cidrs.
 	var trustedHdrTier, trustedHdrRole string
-	if isTrustedProxyRemote(r.RemoteAddr, curSnap.trustedProxyPrefixes) {
+	remoteIsTrustedProxy := isTrustedProxyRemote(r.RemoteAddr, curSnap.trustedProxyPrefixes)
+	if remoteIsTrustedProxy {
 		trustedHdrTier = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Principal-Tier")))
 		trustedHdrRole = strings.TrimSpace(r.Header.Get("X-Caller-Role"))
 	}
@@ -534,13 +535,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		route.ParentSessionID = principal.ParentSessionID
 	}
 	effPreset = curEng.EffectivePreset(route.AgentID)
+	canCorrelateTrace := curCfg.Auth.CorrelateByTraceparent && (remoteIsTrustedProxy || hasPrincipal)
+	tpVals := r.Header.Values("traceparent")
+	if canCorrelateTrace && len(tpVals) > 1 {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_TRACEPARENT", "multiple traceparent headers rejected")
+		return
+	}
 	var traceID string
-	if tpVals := r.Header.Values("traceparent"); len(tpVals) == 1 {
+	if len(tpVals) == 1 {
 		traceID = ParseTraceparent(tpVals[0])
 	}
 
 	killSessIDs := append([]string{route.SessionID, route.ParentSessionID}, route.Lineage...)
-	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, []string{route.AgentID}); killed {
+	killAgentIDs := []string{route.AgentID}
+	if canCorrelateTrace && traceID != "" {
+		tSids, tAids := p.dag.LookupTraceParticipants(r.Context(), traceID)
+		killSessIDs = append(killSessIDs, tSids...)
+		killAgentIDs = append(killAgentIDs, tAids...)
+	}
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, killAgentIDs); killed {
 		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
 		return
 	}
@@ -586,6 +599,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.Printf("WARN %s session_id=%s", sessWarn, route.SessionID)
 	}
 
+	// RFC-006: Optional trusted W3C traceparent correlation across unlinked microservices.
+	if canCorrelateTrace && traceID != "" {
+		if tErr := p.dag.CorrelateSessionWithTrace(
+			r.Context(), sess, traceID, curCfg.Auth.TraceparentInheritScope, curCfg.Auth.TraceTTL,
+		); tErr != nil {
+			if errors.Is(tErr, taint.ErrTraceIDMismatch) {
+				writeJSONError(w, http.StatusForbidden, "TRACE_ID_MISMATCH", tErr.Error())
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "TRACE_CORRELATION_ERROR", tErr.Error())
+			return
+		}
+	}
+
 	// RFC-004: Resolve spoof-safe (principalTier, callerRole) in strict priority order:
 	//   1. Cryptographically verified gw_tok.<jwt> claims
 	//   2. Trusted-CIDR proxy headers (only when RemoteAddr ∈ auth.trusted_proxy_cidrs)
@@ -619,10 +646,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(route.Lineage) > 2 {
 		p.dag.InheritLineageAncestors(r.Context(), sess, route.Lineage[:len(route.Lineage)-1])
 	}
+	traceEnforce := canCorrelateTrace && traceID != "" && p.dag.TraceHasEnforce(r.Context(), traceID)
 	hasParentRef := route.ParentSessionID != "" || sess.Snapshot().ParentSessionID != ""
-	parentEnforce := curEng.HasEnforceAncestor(sess.ParentAgentID(), sess.AncestorAgentIDs()) ||
+	parentEnforce := traceEnforce || curEng.HasEnforceAncestor(sess.ParentAgentID(), sess.AncestorAgentIDs()) ||
 		(hasParentRef && sess.ParentAgentID() == "" && curCfg.Mode == config.ModeEnforce)
 	effMode := curEng.EffectiveMode(route.AgentID, parentEnforce)
+	if canCorrelateTrace && traceID != "" && effMode == config.ModeEnforce {
+		p.dag.MarkTraceEnforce(r.Context(), traceID, route.SessionID, route.AgentID, curCfg.Auth.TraceTTL)
+	}
 
 	// OpenAI /v1/responses native adapter: POST /v1/responses (and /responses) is natively enforced
 	// (Dual Enforcement, F04 input[] tail-scan, F05 output[]/SSE FSM, hosted-tool stripping).

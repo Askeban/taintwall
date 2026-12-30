@@ -85,7 +85,31 @@ CREATE TABLE IF NOT EXISTS memory_taint (
     namespace   TEXT NOT NULL,
     state_mask  INTEGER NOT NULL DEFAULT 0,
     updated_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (server_name, namespace)
+);
+
+CREATE TABLE IF NOT EXISTS memory_key_taint (
+    server_name TEXT NOT NULL,
+    namespace   TEXT NOT NULL,
+    record_key  TEXT NOT NULL,
+    state_mask  INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (server_name, namespace, record_key)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_key_taint_ns ON memory_key_taint(server_name, namespace);
+
+CREATE TABLE IF NOT EXISTS trace_states (
+    trace_id             TEXT PRIMARY KEY,
+    state_mask           INTEGER NOT NULL DEFAULT 0,
+    min_principal_tier   TEXT NOT NULL DEFAULT '',
+    any_enforce          INTEGER NOT NULL DEFAULT 0,
+    session_ids_json     TEXT NOT NULL DEFAULT '[]',
+    agent_ids_json       TEXT NOT NULL DEFAULT '[]',
+    injection_point_json TEXT NOT NULL DEFAULT '',
+    updated_at           INTEGER NOT NULL,
+    expires_at           INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS decisions (
@@ -285,6 +309,7 @@ func Open(dbPath string) (*Store, error) {
 		{"session_states", "caller_role", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "principal_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"approvals", "context_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"memory_taint", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {
 			_ = db.Close()

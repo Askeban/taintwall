@@ -271,6 +271,8 @@ func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *confi
 				Sinks:           []string{finalSink.String()},
 				MemoryOp:        prevTCfg.MemoryOp,
 				MemoryNamespace: prevTCfg.MemoryNamespace,
+				MemoryKeyArg:    prevTCfg.MemoryKeyArg,
+				MemoryTTL:       prevTCfg.MemoryTTL,
 			}
 			if conf == registry.ConfidenceLow {
 				rep.ReviewRequired[ot.ServerName+"\x00"+ot.ToolName] = "REVIEW_REQUIRED: low-confidence opaque tool — verify sources/sinks"

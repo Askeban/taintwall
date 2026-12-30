@@ -138,12 +138,15 @@ type Config struct {
 
 // AuthConfig configures Mode B gw_tok JWT verification (EdDSA / ES256 only, F11).
 type AuthConfig struct {
-	ModeBEnabled        bool              `yaml:"mode_b_enabled,omitempty"`
-	Issuer              string            `yaml:"issuer,omitempty"`
-	Audience            string            `yaml:"audience,omitempty"`
-	Ed25519PublicKeys   map[string]string `yaml:"ed25519_public_keys,omitempty"`    // kid -> base64 raw 32B or PEM
-	ECDSAP256PublicKeys map[string]string `yaml:"ecdsa_p256_public_keys,omitempty"` // kid -> PEM
-	TrustedProxyCIDRs   []string          `yaml:"trusted_proxy_cidrs,omitempty"`    // CIDRs permitted to supply X-Principal-Tier / X-Caller-Role
+	ModeBEnabled            bool              `yaml:"mode_b_enabled,omitempty"`
+	Issuer                  string            `yaml:"issuer,omitempty"`
+	Audience                string            `yaml:"audience,omitempty"`
+	Ed25519PublicKeys       map[string]string `yaml:"ed25519_public_keys,omitempty"`       // kid -> base64 raw 32B or PEM
+	ECDSAP256PublicKeys     map[string]string `yaml:"ecdsa_p256_public_keys,omitempty"`    // kid -> PEM
+	TrustedProxyCIDRs       []string          `yaml:"trusted_proxy_cidrs,omitempty"`       // CIDRs permitted to supply X-Principal-Tier / X-Caller-Role / traceparent correlation
+	CorrelateByTraceparent  bool              `yaml:"correlate_by_traceparent,omitempty"`  // RFC-006: opt-in W3C traceparent IFC correlation (requires trusted_proxy_cidrs or mode_b_enabled)
+	TraceparentInheritScope bool              `yaml:"traceparent_inherit_scope,omitempty"` // RFC-006: optional strict allow_tools intersection across traceparent peers
+	TraceTTL                time.Duration     `yaml:"trace_ttl,omitempty"`                 // RFC-006: optional TTL for trace correlation state (default: session_ttl)
 }
 
 // HandleSinkSpec declares an explicitly authorized credential parameter for F01 handle deref.
@@ -243,10 +246,12 @@ func (u *LLMUpstream) UnmarshalYAML(value *yaml.Node) error {
 
 // MCPToolConfig holds optional per-tool source/sink/memory metadata overrides.
 type MCPToolConfig struct {
-	Sources         []string `yaml:"sources,omitempty"`          // trusted | untrusted | sensitive
-	Sinks           []string `yaml:"sinks,omitempty"`            // read-only | internal-write | external-egress | destructive
-	MemoryOp        string   `yaml:"memory_op,omitempty"`        // memory-read | memory-write
-	MemoryNamespace string   `yaml:"memory_namespace,omitempty"` // default: "default"
+	Sources         []string      `yaml:"sources,omitempty"`          // trusted | untrusted | sensitive
+	Sinks           []string      `yaml:"sinks,omitempty"`            // read-only | internal-write | external-egress | destructive
+	MemoryOp        string        `yaml:"memory_op,omitempty"`        // memory-read | memory-write
+	MemoryNamespace string        `yaml:"memory_namespace,omitempty"` // default: "default"
+	MemoryKeyArg    string        `yaml:"memory_key_arg,omitempty"`   // RFC-006: optional dot-path into MCP tool args for per-record memory taint scoping
+	MemoryTTL       time.Duration `yaml:"memory_ttl,omitempty"`       // RFC-006: optional memory taint TTL (0 = never expires)
 }
 
 // MCPUpstream represents a remote MCP server and its security metadata.
@@ -416,6 +421,14 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("upstreams.mcp[%q].pins[%q]: invalid sha256 pin hash %q", name, toolName, pin)
 			}
 		}
+		for toolName, tCfg := range mcp.Tools {
+			if strings.TrimSpace(toolName) == "" {
+				return fmt.Errorf("upstreams.mcp[%q].tools: empty tool name", name)
+			}
+			if err := validateMCPToolConfig(fmt.Sprintf("upstreams.mcp[%q].tools[%q]", name, toolName), tCfg); err != nil {
+				return err
+			}
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.DefaultAgentPolicy)) {
@@ -476,6 +489,15 @@ func (c *Config) Validate() error {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
 			return fmt.Errorf("auth.trusted_proxy_cidrs[%d] %q invalid CIDR: %w", i, cidr, err)
 		}
+	}
+	if c.Auth.TraceTTL < 0 {
+		return fmt.Errorf("auth.trace_ttl must be >= 0, got %s", c.Auth.TraceTTL)
+	}
+	if c.Auth.TraceparentInheritScope && !c.Auth.CorrelateByTraceparent {
+		return fmt.Errorf("auth.traceparent_inherit_scope requires auth.correlate_by_traceparent: true")
+	}
+	if c.Auth.CorrelateByTraceparent && len(c.Auth.TrustedProxyCIDRs) == 0 && !c.Auth.ModeBEnabled {
+		return fmt.Errorf("auth.correlate_by_traceparent requires auth.trusted_proxy_cidrs or auth.mode_b_enabled (refusing to correlate untrusted traceparent headers)")
 	}
 
 	if rp := c.RedactionPlaceholder; rp != "" {
@@ -870,6 +892,8 @@ func cloneMCPToolConfig(t MCPToolConfig) MCPToolConfig {
 		Sinks:           append([]string(nil), t.Sinks...),
 		MemoryOp:        t.MemoryOp,
 		MemoryNamespace: t.MemoryNamespace,
+		MemoryKeyArg:    t.MemoryKeyArg,
+		MemoryTTL:       t.MemoryTTL,
 	}
 }
 
@@ -950,6 +974,9 @@ func validateAgentScopeFields(prefix string, scope AgentScopeConfig, isProfile b
 				return fmt.Errorf("%s.tool_overrides[%q].sinks: invalid sink %q", prefix, tk, snk)
 			}
 		}
+		if err := validateMCPToolMemoryFields(fmt.Sprintf("%s.tool_overrides[%q]", prefix, tk), tv); err != nil {
+			return err
+		}
 	}
 	if isProfile && strings.TrimSpace(scope.Extends) != "" {
 		return fmt.Errorf("%s.extends: single-level profile inheritance only (profiles cannot extend profiles)", prefix)
@@ -984,8 +1011,12 @@ func validateAgentScopeFields(prefix string, scope AgentScopeConfig, isProfile b
 			return fmt.Errorf("%s.allow_flows[%d].from must not be empty", prefix, i)
 		}
 		for _, f := range grant.From {
-			if strings.TrimSpace(f) == "" {
+			fn := strings.ToLower(strings.TrimSpace(f))
+			if fn == "" {
 				return fmt.Errorf("%s.allow_flows[%d].from contains empty pattern", prefix, i)
+			}
+			if strings.HasPrefix(fn, "__") && strings.HasSuffix(fn, "__") && fn != "__user_input__" {
+				return fmt.Errorf("%s.allow_flows[%d].from %q invalid: only __user_input__ sentinel may be matched explicitly", prefix, i, f)
 			}
 		}
 		if len(grant.To) == 0 {
@@ -1055,4 +1086,52 @@ func isValidPinHash(raw string) bool {
 		}
 	}
 	return true
+}
+
+var validMemoryKeySegment = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func validateMCPToolConfig(prefix string, tv MCPToolConfig) error {
+	for _, src := range tv.Sources {
+		switch strings.ToLower(strings.TrimSpace(src)) {
+		case "trusted", "untrusted", "sensitive":
+		default:
+			return fmt.Errorf("%s.sources: invalid source %q", prefix, src)
+		}
+	}
+	for _, snk := range tv.Sinks {
+		switch strings.ToLower(strings.TrimSpace(snk)) {
+		case "read-only", "internal-write", "external-egress", "destructive":
+		default:
+			return fmt.Errorf("%s.sinks: invalid sink %q", prefix, snk)
+		}
+	}
+	return validateMCPToolMemoryFields(prefix, tv)
+}
+
+func validateMCPToolMemoryFields(prefix string, tv MCPToolConfig) error {
+	memOp := strings.ToLower(strings.TrimSpace(tv.MemoryOp))
+	switch memOp {
+	case "", "memory-read", "memory-write":
+	default:
+		return fmt.Errorf("%s.memory_op %q invalid: must be memory-read or memory-write", prefix, tv.MemoryOp)
+	}
+	if tv.MemoryTTL < 0 {
+		return fmt.Errorf("%s.memory_ttl must be >= 0, got %s", prefix, tv.MemoryTTL)
+	}
+	keyArg := strings.TrimSpace(tv.MemoryKeyArg)
+	if keyArg != "" {
+		if memOp == "" {
+			return fmt.Errorf("%s.memory_key_arg requires memory_op (memory-read or memory-write)", prefix)
+		}
+		segs := strings.Split(keyArg, ".")
+		if len(segs) > 8 {
+			return fmt.Errorf("%s.memory_key_arg %q exceeds maximum dot-path depth of 8", prefix, tv.MemoryKeyArg)
+		}
+		for _, seg := range segs {
+			if !validMemoryKeySegment.MatchString(seg) {
+				return fmt.Errorf("%s.memory_key_arg %q contains invalid segment %q (must match ^[a-zA-Z0-9_-]{1,64}$)", prefix, tv.MemoryKeyArg, seg)
+			}
+		}
+	}
+	return nil
 }

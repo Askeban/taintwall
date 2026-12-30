@@ -516,6 +516,8 @@ func cloneAgentScopeConfig(v config.AgentScopeConfig) config.AgentScopeConfig {
 				Sinks:           append([]string(nil), tv.Sinks...),
 				MemoryOp:        tv.MemoryOp,
 				MemoryNamespace: tv.MemoryNamespace,
+				MemoryKeyArg:    tv.MemoryKeyArg,
+				MemoryTTL:       tv.MemoryTTL,
 			}
 		}
 	}
@@ -599,6 +601,8 @@ func applyAgentScopePatch(merged config.AgentScopeConfig, sp agentScopePatch) co
 					Sinks:           append([]string(nil), tv.Sinks...),
 					MemoryOp:        tv.MemoryOp,
 					MemoryNamespace: tv.MemoryNamespace,
+					MemoryKeyArg:    tv.MemoryKeyArg,
+					MemoryTTL:       tv.MemoryTTL,
 				}
 			}
 		}

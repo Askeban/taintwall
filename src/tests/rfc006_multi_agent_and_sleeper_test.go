@@ -734,16 +734,16 @@ func (f *failingTracePersister) LoadTraceState(ctx context.Context, traceID stri
 	return f.Store.LoadTraceState(ctx, traceID)
 }
 
-func (f *failingTracePersister) LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (uint8, int64, int64, bool, error) {
+func (f *failingTracePersister) LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (taint.PersistedMemoryTaint, bool, error) {
 	if f.failMemLoad {
-		return 0, 0, 0, false, errors.New("injected mem key read error")
+		return taint.PersistedMemoryTaint{}, false, errors.New("injected mem key read error")
 	}
 	return f.Store.LoadMemoryKeyTaint(ctx, server, namespace, recordKey)
 }
 
-func (f *failingTracePersister) LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (uint8, int64, int64, bool, error) {
+func (f *failingTracePersister) LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (taint.PersistedMemoryTaint, bool, error) {
 	if f.failMemLoad {
-		return 0, 0, 0, false, errors.New("injected coarse mem read error")
+		return taint.PersistedMemoryTaint{}, false, errors.New("injected coarse mem read error")
 	}
 	return f.Store.LoadMemoryTaintWithMeta(ctx, server, namespace)
 }
@@ -1009,9 +1009,9 @@ func TestRFC006_CodeRabbitHardeningRegressions(t *testing.T) {
 		cancCtx, cancel := context.WithCancel(ctx)
 		cancel()
 		dagFail.RecordMemoryWriteScoped(cancCtx, wF, "corp", "cr6_ns", "k_cancel", time.Minute)
-		mask, _, _, found, err := store.LoadMemoryKeyTaint(ctx, "corp", "cr6_ns", "k_cancel")
-		if err != nil || !found || taint.State(mask) == taint.StateClean {
-			t.Fatalf("CR-6 regression: cancelled caller context dropped durable memory key write (found=%v mask=%d err=%v)", found, mask, err)
+		pRec, found, err := store.LoadMemoryKeyTaint(ctx, "corp", "cr6_ns", "k_cancel")
+		if err != nil || !found || taint.State(pRec.StateMask) == taint.StateClean {
+			t.Fatalf("CR-6 regression: cancelled caller context dropped durable memory key write (found=%v rec=%+v err=%v)", found, pRec, err)
 		}
 
 		// CR-8: Exceeding 128 participants on one trace fails closed with ErrTraceParticipantLimit!
@@ -1587,6 +1587,226 @@ func TestRFC006_Round2CodeRabbitRegressions(t *testing.T) {
 		}
 		if engA.PolicyVersion() == engB.PolicyVersion() {
 			t.Fatalf("R6 regression: delimiter-colliding ToolOverrides produced identical PolicyVersion %q", engA.PolicyVersion())
+		}
+	})
+}
+
+func TestRFC006_Round3CodeRabbitRegressions(t *testing.T) {
+	mcpSrv, pins, _, _, _ := makeRFC006MCPMock(t)
+
+	// Finding #1 (Minor): Disabling correlate_by_traceparent across restarts MUST gate remaining
+	// trace clamping & publication for idle bound sessions while preserving already-clamped tiers!
+	t.Run("F1_DisabledCorrelationGatesNewTraceClampAndPublishWhilePreservingExistingTier", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "r3_f1.db")
+		buildProxy := func(corrEnabled bool) (*httpproxy.Proxy, *httptest.Server, *audit.Store) {
+			cfg := config.Default()
+			cfg.Mode = config.ModeEnforce
+			cfg.Preset = config.PresetMedium
+			f := false
+			cfg.HITLEnabled = &f
+			cfg.DBPath = dbPath
+			cfg.Auth.TrustedProxyCIDRs = []string{"127.0.0.1/32", "::1/128"}
+			cfg.Auth.CorrelateByTraceparent = corrEnabled
+			cfg.Auth.TraceTTL = 5 * time.Minute
+			cfg.Upstreams.MCP["corp"] = config.MCPUpstream{
+				URL: mcpSrv.URL, TrustZone: config.TrustZoneInternal, Pins: pins,
+				Tools: map[string]config.MCPToolConfig{
+					"read_cluster_status": {Sources: []string{"trusted"}, Sinks: []string{"read-only"}},
+					"read_k8s_secret":     {Sources: []string{"sensitive"}, Sinks: []string{"read-only"}},
+					"read_support_ticket": {Sources: []string{"untrusted"}, Sinks: []string{"read-only"}},
+				},
+			}
+			cfg.Agents = map[string]config.AgentScopeConfig{
+				"internal-ops": {DefaultPrincipalTier: "internal", AllowServers: []string{"corp"}, AllowTools: []string{"corp__read_cluster_status", "corp__read_k8s_secret", "corp__read_support_ticket"}},
+				"cust-support": {DefaultPrincipalTier: "customer", AllowServers: []string{"corp"}, AllowTools: []string{"corp__read_cluster_status"}},
+			}
+			cfg.Rules = []config.CustomRule{{
+				ID:     "deny-customer-secret",
+				When:   `session.principal_tier == "customer" && tool.name == "read_k8s_secret"`,
+				Action: "deny",
+			}}
+			store, err := audit.Open(dbPath)
+			if err != nil {
+				t.Fatalf("audit.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			px, err := httpproxy.NewProxy(cfg, log.New(io.Discard, "", 0), nil, httpproxy.WithAuditStore(store))
+			if err != nil {
+				t.Fatalf("NewProxy: %v", err)
+			}
+			t.Cleanup(px.Close)
+			ts := httptest.NewServer(px)
+			t.Cleanup(ts.Close)
+			b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "tl", "method": "tools/list", "params": map[string]any{}})
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/s/prime-f1-01/mcp/corp", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Agent-ID", "internal-ops")
+			resp, _ := http.DefaultClient.Do(req)
+			resp.Body.Close()
+			return px, ts, store
+		}
+
+		tp := "00-abababababababababababababababab-1122334455667788-01"
+		_, ts1, _ := buildProxy(true)
+
+		// 1. S1 (internal) and S2 (internal) both bind to tp cleanly.
+		_, rS1 := postMCPCall(t, ts1.URL, "f1-idle-sess1", "internal-ops", map[string]string{"traceparent": tp}, "read_cluster_status", map[string]any{})
+		if rS1["error"] != nil {
+			t.Fatalf("S1 init failed: %v", rS1)
+		}
+		_, rS2 := postMCPCall(t, ts1.URL, "f1-clmp-sess2", "internal-ops", map[string]string{"traceparent": tp}, "read_cluster_status", map[string]any{})
+		if rS2["error"] != nil {
+			t.Fatalf("S2 init failed: %v", rS2)
+		}
+		// 2. Customer peer joins tp while S1 stays idle, lowering tp's trace min tier to "customer".
+		_, rC := postMCPCall(t, ts1.URL, "f1-cust-peer1", "cust-support", map[string]string{"traceparent": tp}, "read_cluster_status", map[string]any{})
+		if rC["error"] != nil {
+			t.Fatalf("customer peer failed: %v", rC)
+		}
+		// 3. S2 makes another call BEFORE restart so S2's durable principal_tier IS clamped to "customer".
+		_, rS2Clamp := postMCPCall(t, ts1.URL, "f1-clmp-sess2", "internal-ops", map[string]string{"traceparent": tp}, "read_cluster_status", map[string]any{})
+		if rS2Clamp["error"] != nil {
+			t.Fatalf("S2 clamp turn failed: %v", rS2Clamp)
+		}
+
+		// 4. Restart with correlate_by_traceparent=false on the SAME SQLite database.
+		_, ts2, store2 := buildProxy(false)
+
+		// 4a. S1 was NOT yet clamped before restart -> MUST stay "internal" (read_k8s_secret ALLOWED)!
+		st1, r1Sec := postMCPCall(t, ts2.URL, "f1-idle-sess1", "internal-ops", nil, "read_k8s_secret", map[string]any{"namespace": "prod"})
+		if st1 != http.StatusOK || r1Sec["error"] != nil {
+			t.Fatalf("F1 regression: idle bound session S1 was newly clamped by old trace while correlation is disabled: st=%d r=%v", st1, r1Sec)
+		}
+		// 4b. S1's new Sensitive taint MUST NOT be published to old trace tp while correlation is disabled!
+		trBefore, foundTr, err := store2.LoadTraceState(context.Background(), "abababababababababababababababab")
+		if err != nil || !foundTr {
+			t.Fatalf("LoadTraceState: found=%v err=%v", foundTr, err)
+		}
+		if taint.State(trBefore.StateMask).IsSensitive() {
+			t.Fatalf("F1 regression: disabled correlation still published S1's new Sensitive state to old trace tp! state_mask=%d", trBefore.StateMask)
+		}
+
+		// 4c. S2 WAS already clamped to "customer" before restart -> MUST stay "customer" (read_k8s_secret DENIED)!
+		_, r2Sec := postMCPCall(t, ts2.URL, "f1-clmp-sess2", "internal-ops", nil, "read_k8s_secret", map[string]any{"namespace": "prod"})
+		if r2Sec["error"] == nil {
+			t.Fatalf("F1 regression: disabling correlation loosened S2's already-established customer principal_tier!")
+		}
+	})
+
+	// Finding #2 (Major — CWE-636): Persisting & restoring an entry that merges a positive writer TTL (1h)
+	// with a no-TTL write (ttl=0) MUST preserve BOTH lifetime components across SQLite restart for
+	// keyed reads, coarse reads, AND bulk reads (LoadMemoryAnyKeyTaint)!
+	t.Run("F2_Major_DualLifetimeSurvivesSQLiteRestart_KeyCoarseAndBulk", func(t *testing.T) {
+		ctx := context.Background()
+		dbPath := filepath.Join(t.TempDir(), "r3_f2.db")
+		store, err := audit.Open(dbPath)
+		if err != nil {
+			t.Fatalf("audit.Open: %v", err)
+		}
+		defer store.Close()
+
+		t0 := time.Now().UnixMilli()
+		oneHourMs := time.Hour.Milliseconds()
+		twoMinMs := (2 * time.Minute).Milliseconds()
+		oneMinMs := time.Minute.Milliseconds()
+
+		// 1. Key-scoped write with 1h TTL (StateTainted), then second write to same key with ttl=0 (StateSensitive).
+		if err := store.SaveMemoryKeyTaint(ctx, "corp", "dual_ns", "k1", taint.PersistedMemoryTaint{
+			StateMask:   uint8(taint.StateTainted),
+			UpdatedAtMs: t0,
+			ExpiresAtMs: t0 + oneHourMs,
+		}); err != nil {
+			t.Fatalf("SaveMemoryKeyTaint positive TTL: %v", err)
+		}
+		if err := store.SaveMemoryKeyTaint(ctx, "corp", "dual_ns", "k1", taint.PersistedMemoryTaint{
+			StateMask:        uint8(taint.StateSensitive),
+			UpdatedAtMs:      t0 + 1000,
+			ExpiresAtMs:      0,
+			NoWriterTTL:      true,
+			NoWriterAnchorMs: t0 + 1000,
+		}); err != nil {
+			t.Fatalf("SaveMemoryKeyTaint zero TTL: %v", err)
+		}
+
+		// 2. Coarse write with 1h TTL, then second write with ttl=0.
+		if err := store.SaveMemoryTaintWithTTL(ctx, "corp", "coarse_dual", taint.PersistedMemoryTaint{
+			StateMask:   uint8(taint.StateTainted),
+			UpdatedAtMs: t0,
+			ExpiresAtMs: t0 + oneHourMs,
+		}); err != nil {
+			t.Fatalf("SaveMemoryTaintWithTTL positive TTL: %v", err)
+		}
+		if err := store.SaveMemoryTaintWithTTL(ctx, "corp", "coarse_dual", taint.PersistedMemoryTaint{
+			StateMask:        uint8(taint.StateSensitive),
+			UpdatedAtMs:      t0 + 1000,
+			ExpiresAtMs:      0,
+			NoWriterTTL:      true,
+			NoWriterAnchorMs: t0 + 1000,
+		}); err != nil {
+			t.Fatalf("SaveMemoryTaintWithTTL zero TTL: %v", err)
+		}
+
+		// 3. Verify SQLite restored BOTH components cleanly for keyed & coarse rows.
+		kRec, foundK, err := store.LoadMemoryKeyTaint(ctx, "corp", "dual_ns", "k1")
+		if err != nil || !foundK {
+			t.Fatalf("LoadMemoryKeyTaint: found=%v err=%v", foundK, err)
+		}
+		if kRec.StateMask != uint8(taint.StateTaintedSensitive) || kRec.ExpiresAtMs != t0+oneHourMs || !kRec.NoWriterTTL || kRec.NoWriterAnchorMs != t0+1000 {
+			t.Fatalf("F2 regression (key row): expected dual lifetime (exp=%d noW=true anc=%d), got %+v", t0+oneHourMs, t0+1000, kRec)
+		}
+		cRec, foundC, err := store.LoadMemoryTaintWithMeta(ctx, "corp", "coarse_dual")
+		if err != nil || !foundC {
+			t.Fatalf("LoadMemoryTaintWithMeta: found=%v err=%v", foundC, err)
+		}
+		if cRec.StateMask != uint8(taint.StateTaintedSensitive) || cRec.ExpiresAtMs != t0+oneHourMs || !cRec.NoWriterTTL || cRec.NoWriterAnchorMs != t0+1000 {
+			t.Fatalf("F2 regression (coarse row): expected dual lifetime (exp=%d noW=true anc=%d), got %+v", t0+oneHourMs, t0+1000, cRec)
+		}
+
+		// 4. Verify bulk read (LoadMemoryAnyKeyTaint) preserves BOTH lifetime components identically to RAM!
+		// 4a. At t0 + 2m with 1m reader TTL -> ALIVE via 1h positive expiry!
+		m2m, err := store.LoadMemoryAnyKeyTaint(ctx, "corp", "dual_ns", t0+twoMinMs, oneMinMs)
+		if err != nil || taint.State(m2m) != taint.StateTaintedSensitive {
+			t.Fatalf("F2 regression (bulk read @2m, readerTTL=1m): got mask=%d err=%v, want Tainted+Sensitive", m2m, err)
+		}
+		// 4b. At t0 + 2h with 0 reader TTL -> ALIVE via no_writer_ttl!
+		m2hNoTTL, err := store.LoadMemoryAnyKeyTaint(ctx, "corp", "dual_ns", t0+2*oneHourMs, 0)
+		if err != nil || taint.State(m2hNoTTL) != taint.StateTaintedSensitive {
+			t.Fatalf("F2 regression (bulk read @2h, readerTTL=0): got mask=%d err=%v, want Tainted+Sensitive", m2hNoTTL, err)
+		}
+		// 4c. At t0 + 2h with 1m reader TTL -> EXPIRED (both 1h expiry & 1m anchor elapsed)!
+		m2hExp, err := store.LoadMemoryAnyKeyTaint(ctx, "corp", "dual_ns", t0+2*oneHourMs, oneMinMs)
+		if err != nil || m2hExp != 0 {
+			t.Fatalf("F2 regression (bulk read @2h, readerTTL=1m): expected 0 (expired), got mask=%d err=%v", m2hExp, err)
+		}
+
+		// 5. Verify fresh DAG (simulated restart!) reading via RecordMemoryReadScoped on key + coarse
+		// at real wall clock (using a short 25ms reader TTL after 50ms sleep with a 1h positive write + 0-TTL write)!
+		dag1 := taint.NewDAG(time.Hour, time.Second, store)
+		wA, _, _ := dag1.GetOrCreateSession(ctx, "f2-writer-pos1", "", "a", config.PresetMedium)
+		dag1.JoinState(ctx, wA, taint.StateTainted, "mcp_tool", "corp", "t1", "")
+		dag1.RecordMemoryWriteScoped(ctx, wA, "corp", "restart_ns", "rk1", time.Hour)
+		dag1.RecordMemoryWriteScoped(ctx, wA, "corp", "restart_coarse", "", time.Hour)
+
+		wB, _, _ := dag1.GetOrCreateSession(ctx, "f2-writer-zero", "", "a", config.PresetMedium)
+		dag1.JoinState(ctx, wB, taint.StateSensitive, "mcp_tool", "corp", "t2", "")
+		dag1.RecordMemoryWriteScoped(ctx, wB, "corp", "restart_ns", "rk1", 0)
+		dag1.RecordMemoryWriteScoped(ctx, wB, "corp", "restart_coarse", "", 0)
+
+		time.Sleep(60 * time.Millisecond)
+
+		// Fresh DAG (empty RAM, cold SQLite load) with short 25ms reader TTL MUST STILL see Tainted+Sensitive!
+		dag2 := taint.NewDAG(time.Hour, time.Second, store)
+		rKey, _, _ := dag2.GetOrCreateSession(ctx, "f2-reader-key1", "", "b", config.PresetMedium)
+		if st := dag2.RecordMemoryReadScoped(ctx, rKey, "corp", "restart_ns", "rk1", 25*time.Millisecond); st != taint.StateTaintedSensitive {
+			t.Fatalf("F2 regression (cold restart keyed read): got %v, want Tainted+Sensitive", st)
+		}
+		rBulk, _, _ := dag2.GetOrCreateSession(ctx, "f2-reader-blk1", "", "b", config.PresetMedium)
+		if st := dag2.RecordMemoryReadScoped(ctx, rBulk, "corp", "restart_ns", "", 25*time.Millisecond); st != taint.StateTaintedSensitive {
+			t.Fatalf("F2 regression (cold restart bulk read): got %v, want Tainted+Sensitive", st)
+		}
+		rCoarse, _, _ := dag2.GetOrCreateSession(ctx, "f2-reader-crs1", "", "b", config.PresetMedium)
+		if st := dag2.RecordMemoryReadScoped(ctx, rCoarse, "corp", "restart_coarse", "", 25*time.Millisecond); st != taint.StateTaintedSensitive {
+			t.Fatalf("F2 regression (cold restart coarse read): got %v, want Tainted+Sensitive", st)
 		}
 	})
 }

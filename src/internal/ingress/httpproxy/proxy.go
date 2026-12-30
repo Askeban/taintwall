@@ -169,6 +169,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		return nil, fmt.Errorf("load persisted kills: %w", err)
 	}
 	dag.SetTrustedTargets(cfg.TrustedTargets)
+	dag.SetTraceCorrelationEnabled(cfg.Auth.CorrelateByTraceparent)
 	apprMgr := approval.NewManager(cfg.ApprovalSyncHold, cfg.ApprovalTTL, apprPers)
 	apprMgr.SetOnDecide(func(tkt approval.Ticket) {
 		if tkt.Status == approval.StatusDenied {

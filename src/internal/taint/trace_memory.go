@@ -16,13 +16,23 @@ const (
 	durableWriteTimeout = 2 * time.Second
 )
 
+// PersistedMemoryTaint stores a durable memory taint entry preserving both positive absolute expiry
+// and no-writer-TTL reader anchor independently across evictions and restarts (RFC-006).
+type PersistedMemoryTaint struct {
+	StateMask        uint8
+	UpdatedAtMs      int64
+	ExpiresAtMs      int64 // max positive absolute expiry (0 if none)
+	NoWriterTTL      bool  // true if any merged/written source had no writer TTL
+	NoWriterAnchorMs int64 // max updated_at among no-writer-TTL sources (0 if legacy/unknown)
+}
+
 // MemoryKeyPersister extends Persister with RFC-006 key-scoped and TTL-aware memory taint storage.
 type MemoryKeyPersister interface {
-	LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (stateMask uint8, updatedAtMs, expiresAtMs int64, found bool, err error)
-	SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, stateMask uint8, expiresAtMs int64) error
-	LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (stateMask uint8, updatedAtMs, expiresAtMs int64, found bool, err error)
+	LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (PersistedMemoryTaint, bool, error)
+	SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, entry PersistedMemoryTaint) error
+	LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (PersistedMemoryTaint, bool, error)
 	LoadMemoryAnyKeyTaint(ctx context.Context, server, namespace string, nowMs, maxAgeMs int64) (stateMask uint8, err error)
-	SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, stateMask uint8, expiresAtMs int64) error
+	SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, entry PersistedMemoryTaint) error
 }
 
 // PersistedTraceState stores cold-fallback RFC-006 distributed W3C traceparent correlation state.
@@ -53,6 +63,7 @@ type memoryTaintEntry struct {
 	noWriterAnchorMs int64 // max updatedAtMs among no-writer-TTL sources (0 if none/unknown)
 	gen              uint64
 	persisted        bool
+	needsColdMerge   bool // true when promoted from unpersisted key without loading durable coarse state
 }
 
 type traceRecord struct {
@@ -74,14 +85,21 @@ func detachWriteCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), durableWriteTimeout)
 }
 
-func entryExpired(updatedAtMs, expiresAtMs, nowMs int64, readerTTL time.Duration) bool {
-	if expiresAtMs > 0 && nowMs >= expiresAtMs {
-		return true
+func fromPersistedMemEntry(p PersistedMemoryTaint, persisted bool) memoryTaintEntry {
+	st := State(p.StateMask) & StateMaskAll
+	noW := p.NoWriterTTL || (p.ExpiresAtMs == 0 && st != StateClean)
+	noWAnc := p.NoWriterAnchorMs
+	if noW && noWAnc == 0 {
+		noWAnc = p.UpdatedAtMs
 	}
-	if expiresAtMs == 0 && readerTTL > 0 && updatedAtMs > 0 && nowMs >= updatedAtMs+readerTTL.Milliseconds() {
-		return true
+	return memoryTaintEntry{
+		state:            st,
+		updatedAtMs:      p.UpdatedAtMs,
+		expiresAtMs:      p.ExpiresAtMs,
+		noWriterTTL:      noW,
+		noWriterAnchorMs: noWAnc,
+		persisted:        persisted,
 	}
-	return false
 }
 
 // memEntryExpired evaluates expiry preserving the longest lifetime across both positive absolute
@@ -160,11 +178,19 @@ func mergeMemEntryLifetimes(a, b memoryTaintEntry) (upd, absExp int64, noWriterT
 	return upd, absExp, noWriterTTL, noWriterAnchorMs
 }
 
-func (e memoryTaintEntry) persistedExpiry() int64 {
-	if e.noWriterTTL {
-		return 0
+func (e memoryTaintEntry) toPersisted() PersistedMemoryTaint {
+	noW := e.noWriterTTL || (e.expiresAtMs == 0 && e.state != StateClean)
+	noWAnc := e.noWriterAnchorMs
+	if noW && noWAnc == 0 {
+		noWAnc = e.updatedAtMs
 	}
-	return e.expiresAtMs
+	return PersistedMemoryTaint{
+		StateMask:        uint8(e.state & StateMaskAll),
+		UpdatedAtMs:      e.updatedAtMs,
+		ExpiresAtMs:      e.expiresAtMs,
+		NoWriterTTL:      noW,
+		NoWriterAnchorMs: noWAnc,
+	}
 }
 
 func maxInt64(a, b int64) int64 {
@@ -239,8 +265,10 @@ func (d *DAG) ensureMemoryKeyCapacityLocked(nowMs int64) {
 				if d.memoryEntries == nil {
 					d.memoryEntries = make(map[string]memoryTaintEntry)
 				}
-				cur := d.memoryEntries[nsKey]
-				if memEntryExpired(cur, nowMs, 0) {
+				cur, hadCoarse := d.memoryEntries[nsKey]
+				curExpired := hadCoarse && memEntryExpired(cur, nowMs, 0)
+				wasCompleteCoarse := hadCoarse && !cur.needsColdMerge && !curExpired
+				if curExpired {
 					cur = memoryTaintEntry{}
 				}
 				promoted := cur.state.Join(ev.state)
@@ -257,6 +285,7 @@ func (d *DAG) ensureMemoryKeyCapacityLocked(nowMs int64) {
 					noWriterAnchorMs: noWAnc,
 					gen:              d.memWriteGen,
 					persisted:        false,
+					needsColdMerge:   d.persister != nil && !wasCompleteCoarse,
 				}
 				d.memoryTaint[nsKey] = promoted
 			}
@@ -324,17 +353,23 @@ func (d *DAG) RecordMemoryWriteScoped(ctx context.Context, sess *Session, server
 func (d *DAG) recordCoarseMemoryWrite(ctx context.Context, server, namespace string, sessState State, nowMs, expiresAtMs int64) State {
 	nsKey := server + ":" + namespace
 	curEntry, hasRAM := d.getCoarseRAM(nsKey, nowMs, 0)
+	dbLoadFailed := false
 	if !hasRAM && d.persister != nil {
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
-			mask, upd, exp, found, err := mkp.LoadMemoryTaintWithMeta(ctx, server, namespace)
+			pRec, found, err := mkp.LoadMemoryTaintWithMeta(ctx, server, namespace)
 			if err != nil {
 				// Fail closed on DB read error so a weaker write can never hide stronger persisted taint.
 				curEntry = makeMemEntry(StateTaintedSecret, nowMs, 0, false)
-			} else if found && !entryExpired(upd, exp, nowMs, 0) {
-				curEntry = makeMemEntry(State(mask)&StateMaskAll, upd, exp, true)
+				dbLoadFailed = true
+			} else if found {
+				cand := fromPersistedMemEntry(pRec, true)
+				if !memEntryExpired(cand, nowMs, 0) {
+					curEntry = cand
+				}
 			}
 		} else if mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace); err != nil {
 			curEntry = makeMemEntry(StateTaintedSecret, nowMs, 0, false)
+			dbLoadFailed = true
 		} else if found {
 			curEntry = makeMemEntry(State(mask)&StateMaskAll, nowMs, 0, true)
 		}
@@ -382,6 +417,7 @@ func (d *DAG) recordCoarseMemoryWrite(ctx context.Context, server, namespace str
 		noWriterAnchorMs: noWAnc,
 		gen:              writeGen,
 		persisted:        false,
+		needsColdMerge:   dbLoadFailed,
 	}
 	d.memoryEntries[nsKey] = entry
 	d.memoryTaint[nsKey] = nextState
@@ -391,7 +427,7 @@ func (d *DAG) recordCoarseMemoryWrite(ctx context.Context, server, namespace str
 		wCtx, cancel := detachWriteCtx(ctx)
 		var saveErr error
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
-			saveErr = mkp.SaveMemoryTaintWithTTL(wCtx, server, namespace, uint8(nextState&StateMaskAll), entry.persistedExpiry())
+			saveErr = mkp.SaveMemoryTaintWithTTL(wCtx, server, namespace, entry.toPersisted())
 		} else {
 			saveErr = d.persister.SaveMemoryTaint(wCtx, server, namespace, uint8(nextState&StateMaskAll))
 		}
@@ -413,12 +449,15 @@ func (d *DAG) recordKeyMemoryWrite(ctx context.Context, server, namespace, recor
 	curEntry, hasRAM := d.getKeyRAM(fullKey, nowMs, 0)
 	if !hasRAM && d.persister != nil {
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
-			mask, upd, exp, found, err := mkp.LoadMemoryKeyTaint(ctx, server, namespace, recordKey)
+			pRec, found, err := mkp.LoadMemoryKeyTaint(ctx, server, namespace, recordKey)
 			if err != nil {
 				// Fail closed on DB read error so a weaker write can never cache over stronger persisted taint.
 				curEntry = makeMemEntry(StateTaintedSecret, nowMs, 0, false)
-			} else if found && !entryExpired(upd, exp, nowMs, 0) {
-				curEntry = makeMemEntry(State(mask)&StateMaskAll, upd, exp, true)
+			} else if found {
+				cand := fromPersistedMemEntry(pRec, true)
+				if !memEntryExpired(cand, nowMs, 0) {
+					curEntry = cand
+				}
 			}
 		}
 	}
@@ -467,7 +506,7 @@ func (d *DAG) recordKeyMemoryWrite(ctx context.Context, server, namespace, recor
 	if d.persister != nil {
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
 			wCtx, cancel := detachWriteCtx(ctx)
-			saveErr := mkp.SaveMemoryKeyTaint(wCtx, server, namespace, recordKey, uint8(nextState&StateMaskAll), entry.persistedExpiry())
+			saveErr := mkp.SaveMemoryKeyTaint(wCtx, server, namespace, recordKey, entry.toPersisted())
 			cancel()
 			if saveErr == nil {
 				d.mu.Lock()
@@ -488,6 +527,9 @@ func (d *DAG) getCoarseRAM(nsKey string, nowMs int64, readerTTL time.Duration) (
 	legacySt, hasLegacy := d.memoryTaint[nsKey]
 	d.mu.RUnlock()
 	if hasMeta {
+		if e.needsColdMerge {
+			return memoryTaintEntry{}, false // must merge cold durable coarse state before trusting RAM alone (F3)
+		}
 		if memEntryExpired(e, nowMs, readerTTL) {
 			return memoryTaintEntry{}, true // known expired; never fall back to legacy shadow
 		}
@@ -520,55 +562,70 @@ func (d *DAG) loadCoarseMemoryState(ctx context.Context, server, namespace strin
 	if d.persister == nil {
 		return StateClean
 	}
+	var loaded memoryTaintEntry
 	if mkp, ok := d.persister.(MemoryKeyPersister); ok {
-		mask, upd, exp, found, err := mkp.LoadMemoryTaintWithMeta(ctx, server, namespace)
+		pRec, found, err := mkp.LoadMemoryTaintWithMeta(ctx, server, namespace)
 		if err != nil {
 			// Fail closed on DB read error so tainted memory is never treated as Clean.
 			return StateTaintedSecret
 		}
-		if !found || entryExpired(upd, exp, nowMs, readerTTL) {
-			return StateClean
-		}
-		st := State(mask) & StateMaskAll
-		d.mu.Lock()
-		if d.memoryEntries == nil {
-			d.memoryEntries = make(map[string]memoryTaintEntry)
-		}
-		loaded := makeMemEntry(st, upd, exp, true)
-		if cur, exists := d.memoryEntries[nsKey]; exists && !memEntryExpired(cur, nowMs, 0) {
-			merged := cur.state.Join(st)
-			mUpd, mAbsExp, mNoWTTL, mNoWAnc := mergeMemEntryLifetimes(cur, loaded)
-			d.memoryEntries[nsKey] = memoryTaintEntry{
-				state:            merged,
-				updatedAtMs:      mUpd,
-				expiresAtMs:      mAbsExp,
-				noWriterTTL:      mNoWTTL,
-				noWriterAnchorMs: mNoWAnc,
-				gen:              cur.gen,
-				persisted:        cur.persisted,
+		if found {
+			cand := fromPersistedMemEntry(pRec, true)
+			if !memEntryExpired(cand, nowMs, 0) {
+				loaded = cand
 			}
-			d.memoryTaint[nsKey] = merged
-			d.mu.Unlock()
-			return merged
 		}
+	} else {
+		mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace)
+		if err != nil {
+			return StateTaintedSecret
+		}
+		if found {
+			loaded = makeMemEntry(State(mask)&StateMaskAll, 0, 0, true)
+		}
+	}
+
+	d.mu.Lock()
+	if d.memoryEntries == nil {
+		d.memoryEntries = make(map[string]memoryTaintEntry)
+	}
+	cur, exists := d.memoryEntries[nsKey]
+	if exists && memEntryExpired(cur, nowMs, 0) {
+		cur = memoryTaintEntry{}
+		exists = false
+	}
+	var finalEntry memoryTaintEntry
+	switch {
+	case exists && loaded.state != StateClean:
+		merged := cur.state.Join(loaded.state)
+		mUpd, mAbsExp, mNoWTTL, mNoWAnc := mergeMemEntryLifetimes(cur, loaded)
+		finalEntry = memoryTaintEntry{
+			state:            merged,
+			updatedAtMs:      mUpd,
+			expiresAtMs:      mAbsExp,
+			noWriterTTL:      mNoWTTL,
+			noWriterAnchorMs: mNoWAnc,
+			gen:              cur.gen,
+			persisted:        cur.persisted,
+			needsColdMerge:   false,
+		}
+		d.memoryEntries[nsKey] = finalEntry
+		d.memoryTaint[nsKey] = merged
+	case exists:
+		cur.needsColdMerge = false
+		finalEntry = cur
+		d.memoryEntries[nsKey] = cur
+		d.memoryTaint[nsKey] = cur.state
+	case loaded.state != StateClean:
+		finalEntry = loaded
 		d.memoryEntries[nsKey] = loaded
-		d.memoryTaint[nsKey] = st
-		d.mu.Unlock()
-		return st
+		d.memoryTaint[nsKey] = loaded.state
 	}
-	mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace)
-	if err != nil {
-		return StateTaintedSecret
-	}
-	if !found {
+	d.mu.Unlock()
+	if memEntryExpired(finalEntry, nowMs, readerTTL) {
 		return StateClean
 	}
-	st := State(mask) & StateMaskAll
-	d.mu.Lock()
-	d.memoryTaint[nsKey] |= st
-	st = d.memoryTaint[nsKey]
-	d.mu.Unlock()
-	return st
+	return finalEntry.state
 }
 
 func (d *DAG) loadKeyMemoryState(ctx context.Context, server, namespace, recordKey string, nowMs int64, readerTTL time.Duration) State {
@@ -583,24 +640,27 @@ func (d *DAG) loadKeyMemoryState(ctx context.Context, server, namespace, recordK
 	if !ok {
 		return StateClean
 	}
-	mask, upd, exp, found, err := mkp.LoadMemoryKeyTaint(ctx, server, namespace, recordKey)
+	pRec, found, err := mkp.LoadMemoryKeyTaint(ctx, server, namespace, recordKey)
 	if err != nil {
 		// Fail closed on DB read error.
 		return StateTaintedSecret
 	}
-	if !found || entryExpired(upd, exp, nowMs, readerTTL) {
+	if !found {
 		return StateClean
 	}
-	st := State(mask) & StateMaskAll
+	loaded := fromPersistedMemEntry(pRec, true)
+	if memEntryExpired(loaded, nowMs, 0) {
+		return StateClean
+	}
 	d.mu.Lock()
 	if d.memoryKeyTaint == nil {
 		d.memoryKeyTaint = make(map[string]memoryTaintEntry)
 	}
-	loaded := makeMemEntry(st, upd, exp, true)
+	var finalEntry memoryTaintEntry
 	if cur, exists := d.memoryKeyTaint[fullKey]; exists && !memEntryExpired(cur, nowMs, 0) {
-		merged := cur.state.Join(st)
+		merged := cur.state.Join(loaded.state)
 		mUpd, mAbsExp, mNoWTTL, mNoWAnc := mergeMemEntryLifetimes(cur, loaded)
-		d.memoryKeyTaint[fullKey] = memoryTaintEntry{
+		finalEntry = memoryTaintEntry{
 			state:            merged,
 			updatedAtMs:      mUpd,
 			expiresAtMs:      mAbsExp,
@@ -609,13 +669,17 @@ func (d *DAG) loadKeyMemoryState(ctx context.Context, server, namespace, recordK
 			gen:              cur.gen,
 			persisted:        cur.persisted,
 		}
-		d.mu.Unlock()
-		return merged
+		d.memoryKeyTaint[fullKey] = finalEntry
+	} else {
+		d.ensureMemoryKeyCapacityLocked(nowMs)
+		finalEntry = loaded
+		d.memoryKeyTaint[fullKey] = loaded
 	}
-	d.ensureMemoryKeyCapacityLocked(nowMs)
-	d.memoryKeyTaint[fullKey] = loaded
 	d.mu.Unlock()
-	return st
+	if memEntryExpired(finalEntry, nowMs, readerTTL) {
+		return StateClean
+	}
+	return finalEntry.state
 }
 
 func (d *DAG) loadAnyKeyMemoryState(ctx context.Context, server, namespace string, nowMs int64, readerTTL time.Duration) State {

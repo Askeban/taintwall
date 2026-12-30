@@ -85,21 +85,25 @@ CREATE TABLE IF NOT EXISTS session_states (
 );
 
 CREATE TABLE IF NOT EXISTS memory_taint (
-    server_name TEXT NOT NULL,
-    namespace   TEXT NOT NULL,
-    state_mask  INTEGER NOT NULL DEFAULT 0,
-    updated_at  INTEGER NOT NULL,
-    expires_at  INTEGER NOT NULL DEFAULT 0,
+    server_name      TEXT NOT NULL,
+    namespace        TEXT NOT NULL,
+    state_mask       INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL DEFAULT 0,
+    no_writer_ttl    INTEGER NOT NULL DEFAULT 0,
+    no_writer_anchor INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (server_name, namespace)
 );
 
 CREATE TABLE IF NOT EXISTS memory_key_taint (
-    server_name TEXT NOT NULL,
-    namespace   TEXT NOT NULL,
-    record_key  TEXT NOT NULL,
-    state_mask  INTEGER NOT NULL DEFAULT 0,
-    updated_at  INTEGER NOT NULL,
-    expires_at  INTEGER NOT NULL DEFAULT 0,
+    server_name      TEXT NOT NULL,
+    namespace        TEXT NOT NULL,
+    record_key       TEXT NOT NULL,
+    state_mask       INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL DEFAULT 0,
+    no_writer_ttl    INTEGER NOT NULL DEFAULT 0,
+    no_writer_anchor INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (server_name, namespace, record_key)
 );
 CREATE INDEX IF NOT EXISTS idx_memory_key_taint_ns ON memory_key_taint(server_name, namespace);
@@ -315,6 +319,10 @@ func Open(dbPath string) (*Store, error) {
 		{"session_states", "principal_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"approvals", "context_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"memory_taint", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"memory_taint", "no_writer_ttl", "INTEGER NOT NULL DEFAULT 0"},
+		{"memory_taint", "no_writer_anchor", "INTEGER NOT NULL DEFAULT 0"},
+		{"memory_key_taint", "no_writer_ttl", "INTEGER NOT NULL DEFAULT 0"},
+		{"memory_key_taint", "no_writer_anchor", "INTEGER NOT NULL DEFAULT 0"},
 		{"session_states", "declared_principal_tier", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "trace_id", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "trace_correlated", "INTEGER NOT NULL DEFAULT 0"},

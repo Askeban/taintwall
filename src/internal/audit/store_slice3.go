@@ -915,78 +915,120 @@ FROM session_states WHERE session_id = ?
 	return tier, role, lockInt != 0, true, nil
 }
 
-// LoadMemoryTaintWithMeta loads coarse namespace taint along with updated_at and expires_at metadata (RFC-006).
-func (s *Store) LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (stateMask uint8, updatedAtMs, expiresAtMs int64, found bool, err error) {
+// LoadMemoryTaintWithMeta loads coarse namespace taint along with dual-lifetime metadata (RFC-006).
+func (s *Store) LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (taint.PersistedMemoryTaint, bool, error) {
 	if s == nil || s.db == nil {
-		return 0, 0, 0, false, nil
+		return taint.PersistedMemoryTaint{}, false, nil
 	}
-	var mask int
-	err = s.db.QueryRowContext(ctx,
-		`SELECT state_mask, updated_at, expires_at FROM memory_taint WHERE server_name = ? AND namespace = ?`,
+	var mask, noWTTL int
+	var upd, exp, noWAnc int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor FROM memory_taint WHERE server_name = ? AND namespace = ?`,
 		server, namespace,
-	).Scan(&mask, &updatedAtMs, &expiresAtMs)
+	).Scan(&mask, &upd, &exp, &noWTTL, &noWAnc)
 	if err == sql.ErrNoRows {
-		return 0, 0, 0, false, nil
+		return taint.PersistedMemoryTaint{}, false, nil
 	}
 	if err != nil {
-		return 0, 0, 0, false, err
+		return taint.PersistedMemoryTaint{}, false, err
 	}
-	return uint8(mask), updatedAtMs, expiresAtMs, true, nil
+	return taint.PersistedMemoryTaint{
+		StateMask:        uint8(mask),
+		UpdatedAtMs:      upd,
+		ExpiresAtMs:      exp,
+		NoWriterTTL:      noWTTL != 0,
+		NoWriterAnchorMs: noWAnc,
+	}, true, nil
 }
 
-// SaveMemoryTaintWithTTL monotonically joins and persists coarse namespace taint with optional expiry (RFC-006).
-func (s *Store) SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, stateMask uint8, expiresAtMs int64) error {
+// SaveMemoryTaintWithTTL monotonically joins and persists coarse namespace taint preserving both
+// positive absolute expiry and no-writer-TTL reader anchor independently (RFC-006).
+func (s *Store) SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, entry taint.PersistedMemoryTaint) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	nowMs := time.Now().UnixMilli()
+	upd := entry.UpdatedAtMs
+	if upd <= 0 {
+		upd = time.Now().UnixMilli()
+	}
+	noWInt := 0
+	noWAnc := entry.NoWriterAnchorMs
+	if entry.NoWriterTTL || (entry.ExpiresAtMs == 0 && entry.StateMask != 0) {
+		noWInt = 1
+		if noWAnc == 0 {
+			noWAnc = upd
+		}
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO memory_taint (server_name, namespace, state_mask, updated_at, expires_at)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO memory_taint (server_name, namespace, state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(server_name, namespace) DO UPDATE SET
     state_mask = CASE
-        WHEN memory_taint.expires_at > 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.state_mask
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.state_mask
         ELSE memory_taint.state_mask | excluded.state_mask
     END,
     expires_at = CASE
-        WHEN memory_taint.expires_at > 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.expires_at
-        WHEN memory_taint.expires_at = 0 OR excluded.expires_at = 0 THEN 0
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.expires_at
         WHEN excluded.expires_at > memory_taint.expires_at THEN excluded.expires_at
         ELSE memory_taint.expires_at
     END,
-    updated_at = excluded.updated_at
-`, server, namespace, int(stateMask), nowMs, expiresAtMs)
+    no_writer_ttl = CASE
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_ttl
+        WHEN memory_taint.no_writer_ttl != 0 OR (memory_taint.expires_at = 0 AND memory_taint.state_mask != 0) OR excluded.no_writer_ttl != 0 THEN 1
+        ELSE 0
+    END,
+    no_writer_anchor = CASE
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_anchor
+        ELSE MAX(
+            CASE
+                WHEN memory_taint.no_writer_ttl != 0 THEN (CASE WHEN memory_taint.no_writer_anchor > 0 THEN memory_taint.no_writer_anchor ELSE memory_taint.updated_at END)
+                WHEN memory_taint.expires_at = 0 AND memory_taint.state_mask != 0 THEN memory_taint.updated_at
+                ELSE 0
+            END,
+            excluded.no_writer_anchor
+        )
+    END,
+    updated_at = MAX(memory_taint.updated_at, excluded.updated_at)
+`, server, namespace, int(entry.StateMask), upd, entry.ExpiresAtMs, noWInt, noWAnc)
 	return err
 }
 
-// LoadMemoryKeyTaint loads per-record key-scoped memory taint from SQLite memory_key_taint (RFC-006).
-func (s *Store) LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (stateMask uint8, updatedAtMs, expiresAtMs int64, found bool, err error) {
+// LoadMemoryKeyTaint loads per-record key-scoped memory taint with dual-lifetime metadata (RFC-006).
+func (s *Store) LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (taint.PersistedMemoryTaint, bool, error) {
 	if s == nil || s.db == nil {
-		return 0, 0, 0, false, nil
+		return taint.PersistedMemoryTaint{}, false, nil
 	}
-	var mask int
-	err = s.db.QueryRowContext(ctx,
-		`SELECT state_mask, updated_at, expires_at FROM memory_key_taint WHERE server_name = ? AND namespace = ? AND record_key = ?`,
+	var mask, noWTTL int
+	var upd, exp, noWAnc int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor FROM memory_key_taint WHERE server_name = ? AND namespace = ? AND record_key = ?`,
 		server, namespace, recordKey,
-	).Scan(&mask, &updatedAtMs, &expiresAtMs)
+	).Scan(&mask, &upd, &exp, &noWTTL, &noWAnc)
 	if err == sql.ErrNoRows {
-		return 0, 0, 0, false, nil
+		return taint.PersistedMemoryTaint{}, false, nil
 	}
 	if err != nil {
-		return 0, 0, 0, false, err
+		return taint.PersistedMemoryTaint{}, false, err
 	}
-	return uint8(mask), updatedAtMs, expiresAtMs, true, nil
+	return taint.PersistedMemoryTaint{
+		StateMask:        uint8(mask),
+		UpdatedAtMs:      upd,
+		ExpiresAtMs:      exp,
+		NoWriterTTL:      noWTTL != 0,
+		NoWriterAnchorMs: noWAnc,
+	}, true, nil
 }
 
-// LoadMemoryAnyKeyTaint joins all non-expired key-scoped taint entries for (server, namespace) (RFC-006 fail-closed bulk read).
+// LoadMemoryAnyKeyTaint joins all non-expired key-scoped taint entries for (server, namespace)
+// using the same dual-lifetime rule as RAM memEntryExpired (RFC-006 fail-closed bulk read).
 func (s *Store) LoadMemoryAnyKeyTaint(ctx context.Context, server, namespace string, nowMs, maxAgeMs int64) (uint8, error) {
 	if s == nil || s.db == nil {
 		return 0, nil
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT state_mask, updated_at, expires_at FROM memory_key_taint WHERE server_name = ? AND namespace = ?`,
+		`SELECT state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor FROM memory_key_taint WHERE server_name = ? AND namespace = ?`,
 		server, namespace,
 	)
 	if err != nil {
@@ -995,15 +1037,22 @@ func (s *Store) LoadMemoryAnyKeyTaint(ctx context.Context, server, namespace str
 	defer rows.Close()
 	var acc uint8
 	for rows.Next() {
-		var mask int
-		var upd, exp int64
-		if err := rows.Scan(&mask, &upd, &exp); err != nil {
+		var mask, noWTTL int
+		var upd, exp, noWAnc int64
+		if err := rows.Scan(&mask, &upd, &exp, &noWTTL, &noWAnc); err != nil {
 			return 0, err
 		}
-		if exp > 0 && nowMs >= exp {
+		if mask == 0 {
 			continue
 		}
-		if exp == 0 && maxAgeMs > 0 && upd > 0 && nowMs >= upd+maxAgeMs {
+		aliveByAbs := exp > 0 && nowMs < exp
+		isNoW := noWTTL != 0 || exp == 0
+		anchor := noWAnc
+		if anchor == 0 {
+			anchor = upd
+		}
+		aliveByNoW := isNoW && (maxAgeMs <= 0 || anchor == 0 || nowMs < anchor+maxAgeMs)
+		if !aliveByAbs && !aliveByNoW {
 			continue
 		}
 		acc |= uint8(mask)
@@ -1011,30 +1060,57 @@ func (s *Store) LoadMemoryAnyKeyTaint(ctx context.Context, server, namespace str
 	return acc, rows.Err()
 }
 
-// SaveMemoryKeyTaint monotonically joins and persists key-scoped memory taint with optional expiry (RFC-006).
-func (s *Store) SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, stateMask uint8, expiresAtMs int64) error {
+// SaveMemoryKeyTaint monotonically joins and persists key-scoped memory taint preserving both
+// positive absolute expiry and no-writer-TTL reader anchor independently (RFC-006).
+func (s *Store) SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, entry taint.PersistedMemoryTaint) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	nowMs := time.Now().UnixMilli()
+	upd := entry.UpdatedAtMs
+	if upd <= 0 {
+		upd = time.Now().UnixMilli()
+	}
+	noWInt := 0
+	noWAnc := entry.NoWriterAnchorMs
+	if entry.NoWriterTTL || (entry.ExpiresAtMs == 0 && entry.StateMask != 0) {
+		noWInt = 1
+		if noWAnc == 0 {
+			noWAnc = upd
+		}
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO memory_key_taint (server_name, namespace, record_key, state_mask, updated_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO memory_key_taint (server_name, namespace, record_key, state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(server_name, namespace, record_key) DO UPDATE SET
     state_mask = CASE
-        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.state_mask
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.state_mask
         ELSE memory_key_taint.state_mask | excluded.state_mask
     END,
     expires_at = CASE
-        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.expires_at
-        WHEN memory_key_taint.expires_at = 0 OR excluded.expires_at = 0 THEN 0
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.expires_at
         WHEN excluded.expires_at > memory_key_taint.expires_at THEN excluded.expires_at
         ELSE memory_key_taint.expires_at
     END,
-    updated_at = excluded.updated_at
-`, server, namespace, recordKey, int(stateMask), nowMs, expiresAtMs)
+    no_writer_ttl = CASE
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_ttl
+        WHEN memory_key_taint.no_writer_ttl != 0 OR (memory_key_taint.expires_at = 0 AND memory_key_taint.state_mask != 0) OR excluded.no_writer_ttl != 0 THEN 1
+        ELSE 0
+    END,
+    no_writer_anchor = CASE
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_anchor
+        ELSE MAX(
+            CASE
+                WHEN memory_key_taint.no_writer_ttl != 0 THEN (CASE WHEN memory_key_taint.no_writer_anchor > 0 THEN memory_key_taint.no_writer_anchor ELSE memory_key_taint.updated_at END)
+                WHEN memory_key_taint.expires_at = 0 AND memory_key_taint.state_mask != 0 THEN memory_key_taint.updated_at
+                ELSE 0
+            END,
+            excluded.no_writer_anchor
+        )
+    END,
+    updated_at = MAX(memory_key_taint.updated_at, excluded.updated_at)
+`, server, namespace, recordKey, int(entry.StateMask), upd, entry.ExpiresAtMs, noWInt, noWAnc)
 	return err
 }
 

@@ -122,10 +122,10 @@ func (g *gateMemPersister) LoadMemoryTaint(context.Context, string, string) (uin
 	return 0, false, nil
 }
 func (g *gateMemPersister) SaveMemoryTaint(context.Context, string, string, uint8) error { return nil }
-func (g *gateMemPersister) LoadMemoryTaintWithMeta(context.Context, string, string) (uint8, int64, int64, bool, error) {
-	return 0, 0, 0, false, nil
+func (g *gateMemPersister) LoadMemoryTaintWithMeta(context.Context, string, string) (PersistedMemoryTaint, bool, error) {
+	return PersistedMemoryTaint{}, false, nil
 }
-func (g *gateMemPersister) SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, stateMask uint8, expiresAtMs int64) error {
+func (g *gateMemPersister) SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, entry PersistedMemoryTaint) error {
 	g.mu.Lock()
 	g.coarseCalls++
 	call := g.coarseCalls
@@ -137,13 +137,13 @@ func (g *gateMemPersister) SaveMemoryTaintWithTTL(ctx context.Context, server, n
 	}
 	return errors.New("simulated DB failure for newer coarse write B")
 }
-func (g *gateMemPersister) LoadMemoryKeyTaint(context.Context, string, string, string) (uint8, int64, int64, bool, error) {
-	return 0, 0, 0, false, nil
+func (g *gateMemPersister) LoadMemoryKeyTaint(context.Context, string, string, string) (PersistedMemoryTaint, bool, error) {
+	return PersistedMemoryTaint{}, false, nil
 }
 func (g *gateMemPersister) LoadMemoryAnyKeyTaint(context.Context, string, string, int64, int64) (uint8, error) {
 	return 0, nil
 }
-func (g *gateMemPersister) SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, stateMask uint8, expiresAtMs int64) error {
+func (g *gateMemPersister) SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, entry PersistedMemoryTaint) error {
 	g.mu.Lock()
 	g.keyCalls++
 	call := g.keyCalls
@@ -322,4 +322,128 @@ func TestR9_UnownedAggregateTraceBitsPreservedForFreshPeer(t *testing.T) {
 			t.Fatalf("control regression: single-session self-only trace falsely imported __trace__")
 		}
 	}
+}
+
+type coldCoarsePersister struct {
+	mu       sync.Mutex
+	failLoad bool
+	coarse   map[string]PersistedMemoryTaint
+}
+
+func (c *coldCoarsePersister) LoadSessionState(context.Context, string) (string, uint8, bool, error) {
+	return "", 0, false, nil
+}
+func (c *coldCoarsePersister) SaveSessionState(context.Context, string, string, uint8) error {
+	return nil
+}
+func (c *coldCoarsePersister) LoadMemoryTaint(context.Context, string, string) (uint8, bool, error) {
+	return 0, false, nil
+}
+func (c *coldCoarsePersister) SaveMemoryTaint(context.Context, string, string, uint8) error {
+	return nil
+}
+func (c *coldCoarsePersister) LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (PersistedMemoryTaint, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failLoad {
+		return PersistedMemoryTaint{}, false, errors.New("injected coarse load failure")
+	}
+	v, ok := c.coarse[server+":"+namespace]
+	return v, ok, nil
+}
+func (c *coldCoarsePersister) SaveMemoryTaintWithTTL(context.Context, string, string, PersistedMemoryTaint) error {
+	return errors.New("simulated save failure")
+}
+func (c *coldCoarsePersister) LoadMemoryKeyTaint(context.Context, string, string, string) (PersistedMemoryTaint, bool, error) {
+	return PersistedMemoryTaint{}, false, nil
+}
+func (c *coldCoarsePersister) LoadMemoryAnyKeyTaint(context.Context, string, string, int64, int64) (uint8, error) {
+	return 0, nil
+}
+func (c *coldCoarsePersister) SaveMemoryKeyTaint(context.Context, string, string, string, PersistedMemoryTaint) error {
+	return errors.New("simulated key save failure")
+}
+
+// TestF3_PromotedUnpersistedKeyPreservesColdCoarseTaint verifies Round-3 Finding #3 (CWE-636):
+// promoting an unpersisted key (StateTainted) into an empty RAM coarse cache MUST merge any
+// stronger cold durable coarse state (StateTaintedSecret), fail closed on load error, and keep
+// the promoted state when no durable coarse row exists.
+func TestF3_PromotedUnpersistedKeyPreservesColdCoarseTaint(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	oneHourMs := time.Hour.Milliseconds()
+
+	t.Run("MergesStrongerColdCoarseState", func(t *testing.T) {
+		cp := &coldCoarsePersister{
+			coarse: map[string]PersistedMemoryTaint{
+				"corp:ns_cold": {
+					StateMask:        uint8(StateTaintedSecret),
+					UpdatedAtMs:      now - 1000,
+					ExpiresAtMs:      now + oneHourMs,
+					NoWriterTTL:      false,
+					NoWriterAnchorMs: 0,
+				},
+			},
+		}
+		d := NewDAG(time.Hour, time.Second, cp)
+		d.mu.Lock()
+		d.memoryKeyTaint = make(map[string]memoryTaintEntry, maxMemoryKeyEntries)
+		d.memoryKeyTaint["corp:ns_cold\x00k_old"] = makeMemEntry(StateTainted, now-5000, now+oneHourMs, false)
+		for i := 1; i < maxMemoryKeyEntries; i++ {
+			d.memoryKeyTaint[fmt.Sprintf("corp:ns_other\x00k_%d", i)] = makeMemEntry(StateTainted, now+int64(i), now+oneHourMs, false)
+		}
+		d.ensureMemoryKeyCapacityLocked(now)
+		promoted := d.memoryEntries["corp:ns_cold"]
+		d.mu.Unlock()
+
+		if !promoted.needsColdMerge {
+			t.Fatalf("expected promoted coarse entry to set needsColdMerge=true when cold store exists")
+		}
+		got := d.loadCoarseMemoryState(ctx, "corp", "ns_cold", now+100, time.Minute)
+		if got != StateTaintedSecret {
+			t.Fatalf("F3 regression: promoted key masked cold coarse StateTaintedSecret, got %v", got)
+		}
+	})
+
+	t.Run("FailsClosedOnColdLoadErrorAndRetainsMarker", func(t *testing.T) {
+		cp := &coldCoarsePersister{failLoad: true}
+		d := NewDAG(time.Hour, time.Second, cp)
+		d.mu.Lock()
+		d.memoryKeyTaint = make(map[string]memoryTaintEntry, maxMemoryKeyEntries)
+		d.memoryKeyTaint["corp:ns_err\x00k_old"] = makeMemEntry(StateTainted, now-5000, now+oneHourMs, false)
+		for i := 1; i < maxMemoryKeyEntries; i++ {
+			d.memoryKeyTaint[fmt.Sprintf("corp:ns_other\x00k_%d", i)] = makeMemEntry(StateTainted, now+int64(i), now+oneHourMs, false)
+		}
+		d.ensureMemoryKeyCapacityLocked(now)
+		d.mu.Unlock()
+
+		got := d.loadCoarseMemoryState(ctx, "corp", "ns_err", now+100, time.Minute)
+		if got != StateTaintedSecret {
+			t.Fatalf("F3 regression: DB error on cold merge must fail closed to StateTaintedSecret, got %v", got)
+		}
+		d.mu.RLock()
+		stillNeeds := d.memoryEntries["corp:ns_err"].needsColdMerge
+		d.mu.RUnlock()
+		if !stillNeeds {
+			t.Fatalf("expected needsColdMerge to remain true after DB load error")
+		}
+	})
+
+	t.Run("PreservesPromotedStateWhenColdStoreHasNoRow", func(t *testing.T) {
+		cp := &coldCoarsePersister{}
+		d := NewDAG(time.Hour, time.Second, cp)
+		d.mu.Lock()
+		d.memoryKeyTaint = make(map[string]memoryTaintEntry, maxMemoryKeyEntries)
+		d.memoryKeyTaint["corp:ns_empty\x00k_old"] = makeMemEntry(StateTainted, now-5000, now+oneHourMs, false)
+		for i := 1; i < maxMemoryKeyEntries; i++ {
+			d.memoryKeyTaint[fmt.Sprintf("corp:ns_other\x00k_%d", i)] = makeMemEntry(StateTainted, now+int64(i), now+oneHourMs, false)
+		}
+		d.ensureMemoryKeyCapacityLocked(now)
+		d.mu.Unlock()
+
+		got := d.loadCoarseMemoryState(ctx, "corp", "ns_empty", now+100, time.Minute)
+		if got != StateTainted {
+			t.Fatalf("F3 regression: promoted key state lost when cold store had no coarse row, got %v", got)
+		}
+	})
 }

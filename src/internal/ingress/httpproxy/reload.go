@@ -391,6 +391,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 	}
 	if p.dag != nil {
 		p.dag.SetTrustedTargets(nextCfg.TrustedTargets)
+		p.dag.SetTraceCorrelationEnabled(nextCfg.Auth.CorrelateByTraceparent)
 	}
 
 	res := PolicyReloadResult{

@@ -854,21 +854,39 @@ func (s *Session) SetTailScanState(count int, prefixHash [32]byte) {
 
 // DAG manages all active sessions, sub-agent inheritance, F06 barriers, and memory taint.
 type DAG struct {
-	mu              sync.RWMutex
-	killSyncMu      sync.Mutex
-	lastDataVersion int64
-	sessions        map[string]*Session
-	memoryTaint     map[string]State
-	memoryEntries   map[string]memoryTaintEntry
-	memoryKeyTaint  map[string]memoryTaintEntry
-	memWriteGen     uint64
-	traceStates     map[string]*traceRecord
-	trustedTargets  map[string]struct{}
-	killedSessions  map[string]PersistedKill
-	killedAgents    map[string]PersistedKill
-	ttl             time.Duration
-	barrierTimeout  time.Duration
-	persister       Persister
+	mu                      sync.RWMutex
+	killSyncMu              sync.Mutex
+	lastDataVersion         int64
+	sessions                map[string]*Session
+	memoryTaint             map[string]State
+	memoryEntries           map[string]memoryTaintEntry
+	memoryKeyTaint          map[string]memoryTaintEntry
+	memWriteGen             uint64
+	traceStates             map[string]*traceRecord
+	trustedTargets          map[string]struct{}
+	killedSessions          map[string]PersistedKill
+	killedAgents            map[string]PersistedKill
+	ttl                     time.Duration
+	barrierTimeout          time.Duration
+	persister               Persister
+	traceCorrelationEnabled atomic.Bool
+}
+
+// SetTraceCorrelationEnabled toggles runtime W3C traceparent correlation effects
+// (tier clamping and trace updates) without altering already-persisted session bindings or tiers.
+func (d *DAG) SetTraceCorrelationEnabled(enabled bool) {
+	if d == nil {
+		return
+	}
+	d.traceCorrelationEnabled.Store(enabled)
+}
+
+// TraceCorrelationEnabled reports whether runtime trace correlation effects are active.
+func (d *DAG) TraceCorrelationEnabled() bool {
+	if d == nil {
+		return false
+	}
+	return d.traceCorrelationEnabled.Load()
 }
 
 // SetTrustedTargets configures explicit taintwall.yaml trusted_targets for M1 entity extraction.
@@ -912,6 +930,7 @@ func NewDAG(ttl, barrierTimeout time.Duration, persister Persister) *DAG {
 		barrierTimeout: barrierTimeout,
 		persister:      persister,
 	}
+	d.traceCorrelationEnabled.Store(true)
 	_ = d.InitKills(context.Background())
 	return d
 }
@@ -1775,7 +1794,7 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 		_ = d.persister.SaveSessionState(ctx, sid, psid, uint8(newState&StateMaskAll))
 		d.PersistSessionMeta(ctx, sess)
 	}
-	if tCorr && tid != "" && kind != "trace_peer" {
+	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
 		_, _, _, _ = d.publishTraceUpdate(ctx, tid, newState, "", false, sid, aid, injCopy, tTTL)
 	}
 	return newState
@@ -1828,7 +1847,7 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 		}
 		d.PersistSessionMeta(ctx, sess)
 	}
-	if tCorr && tid != "" && kind != "trace_peer" {
+	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
 		_, _, _, _ = d.publishTraceUpdate(ctx, tid, newState, "", false, sid, aid, injCopy, tTTL)
 	}
 	return newState, nil
@@ -2056,7 +2075,7 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 			normTier = config.MinTrustTier(pTier, normTier)
 		}
 	}
-	if traceCorrForTier && traceIDForTier != "" && d != nil {
+	if d != nil && d.TraceCorrelationEnabled() && traceCorrForTier && traceIDForTier != "" {
 		if tTier, ok := d.LookupTraceMinTier(ctx, traceIDForTier); ok {
 			normTier = config.MinTrustTier(tTier, normTier)
 		}
@@ -2172,7 +2191,7 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 			_ = d.persister.SaveSessionState(ctx, sidCopy, pidCopy, masked)
 		}
 	}
-	if d != nil && traceCorrCopy && traceIDCopy != "" {
+	if d != nil && d.TraceCorrelationEnabled() && traceCorrCopy && traceIDCopy != "" {
 		_, _, _, _ = d.publishTraceUpdate(ctx, traceIDCopy, stCopy, lockedTier, false, sidCopy, aidCopy, injCopy, traceTTLCopy)
 	}
 	return nil

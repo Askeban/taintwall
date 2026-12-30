@@ -1948,3 +1948,101 @@ func TestRFC006_Round4CodeRabbitRegressions(t *testing.T) {
 		_ = px2
 	})
 }
+
+type flakyAtomicSessionPersister struct {
+	*audit.Store
+	mu             sync.Mutex
+	failAtomicLeft int
+}
+
+func (f *flakyAtomicSessionPersister) SaveSessionStatesAtomic(ctx context.Context, sessionID, parentID string, stateMask, localStateMask uint8) error {
+	f.mu.Lock()
+	if f.failAtomicLeft > 0 {
+		f.failAtomicLeft--
+		f.mu.Unlock()
+		return errors.New("injected atomic session state save failure")
+	}
+	f.mu.Unlock()
+	return f.Store.SaveSessionStatesAtomic(ctx, sessionID, parentID, stateMask, localStateMask)
+}
+
+// TestRFC006_Round5CodeRabbitRegressions verifies Round-5 Minor:
+// aggregate state_mask and local_state_mask persist atomically in a single SQLite statement,
+// failed saves retry / pin stateDirty (preventing idle eviction and failing closed on correlation),
+// and after restore + trace expiry a fresh peer receives the locally acquired taint without self-echo.
+func TestRFC006_Round5CodeRabbitRegressions(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "r5_atomic.db")
+	store, err := audit.Open(dbPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 1. Transient failure on first atomic write -> JoinState's detached retry commits BOTH masks atomically!
+	flaky := &flakyAtomicSessionPersister{Store: store, failAtomicLeft: 1}
+	dag1 := taint.NewDAG(50*time.Millisecond, time.Second, flaky)
+	sessA, _, err := dag1.GetOrCreateSession(ctx, "r5-orig-sess1", "", "agent-a", config.PresetMedium)
+	if err != nil {
+		t.Fatalf("GetOrCreateSession A: %v", err)
+	}
+	// Reset counter right before JoinState so first atomic write fails and immediate retry succeeds.
+	flaky.mu.Lock()
+	flaky.failAtomicLeft = 1
+	flaky.mu.Unlock()
+	dag1.JoinState(ctx, sessA, taint.StateTainted, "mcp_tool", "corp", "read_ticket", "")
+
+	// Persistent failure (both attempts fail) -> EvictIdle MUST NOT evict dirty session, and Correlate MUST fail closed!
+	flaky.mu.Lock()
+	flaky.failAtomicLeft = 10
+	flaky.mu.Unlock()
+	dag1.JoinState(ctx, sessA, taint.StateSensitive, "mcp_tool", "corp", "read_secret", "")
+	if evicted := dag1.EvictIdle(ctx, time.Now().Add(time.Hour)); evicted != 0 {
+		t.Fatalf("R5 regression: EvictIdle evicted session despite unsaved stateDirty! evicted=%d", evicted)
+	}
+	if err := dag1.CorrelateSessionWithTrace(ctx, sessA, "r5-trace-dirty", false, time.Minute); err == nil {
+		t.Fatalf("R5 regression: CorrelateSessionWithTrace succeeded while dirty session state could not persist")
+	}
+
+	// Storage recovers -> CorrelateSessionWithTrace flushes dirty atomic state (both masks = Tainted+Sensitive)!
+	flaky.mu.Lock()
+	flaky.failAtomicLeft = 0
+	flaky.mu.Unlock()
+	shortTrace := "r5-trace-expiring"
+	if err := dag1.CorrelateSessionWithTrace(ctx, sessA, shortTrace, false, 40*time.Millisecond); err != nil {
+		t.Fatalf("CorrelateSessionWithTrace after recovery: %v", err)
+	}
+
+	// Let trace expire, then simulate cold restart (fresh DAG on same SQLite DB)!
+	time.Sleep(70 * time.Millisecond)
+	dag2 := taint.NewDAG(time.Hour, time.Second, store)
+	sessARestored, _, err := dag2.GetOrCreateSession(ctx, "r5-orig-sess1", "", "agent-a", config.PresetMedium)
+	if err != nil {
+		t.Fatalf("restore A: %v", err)
+	}
+	// Re-correlate restored A onto a fresh trace (shortTrace expired) and correlate fresh peer B!
+	if err := dag2.CorrelateSessionWithTrace(ctx, sessARestored, shortTrace, false, time.Minute); err != nil {
+		t.Fatalf("re-correlate restored A: %v", err)
+	}
+	// Originating session A MUST NOT re-import its own contribution as __trace__!
+	for _, src := range sessARestored.TaintSources() {
+		if src == "__trace__" {
+			t.Fatalf("R5 regression: originator A self-imported __trace__ after restore!")
+		}
+	}
+	sessPeer, _, err := dag2.GetOrCreateSession(ctx, "r5-fresh-peer", "", "agent-b", config.PresetMedium)
+	if err != nil {
+		t.Fatalf("GetOrCreateSession peer: %v", err)
+	}
+	if err := dag2.CorrelateSessionWithTrace(ctx, sessPeer, shortTrace, false, time.Minute); err != nil {
+		t.Fatalf("Correlate fresh peer: %v", err)
+	}
+	if got := sessPeer.State(); got != taint.StateTaintedSensitive {
+		t.Fatalf("R5 regression: fresh peer missed locally acquired taint after restore + trace expiry: got %v, want Tainted+Sensitive", got)
+	}
+	// Verify peer's persisted local_state_mask stayed 0 (distinct from aggregate state_mask=3) on trace_peer import!
+	lMask, lTracked, err := store.LoadSessionLocalState(ctx, "r5-fresh-peer")
+	if err != nil || !lTracked || lMask != 0 {
+		t.Fatalf("R5 regression: peer local_state_mask polluted by trace_peer import! mask=%d tracked=%v err=%v", lMask, lTracked, err)
+	}
+}

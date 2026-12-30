@@ -182,9 +182,15 @@ type SessionBindingPersister interface {
 	LoadSessionBinding(ctx context.Context, sessionID string) (declaredTier, traceID string, traceCorrelated, strictScopeAncestors, found bool, err error)
 }
 
-// LocalStatePersister persists locally acquired session taint separately from trace-imported taint (RFC-006 M4).
+// Mask returns the bounded 3-bit lattice mask as uint8 (State is already uint8).
+func (s State) Mask() uint8 {
+	return byte(s & StateMaskAll)
+}
+
+// LocalStatePersister atomically persists both aggregate session taint and locally acquired
+// session taint in a single database statement so a partial write can never leave local_state_mask stale (RFC-006).
 type LocalStatePersister interface {
-	SaveSessionLocalState(ctx context.Context, sessionID string, localStateMask uint8) error
+	SaveSessionStatesAtomic(ctx context.Context, sessionID, parentID string, stateMask, localStateMask uint8) error
 	LoadSessionLocalState(ctx context.Context, sessionID string) (localStateMask uint8, tracked bool, err error)
 }
 
@@ -235,6 +241,7 @@ type Session struct {
 	principalReady        chan struct{}
 	state                 State
 	localState            State // locally acquired taint (excludes purely trace-imported taint; RFC-006 M4)
+	stateDirty            bool  // true when last durable session state save failed (pins in RAM & retried before correlation)
 	turn                  int
 	nodeSeq               int
 	ancestors             []AncestorNode
@@ -873,6 +880,7 @@ type DAG struct {
 	memWriteGen             uint64
 	traceStates             map[string]*traceRecord
 	traceWriteGen           uint64
+	onTracePreLock          func() // optional test-only hook fired between RLock check and Lock in publishTraceUpdate
 	trustedTargets          map[string]struct{}
 	killedSessions          map[string]PersistedKill
 	killedAgents            map[string]PersistedKill
@@ -1577,12 +1585,13 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	d.mu.Unlock()
 
 	if d.persister != nil {
-		_ = d.persister.SaveSessionState(ctx, sid, parentSID, uint8(initState))
-		if lp, ok := d.persister.(LocalStatePersister); ok {
+		sess.mu.Lock()
+		localStInit := sess.localState
+		sess.mu.Unlock()
+		if err := d.saveSessionStates(ctx, sid, parentSID, initState, localStInit); err != nil {
 			sess.mu.Lock()
-			localMask := uint8(sess.localState & StateMaskAll)
+			sess.stateDirty = true
 			sess.mu.Unlock()
-			_ = lp.SaveSessionLocalState(ctx, sid, localMask)
 		}
 		d.PersistSessionMeta(ctx, sess)
 	}
@@ -1755,36 +1764,94 @@ func (d *DAG) ListSessions() []SessionSnapshot {
 	return out
 }
 
-// EvictIdle removes sessions idle past TTL from RAM after persisting their state to SQLite.
+// saveSessionStates atomically persists both aggregate state and localState via LocalStatePersister
+// (single SQLite statement) or falls back to SaveSessionState for legacy persisters.
+func (d *DAG) saveSessionStates(ctx context.Context, sid, psid string, aggState, localState State) error {
+	if d == nil || d.persister == nil || sid == "" {
+		return nil
+	}
+	wCtx, cancel := detachWriteCtx(ctx)
+	defer cancel()
+	if lp, ok := d.persister.(LocalStatePersister); ok {
+		return lp.SaveSessionStatesAtomic(wCtx, sid, psid, aggState.Mask(), localState.Mask())
+	}
+	return d.persister.SaveSessionState(wCtx, sid, psid, aggState.Mask())
+}
+
+// flushDirtySessionState retries persisting a session whose previous durable save failed.
+func (d *DAG) flushDirtySessionState(ctx context.Context, sess *Session) error {
+	if d == nil || d.persister == nil || sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	if !sess.stateDirty {
+		sess.mu.Unlock()
+		return nil
+	}
+	sid, psid, aggSt, localSt := sess.id, sess.parentID, sess.state, sess.localState
+	sess.mu.Unlock()
+	if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
+		return err
+	}
+	sess.mu.Lock()
+	if sess.state == aggSt && sess.localState == localSt {
+		sess.stateDirty = false
+	}
+	sess.mu.Unlock()
+	return nil
+}
+
+// EvictIdle removes sessions idle past TTL from RAM only after atomically persisting their state to SQLite.
 func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
-	d.mu.Lock()
-	var evicted []*Session
-	for sid, s := range d.sessions {
+	d.mu.RLock()
+	var candidates []*Session
+	for _, s := range d.sessions {
 		s.mu.Lock()
 		idle := now.Sub(s.updatedAt) > d.ttl && len(s.inFlight) == 0
 		s.mu.Unlock()
 		if idle {
-			evicted = append(evicted, s)
+			candidates = append(candidates, s)
+		}
+	}
+	d.mu.RUnlock()
+
+	persistedOK := make([]*Session, 0, len(candidates))
+	for _, s := range candidates {
+		s.mu.Lock()
+		sid, psid, aggSt, localSt := s.id, s.parentID, s.state, s.localState
+		s.mu.Unlock()
+		if d.persister != nil {
+			if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
+				s.mu.Lock()
+				s.stateDirty = true
+				s.mu.Unlock()
+				continue // never evict a session whose state failed to persist
+			}
+			s.mu.Lock()
+			if s.state == aggSt && s.localState == localSt {
+				s.stateDirty = false
+			}
+			s.mu.Unlock()
+			d.PersistSessionMeta(ctx, s)
+		}
+		persistedOK = append(persistedOK, s)
+	}
+
+	d.mu.Lock()
+	evictedCount := 0
+	for _, s := range persistedOK {
+		s.mu.Lock()
+		idle := now.Sub(s.updatedAt) > d.ttl && len(s.inFlight) == 0 && !s.stateDirty
+		sid := s.id
+		s.mu.Unlock()
+		if idle && d.sessions[sid] == s {
 			delete(d.sessions, sid)
+			evictedCount++
 		}
 	}
 	d.evictExpiredMemoryAndTracesLocked(now.UnixMilli())
 	d.mu.Unlock()
-
-	if d.persister != nil {
-		for _, s := range evicted {
-			snap := s.Snapshot()
-			_ = d.persister.SaveSessionState(ctx, snap.SessionID, snap.ParentSessionID, uint8(snap.State))
-			if lp, ok := d.persister.(LocalStatePersister); ok {
-				s.mu.Lock()
-				lm := uint8(s.localState & StateMaskAll)
-				s.mu.Unlock()
-				_ = lp.SaveSessionLocalState(ctx, snap.SessionID, lm)
-			}
-			d.PersistSessionMeta(ctx, s)
-		}
-	}
-	return len(evicted)
+	return evictedCount
 }
 
 // JoinState monotonically elevates a session's state and records a causal ancestor node.
@@ -1840,10 +1907,18 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 	sess.mu.Unlock()
 
 	if d.persister != nil {
-		_ = d.persister.SaveSessionState(ctx, sid, psid, uint8(newState&StateMaskAll))
-		if lp, ok := d.persister.(LocalStatePersister); ok {
-			_ = lp.SaveSessionLocalState(ctx, sid, uint8(localSt&StateMaskAll))
+		saveErr := d.saveSessionStates(ctx, sid, psid, newState, localSt)
+		if saveErr != nil {
+			// One immediate detached retry before pinning stateDirty in RAM.
+			saveErr = d.saveSessionStates(ctx, sid, psid, newState, localSt)
 		}
+		sess.mu.Lock()
+		if saveErr != nil {
+			sess.stateDirty = true
+		} else if sess.state == newState && sess.localState == localSt {
+			sess.stateDirty = false
+		}
+		sess.mu.Unlock()
 		d.PersistSessionMeta(ctx, sess)
 	}
 	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
@@ -1905,14 +1980,17 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 	sess.mu.Unlock()
 
 	if d.persister != nil {
-		if err := d.persister.SaveSessionState(ctx, sid, psid, uint8(newState&StateMaskAll)); err != nil {
+		if err := d.saveSessionStates(ctx, sid, psid, newState, localSt); err != nil {
+			sess.mu.Lock()
+			sess.stateDirty = true
+			sess.mu.Unlock()
 			return newState, err
 		}
-		if lp, ok := d.persister.(LocalStatePersister); ok {
-			if err := lp.SaveSessionLocalState(ctx, sid, uint8(localSt&StateMaskAll)); err != nil {
-				return newState, err
-			}
+		sess.mu.Lock()
+		if sess.state == newState && sess.localState == localSt {
+			sess.stateDirty = false
 		}
+		sess.mu.Unlock()
 		d.PersistSessionMeta(ctx, sess)
 	}
 	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
@@ -2243,21 +2321,13 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		}
 		localChanged = true
 	}
-	masked := uint8(0)
-	if sess.state.IsSensitive() {
-		masked |= uint8(StateSensitive)
-	}
-	if sess.state.IsTainted() {
-		masked |= uint8(StateTainted)
-	}
-	if sess.state.IsSecret() {
-		masked |= uint8(StateSecret)
-	}
 	sidCopy, pidCopy, aidCopy := sess.id, sess.parentID, sess.agentID
 	lockedTier, lockedRole := sess.principalTier, sess.callerRole
 	declCopy := sess.declaredPrincipalTier
 	traceIDCopy, traceCorrCopy, traceTTLCopy, strictScopeCopy := sess.traceID, sess.traceCorrelated, sess.traceTTL, sess.strictScopeAncestors
+	aggStCopy := sess.state
 	localStCopy := sess.localState
+	dirtyCopy := sess.stateDirty
 	var injCopy *AncestorNode
 	if localStCopy != StateClean {
 		if sess.localInjectionPoint != nil {
@@ -2279,13 +2349,18 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 				_ = bp.SaveSessionBinding(ctx, sidCopy, declCopy, traceIDCopy, traceCorrCopy, strictScopeCopy)
 			}
 		}
-		if changed {
-			_ = d.persister.SaveSessionState(ctx, sidCopy, pidCopy, masked)
-		}
-		if changed || localChanged || newlyLocked {
-			if lp, ok := d.persister.(LocalStatePersister); ok {
-				_ = lp.SaveSessionLocalState(ctx, sidCopy, uint8(localStCopy&StateMaskAll))
+		if changed || localChanged || newlyLocked || dirtyCopy {
+			if err := d.saveSessionStates(ctx, sidCopy, pidCopy, aggStCopy, localStCopy); err != nil {
+				sess.mu.Lock()
+				sess.stateDirty = true
+				sess.mu.Unlock()
+				return err
 			}
+			sess.mu.Lock()
+			if sess.state == aggStCopy && sess.localState == localStCopy {
+				sess.stateDirty = false
+			}
+			sess.mu.Unlock()
 		}
 	}
 	if d != nil && d.TraceCorrelationEnabled() && traceCorrCopy && traceIDCopy != "" {

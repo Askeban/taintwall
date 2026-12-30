@@ -985,63 +985,78 @@ func (d *DAG) publishTraceUpdate(
 	nowMs := time.Now().UnixMilli()
 	expMs := nowMs + d.effectiveTraceTTL(ttl).Milliseconds()
 
-	// Pre-load cold fallback from SQLite outside lock if absent, expired, or marked needsColdMerge (M2).
-	d.mu.RLock()
-	existingTR, inRAM := d.traceStates[traceID]
-	needsColdLoad := !inRAM || existingTR == nil || existingTR.needsColdMerge || (existingTR.expiresAtMs > 0 && nowMs >= existingTR.expiresAtMs)
-	d.mu.RUnlock()
-	var coldRec *traceRecord
-	coldLoadErr := false
-	coldLoadedClean := false
-	if needsColdLoad {
-		if rec, found, lErr := d.loadTraceRecordFromStore(ctx, traceID, nowMs); lErr != nil {
-			// Fail closed on DB error and mark needsColdMerge so participant lookups never trust partial RAM (M2).
-			coldLoadErr = true
-			coldRec = &traceRecord{
-				state:            StateTaintedSecret,
-				minPrincipalTier: "anonymous",
-				anyEnforce:       true,
-				updatedAtMs:      nowMs,
-				expiresAtMs:      expMs,
-				needsColdMerge:   true,
-				persisted:        false,
-			}
-		} else if found {
-			coldRec = rec
-		} else {
-			coldLoadedClean = true
-		}
-	}
+	var tr *traceRecord
+	for {
+		// Pre-load cold fallback from SQLite outside lock if absent, expired, or marked needsColdMerge (M2).
+		d.mu.RLock()
+		existingTR, inRAM := d.traceStates[traceID]
+		needsColdLoad := !inRAM || existingTR == nil || existingTR.needsColdMerge || (existingTR.expiresAtMs > 0 && nowMs >= existingTR.expiresAtMs)
+		preLockHook := d.onTracePreLock
+		d.mu.RUnlock()
 
-	d.mu.Lock()
-	if d.traceStates == nil {
-		d.traceStates = make(map[string]*traceRecord)
-	}
-	tr := d.traceStates[traceID]
-	if tr != nil && tr.expiresAtMs > 0 && nowMs >= tr.expiresAtMs {
-		delete(d.traceStates, traceID)
-		tr = nil
-	}
-	if tr == nil {
-		if !d.ensureTraceCapacityLocked(nowMs) {
+		var coldRec *traceRecord
+		coldLoadErr := false
+		coldLoadedClean := false
+		if needsColdLoad {
+			if rec, found, lErr := d.loadTraceRecordFromStore(ctx, traceID, nowMs); lErr != nil {
+				// Fail closed on DB error and mark needsColdMerge so participant lookups never trust partial RAM (M2).
+				coldLoadErr = true
+				coldRec = &traceRecord{
+					state:            StateTaintedSecret,
+					minPrincipalTier: "anonymous",
+					anyEnforce:       true,
+					updatedAtMs:      nowMs,
+					expiresAtMs:      expMs,
+					needsColdMerge:   true,
+					persisted:        false,
+				}
+			} else if found {
+				coldRec = rec
+			} else {
+				coldLoadedClean = true
+			}
+		}
+		if preLockHook != nil {
+			preLockHook()
+		}
+
+		d.mu.Lock()
+		if d.traceStates == nil {
+			d.traceStates = make(map[string]*traceRecord)
+		}
+		tr = d.traceStates[traceID]
+		if tr != nil && tr.expiresAtMs > 0 && nowMs >= tr.expiresAtMs {
+			delete(d.traceStates, traceID)
+			tr = nil
+		}
+		// CWE-367 TOCTOU guard: if trace was evicted (or marked incomplete) between RLock check and Lock,
+		// retry once with a durable cold load rather than installing an empty record or computing partial peerState.
+		if (tr == nil || tr.needsColdMerge) && !needsColdLoad && d.persister != nil {
 			d.mu.Unlock()
-			return StateClean, nil, nil, ErrTraceCapacityExceeded
+			continue
 		}
-		if coldRec != nil {
-			tr = coldRec
-		} else {
-			tr = &traceRecord{updatedAtMs: nowMs, expiresAtMs: expMs}
-		}
-		d.traceStates[traceID] = tr
-	} else if coldRec != nil {
-		mergeTraceRecordInto(tr, coldRec)
-		if coldLoadErr {
-			tr.needsColdMerge = true
-		} else {
+		if tr == nil {
+			if !d.ensureTraceCapacityLocked(nowMs) {
+				d.mu.Unlock()
+				return StateClean, nil, nil, ErrTraceCapacityExceeded
+			}
+			if coldRec != nil {
+				tr = coldRec
+			} else {
+				tr = &traceRecord{updatedAtMs: nowMs, expiresAtMs: expMs}
+			}
+			d.traceStates[traceID] = tr
+		} else if coldRec != nil {
+			mergeTraceRecordInto(tr, coldRec)
+			if coldLoadErr {
+				tr.needsColdMerge = true
+			} else {
+				tr.needsColdMerge = false
+			}
+		} else if coldLoadedClean {
 			tr.needsColdMerge = false
 		}
-	} else if coldLoadedClean {
-		tr.needsColdMerge = false
+		break
 	}
 
 	// CR-8: Fail closed rather than silently dropping participants beyond kill-tracking bounds.
@@ -1150,6 +1165,9 @@ func (d *DAG) publishTraceUpdate(
 func (d *DAG) CorrelateSessionWithTrace(ctx context.Context, sess *Session, traceID string, inheritScope bool, ttl time.Duration) error {
 	if d == nil || sess == nil || traceID == "" {
 		return nil
+	}
+	if err := d.flushDirtySessionState(ctx, sess); err != nil {
+		return err
 	}
 
 	effTTL := d.effectiveTraceTTL(ttl)

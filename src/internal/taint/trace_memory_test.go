@@ -644,3 +644,100 @@ func TestM3_Major_FailedTraceSavePropagatesErrorAndPinsUnsavedTraceInRAM(t *test
 		t.Fatalf("expected persisted trace evicted (%v) and unsaved trace pinned (%v)", evictedPersisted, unsavedStillPinned)
 	}
 }
+
+// TestR5_Major_TracePublishEvictionTOCTOURecoversDurableRevokedPeer verifies Round-5 Major (CWE-367):
+// when the oldest persisted trace is evicted by a concurrent new-trace insert right between the RLock
+// residency check and the write Lock in publishTraceUpdate, the publisher retries with a cold load
+// so BOTH returned peerState AND subsequent LookupTraceParticipants include the durable revoked peer.
+func TestR5_Major_TracePublishEvictionTOCTOURecoversDurableRevokedPeer(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	exp := now + time.Hour.Milliseconds()
+	targetTID := "trace-r5-toctou-target"
+
+	tp := &toggleFailTracePersister{
+		traces: map[string]PersistedTraceState{
+			targetTID: {
+				TraceID:          targetTID,
+				StateMask:        uint8(StateTainted),
+				MinPrincipalTier: "customer",
+				AnyEnforce:       true,
+				SessionIDs:       []string{"sess-r5-active", "sess-r5-revoked"},
+				AgentIDs:         []string{"ag-r5-active", "ag-r5-revoked"},
+				SessionStates:    map[string]uint8{"sess-r5-revoked": uint8(StateTainted)},
+				UpdatedAtMs:      now - 50000,
+				ExpiresAtMs:      exp,
+			},
+		},
+	}
+	d := NewDAG(time.Hour, time.Second, tp)
+
+	// Fill traceStates to exact maxTraceEntries with targetTID as the oldest persisted entry.
+	d.mu.Lock()
+	d.traceStates[targetTID] = &traceRecord{
+		state:            StateTainted,
+		minPrincipalTier: "customer",
+		anyEnforce:       true,
+		sessionIDs:       []string{"sess-r5-active", "sess-r5-revoked"},
+		agentIDs:         []string{"ag-r5-active", "ag-r5-revoked"},
+		sessionStates:    map[string]State{"sess-r5-revoked": StateTainted},
+		updatedAtMs:      now - 50000,
+		expiresAtMs:      exp,
+		persisted:        true,
+	}
+	for i := 1; len(d.traceStates) < maxTraceEntries; i++ {
+		d.traceStates[fmt.Sprintf("trace-r5-fill-%d", i)] = &traceRecord{
+			state:       StateClean,
+			updatedAtMs: now - 10000 + int64(i),
+			expiresAtMs: exp,
+			persisted:   true,
+		}
+	}
+	// Fire once right inside the RLock -> Lock gap to evict targetTID via a concurrent new-trace insert!
+	evictedOnce := false
+	d.onTracePreLock = func() {
+		d.mu.Lock()
+		if !evictedOnce {
+			evictedOnce = true
+			d.onTracePreLock = nil
+			if !d.ensureTraceCapacityLocked(now) {
+				d.mu.Unlock()
+				return
+			}
+			d.traceStates["trace-r5-concurrent-new"] = &traceRecord{
+				state:       StateClean,
+				updatedAtMs: now,
+				expiresAtMs: exp,
+				persisted:   true,
+			}
+		}
+		d.mu.Unlock()
+	}
+	d.mu.Unlock()
+
+	peerSt, _, _, err := d.publishTraceUpdate(ctx, targetTID, StateClean, "", false, "sess-r5-active", "ag-r5-active", nil, time.Hour)
+	if err != nil {
+		t.Fatalf("publishTraceUpdate after TOCTOU eviction: %v", err)
+	}
+	if !peerSt.IsTainted() {
+		t.Fatalf("R5 Major regression: TOCTOU eviction dropped durable peerState, got %v want Tainted", peerSt)
+	}
+	sids, aids, err := d.LookupTraceParticipants(ctx, targetTID)
+	if err != nil {
+		t.Fatalf("LookupTraceParticipants: %v", err)
+	}
+	hasRevokedS, hasRevokedA := false, false
+	for _, s := range sids {
+		if s == "sess-r5-revoked" {
+			hasRevokedS = true
+		}
+	}
+	for _, a := range aids {
+		if a == "ag-r5-revoked" {
+			hasRevokedA = true
+		}
+	}
+	if !hasRevokedS || !hasRevokedA {
+		t.Fatalf("R5 Major regression: TOCTOU eviction hid durable revoked peer! sids=%v aids=%v", sids, aids)
+	}
+}

@@ -1182,8 +1182,9 @@ FROM session_states WHERE session_id = ?
 	return declaredTier, traceID, corrInt != 0, strictInt != 0, true, nil
 }
 
-// SaveSessionLocalState monotonically persists locally acquired taint separate from trace-imported taint (RFC-006 M4).
-func (s *Store) SaveSessionLocalState(ctx context.Context, sessionID string, localStateMask uint8) error {
+// SaveSessionStatesAtomic monotonically persists both aggregate state_mask and locally acquired
+// local_state_mask in ONE atomic SQLite statement so a crash or error can never split the two masks (RFC-006).
+func (s *Store) SaveSessionStatesAtomic(ctx context.Context, sessionID, parentID string, stateMask, localStateMask uint8) error {
 	if s == nil || s.db == nil || sessionID == "" {
 		return nil
 	}
@@ -1192,12 +1193,14 @@ func (s *Store) SaveSessionLocalState(ctx context.Context, sessionID string, loc
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO session_states (
     session_id, parent_session_id, state_mask, local_state_mask, local_state_tracked, updated_at
-) VALUES (?, '', 0, ?, 1, ?)
+) VALUES (?, ?, ?, ?, 1, ?)
 ON CONFLICT(session_id) DO UPDATE SET
+    parent_session_id   = CASE WHEN session_states.parent_session_id = '' THEN excluded.parent_session_id ELSE session_states.parent_session_id END,
+    state_mask          = session_states.state_mask | excluded.state_mask,
     local_state_mask    = session_states.local_state_mask | excluded.local_state_mask,
     local_state_tracked = 1,
     updated_at          = excluded.updated_at
-`, sessionID, int(localStateMask), time.Now().UnixMilli())
+`, sessionID, parentID, int(stateMask), int(localStateMask), time.Now().UnixMilli())
 	return err
 }
 

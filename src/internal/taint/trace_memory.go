@@ -76,6 +76,9 @@ type traceRecord struct {
 	injectionPoint   *AncestorNode
 	updatedAtMs      int64
 	expiresAtMs      int64
+	gen              uint64
+	persisted        bool
+	needsColdMerge   bool // true when created from a failed LoadTraceState without durable participants (M2)
 }
 
 func detachWriteCtx(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -293,35 +296,38 @@ func (d *DAG) ensureMemoryKeyCapacityLocked(nowMs int64) {
 	}
 }
 
-func (d *DAG) ensureTraceCapacityLocked(nowMs int64) {
+// ensureTraceCapacityLocked frees space for a new trace entry by evicting expired or durably
+// persisted entries only. Returns false (fail-closed) if all entries are unpersisted so unsaved
+// trace taint/tier/enforce/kill membership is never silently dropped (RFC-006 M3).
+func (d *DAG) ensureTraceCapacityLocked(nowMs int64) bool {
 	if len(d.traceStates) < maxTraceEntries {
-		return
+		return true
 	}
 	for tid, tr := range d.traceStates {
-		if tr != nil && tr.expiresAtMs > 0 && nowMs >= tr.expiresAtMs {
+		if tr == nil || (tr.expiresAtMs > 0 && nowMs >= tr.expiresAtMs) {
 			delete(d.traceStates, tid)
 		}
 	}
 	if len(d.traceStates) < maxTraceEntries {
-		return
+		return true
 	}
-	var oldestTID string
-	var oldestTs int64
-	first := true
+	var oldestPersistedTID string
+	var oldestPersistedTs int64
+	hasPersisted := false
 	for tid, tr := range d.traceStates {
-		ts := int64(0)
-		if tr != nil {
-			ts = tr.updatedAtMs
-		}
-		if first || ts < oldestTs {
-			oldestTID = tid
-			oldestTs = ts
-			first = false
+		if tr != nil && tr.persisted && !tr.needsColdMerge {
+			if !hasPersisted || tr.updatedAtMs < oldestPersistedTs {
+				oldestPersistedTID = tid
+				oldestPersistedTs = tr.updatedAtMs
+				hasPersisted = true
+			}
 		}
 	}
-	if !first {
-		delete(d.traceStates, oldestTID)
+	if hasPersisted {
+		delete(d.traceStates, oldestPersistedTID)
+		return true
 	}
+	return false
 }
 
 // RecordMemoryWriteScoped joins sess.State() into either key-scoped memory taint
@@ -488,7 +494,9 @@ func (d *DAG) recordKeyMemoryWrite(ctx context.Context, server, namespace, recor
 	nextState := curEntry.state.Join(sessState) & StateMaskAll
 	newPart := makeMemEntry(sessState, nowMs, expiresAtMs, false)
 	upd, absExp, noWTTL, noWAnc := mergeMemEntryLifetimes(curEntry, newPart)
-	d.ensureMemoryKeyCapacityLocked(nowMs)
+	if _, exists := d.memoryKeyTaint[fullKey]; !exists {
+		d.ensureMemoryKeyCapacityLocked(nowMs)
+	}
 	d.memWriteGen++
 	writeGen := d.memWriteGen
 	entry := memoryTaintEntry{
@@ -818,23 +826,116 @@ func fromUint8StateMap(src map[string]uint8) map[string]State {
 	return out
 }
 
+func cloneTraceRecord(tr *traceRecord) *traceRecord {
+	if tr == nil {
+		return nil
+	}
+	return &traceRecord{
+		state:            tr.state,
+		minPrincipalTier: tr.minPrincipalTier,
+		anyEnforce:       tr.anyEnforce,
+		sessionIDs:       append([]string(nil), tr.sessionIDs...),
+		agentIDs:         append([]string(nil), tr.agentIDs...),
+		sessionStates:    copyStateMap(tr.sessionStates),
+		injectionPoint:   copyAncestorPtr(tr.injectionPoint),
+		updatedAtMs:      tr.updatedAtMs,
+		expiresAtMs:      tr.expiresAtMs,
+		gen:              tr.gen,
+		persisted:        tr.persisted,
+		needsColdMerge:   tr.needsColdMerge,
+	}
+}
+
+func appendUniqueUnbounded(list []string, val string) []string {
+	if val == "" {
+		return list
+	}
+	for _, cur := range list {
+		if cur == val {
+			return list
+		}
+	}
+	return append(list, val)
+}
+
+func mergeTraceRecordInto(dst, src *traceRecord) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.state |= src.state
+	if src.minPrincipalTier != "" {
+		if dst.minPrincipalTier == "" {
+			dst.minPrincipalTier = src.minPrincipalTier
+		} else {
+			dst.minPrincipalTier = config.MinTrustTier(dst.minPrincipalTier, src.minPrincipalTier)
+		}
+	}
+	if src.anyEnforce {
+		dst.anyEnforce = true
+	}
+	// Never drop durable kill-tracking participants during cold recovery merge.
+	for _, sid := range src.sessionIDs {
+		dst.sessionIDs = appendUniqueUnbounded(dst.sessionIDs, sid)
+	}
+	for _, aid := range src.agentIDs {
+		dst.agentIDs = appendUniqueUnbounded(dst.agentIDs, aid)
+	}
+	if len(src.sessionStates) > 0 {
+		if dst.sessionStates == nil {
+			dst.sessionStates = make(map[string]State, len(src.sessionStates))
+		}
+		for sid, st := range src.sessionStates {
+			dst.sessionStates[sid] |= st
+		}
+	}
+	if dst.injectionPoint == nil && src.injectionPoint != nil {
+		dst.injectionPoint = copyAncestorPtr(src.injectionPoint)
+	}
+	dst.updatedAtMs = maxInt64(dst.updatedAtMs, src.updatedAtMs)
+	dst.expiresAtMs = maxInt64(dst.expiresAtMs, src.expiresAtMs)
+}
+
+func (d *DAG) loadTraceRecordFromStore(ctx context.Context, traceID string, nowMs int64) (*traceRecord, bool, error) {
+	if d.persister == nil {
+		return nil, false, nil
+	}
+	tp, ok := d.persister.(TracePersister)
+	if !ok {
+		return nil, false, nil
+	}
+	pst, found, err := tp.LoadTraceState(ctx, traceID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found || (pst.ExpiresAtMs > 0 && nowMs >= pst.ExpiresAtMs) {
+		return nil, false, nil
+	}
+	rec := &traceRecord{
+		state:            State(pst.StateMask) & StateMaskAll,
+		minPrincipalTier: pst.MinPrincipalTier,
+		anyEnforce:       pst.AnyEnforce,
+		sessionIDs:       append([]string(nil), pst.SessionIDs...),
+		agentIDs:         append([]string(nil), pst.AgentIDs...),
+		sessionStates:    fromUint8StateMap(pst.SessionStates),
+		injectionPoint:   copyAncestorPtr(pst.InjectionPoint),
+		updatedAtMs:      pst.UpdatedAtMs,
+		expiresAtMs:      pst.ExpiresAtMs,
+		persisted:        true,
+		needsColdMerge:   false,
+	}
+	return rec, true, nil
+}
+
 func (d *DAG) loadTraceRecord(ctx context.Context, traceID string, nowMs int64) (*traceRecord, bool, error) {
 	d.mu.RLock()
 	tr, ok := d.traceStates[traceID]
 	var snap *traceRecord
-	if ok && tr != nil {
-		if tr.expiresAtMs == 0 || nowMs < tr.expiresAtMs {
-			snap = &traceRecord{
-				state:            tr.state,
-				minPrincipalTier: tr.minPrincipalTier,
-				anyEnforce:       tr.anyEnforce,
-				sessionIDs:       append([]string(nil), tr.sessionIDs...),
-				agentIDs:         append([]string(nil), tr.agentIDs...),
-				sessionStates:    copyStateMap(tr.sessionStates),
-				injectionPoint:   copyAncestorPtr(tr.injectionPoint),
-				updatedAtMs:      tr.updatedAtMs,
-				expiresAtMs:      tr.expiresAtMs,
-			}
+	var incompleteRAM bool
+	if ok && tr != nil && (tr.expiresAtMs == 0 || nowMs < tr.expiresAtMs) {
+		if tr.needsColdMerge {
+			incompleteRAM = true
+		} else {
+			snap = cloneTraceRecord(tr)
 		}
 	}
 	d.mu.RUnlock()
@@ -842,27 +943,25 @@ func (d *DAG) loadTraceRecord(ctx context.Context, traceID string, nowMs int64) 
 		return snap, true, nil
 	}
 
-	if d.persister != nil {
-		if tp, ok := d.persister.(TracePersister); ok {
-			pst, found, err := tp.LoadTraceState(ctx, traceID)
-			if err != nil {
-				return nil, false, err
+	storeRec, found, err := d.loadTraceRecordFromStore(ctx, traceID, nowMs)
+	if err != nil {
+		return nil, false, err
+	}
+	if incompleteRAM {
+		d.mu.Lock()
+		if cur := d.traceStates[traceID]; cur != nil && (cur.expiresAtMs == 0 || nowMs < cur.expiresAtMs) {
+			if found && storeRec != nil {
+				mergeTraceRecordInto(cur, storeRec)
 			}
-			if found && (pst.ExpiresAtMs == 0 || nowMs < pst.ExpiresAtMs) {
-				rec := &traceRecord{
-					state:            State(pst.StateMask) & StateMaskAll,
-					minPrincipalTier: pst.MinPrincipalTier,
-					anyEnforce:       pst.AnyEnforce,
-					sessionIDs:       append([]string(nil), pst.SessionIDs...),
-					agentIDs:         append([]string(nil), pst.AgentIDs...),
-					sessionStates:    fromUint8StateMap(pst.SessionStates),
-					injectionPoint:   copyAncestorPtr(pst.InjectionPoint),
-					updatedAtMs:      pst.UpdatedAtMs,
-					expiresAtMs:      pst.ExpiresAtMs,
-				}
-				return rec, true, nil
-			}
+			cur.needsColdMerge = false
+			mergedSnap := cloneTraceRecord(cur)
+			d.mu.Unlock()
+			return mergedSnap, true, nil
 		}
+		d.mu.Unlock()
+	}
+	if found && storeRec != nil {
+		return storeRec, true, nil
 	}
 	return nil, false, nil
 }
@@ -886,23 +985,31 @@ func (d *DAG) publishTraceUpdate(
 	nowMs := time.Now().UnixMilli()
 	expMs := nowMs + d.effectiveTraceTTL(ttl).Milliseconds()
 
-	// Pre-load cold fallback from SQLite outside lock if not in RAM.
+	// Pre-load cold fallback from SQLite outside lock if absent, expired, or marked needsColdMerge (M2).
 	d.mu.RLock()
-	_, inRAM := d.traceStates[traceID]
+	existingTR, inRAM := d.traceStates[traceID]
+	needsColdLoad := !inRAM || existingTR == nil || existingTR.needsColdMerge || (existingTR.expiresAtMs > 0 && nowMs >= existingTR.expiresAtMs)
 	d.mu.RUnlock()
 	var coldRec *traceRecord
-	if !inRAM {
-		if rec, found, lErr := d.loadTraceRecord(ctx, traceID, nowMs); lErr != nil {
-			// Fail closed on DB error so downstream peers never treat a trace as Clean.
+	coldLoadErr := false
+	coldLoadedClean := false
+	if needsColdLoad {
+		if rec, found, lErr := d.loadTraceRecordFromStore(ctx, traceID, nowMs); lErr != nil {
+			// Fail closed on DB error and mark needsColdMerge so participant lookups never trust partial RAM (M2).
+			coldLoadErr = true
 			coldRec = &traceRecord{
 				state:            StateTaintedSecret,
 				minPrincipalTier: "anonymous",
 				anyEnforce:       true,
 				updatedAtMs:      nowMs,
 				expiresAtMs:      expMs,
+				needsColdMerge:   true,
+				persisted:        false,
 			}
 		} else if found {
 			coldRec = rec
+		} else {
+			coldLoadedClean = true
 		}
 	}
 
@@ -912,17 +1019,29 @@ func (d *DAG) publishTraceUpdate(
 	}
 	tr := d.traceStates[traceID]
 	if tr != nil && tr.expiresAtMs > 0 && nowMs >= tr.expiresAtMs {
+		delete(d.traceStates, traceID)
 		tr = nil
 	}
-	if tr == nil && coldRec != nil {
-		tr = coldRec
-		d.ensureTraceCapacityLocked(nowMs)
-		d.traceStates[traceID] = tr
-	}
 	if tr == nil {
-		d.ensureTraceCapacityLocked(nowMs)
-		tr = &traceRecord{updatedAtMs: nowMs, expiresAtMs: expMs}
+		if !d.ensureTraceCapacityLocked(nowMs) {
+			d.mu.Unlock()
+			return StateClean, nil, nil, ErrTraceCapacityExceeded
+		}
+		if coldRec != nil {
+			tr = coldRec
+		} else {
+			tr = &traceRecord{updatedAtMs: nowMs, expiresAtMs: expMs}
+		}
 		d.traceStates[traceID] = tr
+	} else if coldRec != nil {
+		mergeTraceRecordInto(tr, coldRec)
+		if coldLoadErr {
+			tr.needsColdMerge = true
+		} else {
+			tr.needsColdMerge = false
+		}
+	} else if coldLoadedClean {
+		tr.needsColdMerge = false
 	}
 
 	// CR-8: Fail closed rather than silently dropping participants beyond kill-tracking bounds.
@@ -987,6 +1106,10 @@ func (d *DAG) publishTraceUpdate(
 	if expMs > tr.expiresAtMs {
 		tr.expiresAtMs = expMs
 	}
+	d.traceWriteGen++
+	writeGen := d.traceWriteGen
+	tr.gen = writeGen
+	tr.persisted = false
 
 	persistSnap := PersistedTraceState{
 		TraceID:          traceID,
@@ -1005,8 +1128,17 @@ func (d *DAG) publishTraceUpdate(
 	if d.persister != nil {
 		if tp, ok := d.persister.(TracePersister); ok {
 			wCtx, cancel := detachWriteCtx(ctx)
-			_ = tp.SaveTraceState(wCtx, persistSnap)
+			saveErr := tp.SaveTraceState(wCtx, persistSnap)
 			cancel()
+			if saveErr != nil {
+				// Keep unsaved trace pinned in RAM (persisted=false) and propagate error fail-closed (M3).
+				return peerState, peerInj, priorAgents, saveErr
+			}
+			d.mu.Lock()
+			if cur := d.traceStates[traceID]; cur != nil && cur.gen == writeGen {
+				cur.persisted = true
+			}
+			d.mu.Unlock()
 		}
 	}
 	return peerState, peerInj, priorAgents, nil
@@ -1030,17 +1162,24 @@ func (d *DAG) CorrelateSessionWithTrace(ctx context.Context, sess *Session, trac
 	needsBindPersist := !sess.traceCorrelated || sess.traceID == ""
 	prevStrictScope := sess.strictScopeAncestors
 	declTier := sess.declaredPrincipalTier
-	sessState := sess.state
+	localState := sess.localState
 	sessTier := ""
 	if sess.principalLocked {
 		sessTier = sess.principalTier
 	}
 	sessSID := sess.id
 	sessAID := sess.agentID
-	sessInj := copyAncestorPtr(sess.injectionPoint)
+	var sessInj *AncestorNode
+	if localState != StateClean {
+		if sess.localInjectionPoint != nil {
+			sessInj = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			sessInj = copyAncestorPtr(sess.injectionPoint)
+		}
+	}
 	sess.mu.Unlock()
 
-	peerState, peerInj, priorAgents, pErr := d.publishTraceUpdate(ctx, traceID, sessState, sessTier, false, sessSID, sessAID, sessInj, effTTL)
+	peerState, peerInj, priorAgents, pErr := d.publishTraceUpdate(ctx, traceID, localState, sessTier, false, sessSID, sessAID, sessInj, effTTL)
 	if pErr != nil {
 		return pErr
 	}
@@ -1178,10 +1317,11 @@ func (d *DAG) TraceHasEnforce(ctx context.Context, traceID string) bool {
 	return found && rec != nil && rec.anyEnforce
 }
 
-// MarkTraceEnforce monotonically sets the enforce floor on traceID.
-func (d *DAG) MarkTraceEnforce(ctx context.Context, traceID, sessionID, agentID string, ttl time.Duration) {
+// MarkTraceEnforce monotonically sets the enforce floor on traceID, returning any persistence/capacity error (M3).
+func (d *DAG) MarkTraceEnforce(ctx context.Context, traceID, sessionID, agentID string, ttl time.Duration) error {
 	if d == nil || traceID == "" {
-		return
+		return nil
 	}
-	_, _, _, _ = d.publishTraceUpdate(ctx, traceID, StateClean, "", true, sessionID, agentID, nil, ttl)
+	_, _, _, err := d.publishTraceUpdate(ctx, traceID, StateClean, "", true, sessionID, agentID, nil, ttl)
+	return err
 }

@@ -1182,6 +1182,44 @@ FROM session_states WHERE session_id = ?
 	return declaredTier, traceID, corrInt != 0, strictInt != 0, true, nil
 }
 
+// SaveSessionLocalState monotonically persists locally acquired taint separate from trace-imported taint (RFC-006 M4).
+func (s *Store) SaveSessionLocalState(ctx context.Context, sessionID string, localStateMask uint8) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, state_mask, local_state_mask, local_state_tracked, updated_at
+) VALUES (?, '', 0, ?, 1, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    local_state_mask    = session_states.local_state_mask | excluded.local_state_mask,
+    local_state_tracked = 1,
+    updated_at          = excluded.updated_at
+`, sessionID, int(localStateMask), time.Now().UnixMilli())
+	return err
+}
+
+// LoadSessionLocalState restores locally acquired taint mask and whether local-state tracking was persisted (RFC-006 M4).
+func (s *Store) LoadSessionLocalState(ctx context.Context, sessionID string) (localStateMask uint8, tracked bool, err error) {
+	if s == nil || s.db == nil || sessionID == "" {
+		return 0, false, nil
+	}
+	var mask, trackedInt int
+	err = s.db.QueryRowContext(ctx, `
+SELECT local_state_mask, local_state_tracked
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&mask, &trackedInt)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return uint8(mask), trackedInt != 0, nil
+}
+
 func unionStringSlices(a, b []string) []string {
 	if len(a) == 0 && len(b) == 0 {
 		return nil

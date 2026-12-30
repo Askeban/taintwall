@@ -650,7 +650,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusForbidden, "TRACE_PARTICIPANT_LIMIT", tErr.Error())
 				return
 			}
-			writeJSONError(w, http.StatusInternalServerError, "TRACE_CORRELATION_ERROR", tErr.Error())
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", tErr.Error())
 			return
 		}
 	}
@@ -694,7 +694,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		(hasParentRef && sess.ParentAgentID() == "" && curCfg.Mode == config.ModeEnforce)
 	effMode := curEng.EffectiveMode(route.AgentID, parentEnforce)
 	if useTraceCorr && effMode == config.ModeEnforce {
-		p.dag.MarkTraceEnforce(r.Context(), effectiveTraceID, route.SessionID, route.AgentID, curCfg.Auth.TraceTTL)
+		if mErr := p.dag.MarkTraceEnforce(r.Context(), effectiveTraceID, route.SessionID, route.AgentID, curCfg.Auth.TraceTTL); mErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to persist trace enforce floor")
+			return
+		}
 	}
 
 	// OpenAI /v1/responses native adapter: POST /v1/responses (and /responses) is natively enforced

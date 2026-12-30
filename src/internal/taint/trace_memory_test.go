@@ -231,6 +231,7 @@ func TestR8_SameMillisecondConcurrentSavesUsePerWriteGeneration(t *testing.T) {
 type toggleFailTracePersister struct {
 	mu       sync.Mutex
 	failLoad bool
+	failSave bool
 	traces   map[string]PersistedTraceState
 }
 
@@ -258,8 +259,28 @@ func (p *toggleFailTracePersister) LoadTraceState(ctx context.Context, traceID s
 func (p *toggleFailTracePersister) SaveTraceState(ctx context.Context, st PersistedTraceState) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.failSave {
+		return errors.New("injected SaveTraceState failure")
+	}
 	if p.traces == nil {
 		p.traces = make(map[string]PersistedTraceState)
+	}
+	// Merge monotonically with existing durable row (matching SQLite SaveTraceState behavior).
+	if cur, ok := p.traces[st.TraceID]; ok {
+		st.StateMask |= cur.StateMask
+		st.AnyEnforce = st.AnyEnforce || cur.AnyEnforce
+		for _, sid := range cur.SessionIDs {
+			st.SessionIDs = appendUniqueUnbounded(st.SessionIDs, sid)
+		}
+		for _, aid := range cur.AgentIDs {
+			st.AgentIDs = appendUniqueUnbounded(st.AgentIDs, aid)
+		}
+		if st.SessionStates == nil && len(cur.SessionStates) > 0 {
+			st.SessionStates = make(map[string]uint8, len(cur.SessionStates))
+		}
+		for sid, mask := range cur.SessionStates {
+			st.SessionStates[sid] |= mask
+		}
 	}
 	p.traces[st.TraceID] = st
 	return nil
@@ -446,4 +467,180 @@ func TestF3_PromotedUnpersistedKeyPreservesColdCoarseTaint(t *testing.T) {
 			t.Fatalf("F3 regression: promoted key state lost when cold store had no coarse row, got %v", got)
 		}
 	})
+}
+
+// TestM1_UpdatingExistingKeyAtCapacityDoesNotEvictOrPromote verifies Round-4 M1:
+// updating an already-present key when memoryKeyTaint is at maxMemoryKeyEntries
+// neither evicts another key nor triggers spurious coarse namespace promotion.
+func TestM1_UpdatingExistingKeyAtCapacityDoesNotEvictOrPromote(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	exp := now + time.Hour.Milliseconds()
+
+	d := NewDAG(time.Hour, time.Second, nil)
+	d.mu.Lock()
+	d.memoryKeyTaint = make(map[string]memoryTaintEntry, maxMemoryKeyEntries)
+	d.memoryKeyTaint["corp:ns_upd\x00k_existing"] = makeMemEntry(StateTainted, now-5000, exp, false)
+	for i := 1; i < maxMemoryKeyEntries; i++ {
+		d.memoryKeyTaint[fmt.Sprintf("corp:ns_other\x00k_%d", i)] = makeMemEntry(StateTainted, now-4000+int64(i), exp, false)
+	}
+	d.mu.Unlock()
+
+	d.recordKeyMemoryWrite(ctx, "corp", "ns_upd", "k_existing", StateSensitive, now, exp)
+
+	d.mu.RLock()
+	keyCount := len(d.memoryKeyTaint)
+	coarseCount := len(d.memoryEntries)
+	ent := d.memoryKeyTaint["corp:ns_upd\x00k_existing"]
+	d.mu.RUnlock()
+
+	if keyCount != maxMemoryKeyEntries {
+		t.Fatalf("M1 regression: updating existing key at capacity changed len from %d to %d", maxMemoryKeyEntries, keyCount)
+	}
+	if coarseCount != 0 {
+		t.Fatalf("M1 regression: updating existing key at capacity spuriously promoted %d coarse entries", coarseCount)
+	}
+	if ent.state != StateTaintedSensitive {
+		t.Fatalf("expected updated key state Tainted+Sensitive, got %v", ent.state)
+	}
+}
+
+// TestM2_Major_FailedTraceLoadMarksIncompleteAndReloadsDurableParticipants verifies Round-4 M2 (CWE-636):
+// when LoadTraceState fails during JoinState/publishTraceUpdate, the synthetic RAM record MUST carry
+// needsColdMerge=true so LookupTraceParticipants fails closed while DB is down and recovers full
+// durable membership (including revoked peers) once DB recovers.
+func TestM2_Major_FailedTraceLoadMarksIncompleteAndReloadsDurableParticipants(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	tp := &toggleFailTracePersister{
+		traces: map[string]PersistedTraceState{
+			"trace-m2-001": {
+				TraceID:          "trace-m2-001",
+				StateMask:        uint8(StateTainted),
+				MinPrincipalTier: "customer",
+				SessionIDs:       []string{"sess-active", "sess-revoked"},
+				AgentIDs:         []string{"ag-active", "ag-revoked"},
+				UpdatedAtMs:      now - 1000,
+				ExpiresAtMs:      now + time.Hour.Milliseconds(),
+			},
+		},
+	}
+	d := NewDAG(time.Hour, time.Second, tp)
+
+	// Bind sess-active to trace-m2-001, then evict trace from RAM and inject DB load failure.
+	sessActive, _, err := d.GetOrCreateSession(ctx, "sess-active", "", "ag-active", config.PresetMedium)
+	if err != nil {
+		t.Fatalf("GetOrCreateSession: %v", err)
+	}
+	if err := d.CorrelateSessionWithTrace(ctx, sessActive, "trace-m2-001", false, time.Hour); err != nil {
+		t.Fatalf("Correlate: %v", err)
+	}
+	d.mu.Lock()
+	delete(d.traceStates, "trace-m2-001")
+	d.mu.Unlock()
+
+	tp.mu.Lock()
+	tp.failLoad = true
+	tp.mu.Unlock()
+
+	// JoinState triggers publishTraceUpdate while LoadTraceState fails -> synthetic RAM record with needsColdMerge=true.
+	d.JoinState(ctx, sessActive, StateSensitive, "mcp_tool", "corp", "read_secret", "")
+
+	// While DB is still failing, LookupTraceParticipants MUST return an error (fail closed, NOT omit sess-revoked!).
+	if sids, _, err := d.LookupTraceParticipants(ctx, "trace-m2-001"); err == nil {
+		t.Fatalf("M2 regression: LookupTraceParticipants returned partial RAM %v instead of failing closed while DB load fails", sids)
+	}
+
+	// Restore storage -> LookupTraceParticipants MUST reload & recover sess-revoked + ag-revoked!
+	tp.mu.Lock()
+	tp.failLoad = false
+	tp.mu.Unlock()
+
+	sids, aids, err := d.LookupTraceParticipants(ctx, "trace-m2-001")
+	if err != nil {
+		t.Fatalf("LookupTraceParticipants after recovery: %v", err)
+	}
+	hasRevokedSess, hasRevokedAgent := false, false
+	for _, s := range sids {
+		if s == "sess-revoked" {
+			hasRevokedSess = true
+		}
+	}
+	for _, a := range aids {
+		if a == "ag-revoked" {
+			hasRevokedAgent = true
+		}
+	}
+	if !hasRevokedSess || !hasRevokedAgent {
+		t.Fatalf("M2 regression: recovered trace participants omitted revoked peer! sids=%v aids=%v", sids, aids)
+	}
+}
+
+// TestM3_Major_FailedTraceSavePropagatesErrorAndPinsUnsavedTraceInRAM verifies Round-4 M3 (CWE-252):
+// failed SaveTraceState errors propagate to CorrelateSessionWithTrace / MarkTraceEnforce / BindPrincipalAndTurn0Taint,
+// unsaved trace entries are never evicted by ensureTraceCapacityLocked, and capacity fails closed with ErrTraceCapacityExceeded.
+func TestM3_Major_FailedTraceSavePropagatesErrorAndPinsUnsavedTraceInRAM(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	exp := now + time.Hour.Milliseconds()
+	tp := &toggleFailTracePersister{failSave: true}
+	d := NewDAG(time.Hour, time.Second, tp)
+
+	sess, _, _ := d.GetOrCreateSession(ctx, "sess-m3-01", "", "ag-m3", config.PresetMedium)
+	if err := d.CorrelateSessionWithTrace(ctx, sess, "trace-m3-unsaved", false, time.Hour); err == nil {
+		t.Fatalf("M3 regression: CorrelateSessionWithTrace ignored SaveTraceState failure")
+	}
+	if err := d.MarkTraceEnforce(ctx, "trace-m3-unsaved", "sess-m3-01", "ag-m3", time.Hour); err == nil {
+		t.Fatalf("M3 regression: MarkTraceEnforce ignored SaveTraceState failure")
+	}
+
+	d.mu.RLock()
+	unsaved := d.traceStates["trace-m3-unsaved"]
+	d.mu.RUnlock()
+	if unsaved == nil || unsaved.persisted {
+		t.Fatalf("M3 regression: failed save should keep trace pinned in RAM with persisted=false, got %+v", unsaved)
+	}
+
+	// Fill remaining slots with unpersisted unexpired traces -> inserting a new trace MUST fail closed with ErrTraceCapacityExceeded!
+	d.mu.Lock()
+	for i := 1; len(d.traceStates) < maxTraceEntries; i++ {
+		d.traceStates[fmt.Sprintf("trace-unpersisted-%d", i)] = &traceRecord{
+			state:       StateTainted,
+			updatedAtMs: now - 10000 + int64(i),
+			expiresAtMs: exp,
+			persisted:   false,
+		}
+	}
+	d.mu.Unlock()
+
+	tp.mu.Lock()
+	tp.failSave = false
+	tp.mu.Unlock()
+
+	sessNew, _, _ := d.GetOrCreateSession(ctx, "sess-m3-overflow", "", "ag-m3", config.PresetMedium)
+	if err := d.CorrelateSessionWithTrace(ctx, sessNew, "trace-m3-overflow", false, time.Hour); !errors.Is(err, ErrTraceCapacityExceeded) {
+		t.Fatalf("M3 regression: expected ErrTraceCapacityExceeded when all %d traces are unpersisted, got %v", maxTraceEntries, err)
+	}
+	d.mu.RLock()
+	stillPresent := d.traceStates["trace-m3-unsaved"] != nil
+	d.mu.RUnlock()
+	if !stillPresent {
+		t.Fatalf("M3 regression: unpersisted trace was evicted despite failed save!")
+	}
+
+	// Marking one oldest trace as persisted allows evicting ONLY that persisted trace and accepting the new trace.
+	d.mu.Lock()
+	d.traceStates["trace-unpersisted-1"].persisted = true
+	d.traceStates["trace-unpersisted-1"].updatedAtMs = now - 999999
+	d.mu.Unlock()
+	if err := d.CorrelateSessionWithTrace(ctx, sessNew, "trace-m3-overflow", false, time.Hour); err != nil {
+		t.Fatalf("expected correlation to succeed after evicting oldest persisted trace, got %v", err)
+	}
+	d.mu.RLock()
+	evictedPersisted := d.traceStates["trace-unpersisted-1"] == nil
+	unsavedStillPinned := d.traceStates["trace-m3-unsaved"] != nil
+	d.mu.RUnlock()
+	if !evictedPersisted || !unsavedStillPinned {
+		t.Fatalf("expected persisted trace evicted (%v) and unsaved trace pinned (%v)", evictedPersisted, unsavedStillPinned)
+	}
 }

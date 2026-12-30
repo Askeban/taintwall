@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS session_states (
     trace_correlated        INTEGER NOT NULL DEFAULT 0,
     strict_scope_ancestors  INTEGER NOT NULL DEFAULT 0,
     state_mask              INTEGER NOT NULL DEFAULT 0,
+    local_state_mask        INTEGER NOT NULL DEFAULT 0,
+    local_state_tracked     INTEGER NOT NULL DEFAULT 0,
     updated_at              INTEGER NOT NULL
 );
 
@@ -327,6 +329,8 @@ func Open(dbPath string) (*Store, error) {
 		{"session_states", "trace_id", "TEXT NOT NULL DEFAULT ''"},
 		{"session_states", "trace_correlated", "INTEGER NOT NULL DEFAULT 0"},
 		{"session_states", "strict_scope_ancestors", "INTEGER NOT NULL DEFAULT 0"},
+		{"session_states", "local_state_mask", "INTEGER NOT NULL DEFAULT 0"},
+		{"session_states", "local_state_tracked", "INTEGER NOT NULL DEFAULT 0"},
 		{"trace_states", "session_states_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {

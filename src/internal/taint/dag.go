@@ -96,6 +96,7 @@ var (
 	ErrPrincipalMismatch     = errors.New("PRINCIPAL_MISMATCH")
 	ErrTraceIDMismatch       = errors.New("TRACE_ID_MISMATCH")
 	ErrTraceParticipantLimit = errors.New("TRACE_PARTICIPANT_LIMIT")
+	ErrTraceCapacityExceeded = errors.New("TRACE_CAPACITY_EXCEEDED")
 )
 
 // AncestorNode records one causal taint transition in a session's DAG.
@@ -181,6 +182,12 @@ type SessionBindingPersister interface {
 	LoadSessionBinding(ctx context.Context, sessionID string) (declaredTier, traceID string, traceCorrelated, strictScopeAncestors, found bool, err error)
 }
 
+// LocalStatePersister persists locally acquired session taint separately from trace-imported taint (RFC-006 M4).
+type LocalStatePersister interface {
+	SaveSessionLocalState(ctx context.Context, sessionID string, localStateMask uint8) error
+	LoadSessionLocalState(ctx context.Context, sessionID string) (localStateMask uint8, tracked bool, err error)
+}
+
 type inFlightSource struct {
 	id       uint64
 	server   string
@@ -227,10 +234,12 @@ type Session struct {
 	principalLocked       bool
 	principalReady        chan struct{}
 	state                 State
+	localState            State // locally acquired taint (excludes purely trace-imported taint; RFC-006 M4)
 	turn                  int
 	nodeSeq               int
 	ancestors             []AncestorNode
 	injectionPoint        *AncestorNode
+	localInjectionPoint   *AncestorNode
 	inFlight              map[uint64]*inFlightSource
 	nextInFlight          uint64
 	knownMCPCallIDs       map[string]struct{}
@@ -863,6 +872,7 @@ type DAG struct {
 	memoryKeyTaint          map[string]memoryTaintEntry
 	memWriteGen             uint64
 	traceStates             map[string]*traceRecord
+	traceWriteGen           uint64
 	trustedTargets          map[string]struct{}
 	killedSessions          map[string]PersistedKill
 	killedAgents            map[string]PersistedKill
@@ -1272,6 +1282,8 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	var restoredPrincipalLocked bool
 	var restoredDeclaredTier, restoredTraceID string
 	var restoredTraceCorrelated, restoredStrictScope bool
+	var restoredLocalState State
+	var restoredLocalTracked bool
 	var restoredFromDB bool
 	if d.persister != nil {
 		pID, mask, found, err := d.persister.LoadSessionState(ctx, sid)
@@ -1323,6 +1335,13 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 				restoredTraceID = bTID
 				restoredTraceCorrelated = bCorr
 				restoredStrictScope = bStrict
+			}
+		}
+		if lp, ok := d.persister.(LocalStatePersister); ok {
+			lMask, lTracked, lErr := lp.LoadSessionLocalState(ctx, sid)
+			if lErr == nil && lTracked {
+				restoredLocalState = State(lMask) & StateMaskAll
+				restoredLocalTracked = true
 			}
 		}
 	}
@@ -1518,9 +1537,16 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 			}
 			return ch
 		}(),
-		state:                 initState,
+		state: initState,
+		localState: func() State {
+			if restoredFromDB && restoredLocalTracked {
+				return restoredLocalState
+			}
+			return initState
+		}(),
 		ancestors:             initAncestors,
 		injectionPoint:        initInj,
+		localInjectionPoint:   copyAncestorPtr(initInj),
 		inFlight:              make(map[uint64]*inFlightSource),
 		knownMCPCallIDs:       make(map[string]struct{}),
 		historicalToolNames:   make(map[string]struct{}),
@@ -1552,6 +1578,12 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 
 	if d.persister != nil {
 		_ = d.persister.SaveSessionState(ctx, sid, parentSID, uint8(initState))
+		if lp, ok := d.persister.(LocalStatePersister); ok {
+			sess.mu.Lock()
+			localMask := uint8(sess.localState & StateMaskAll)
+			sess.mu.Unlock()
+			_ = lp.SaveSessionLocalState(ctx, sid, localMask)
+		}
 		d.PersistSessionMeta(ctx, sess)
 	}
 	return sess, warning, nil
@@ -1743,6 +1775,12 @@ func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
 		for _, s := range evicted {
 			snap := s.Snapshot()
 			_ = d.persister.SaveSessionState(ctx, snap.SessionID, snap.ParentSessionID, uint8(snap.State))
+			if lp, ok := d.persister.(LocalStatePersister); ok {
+				s.mu.Lock()
+				lm := uint8(s.localState & StateMaskAll)
+				s.mu.Unlock()
+				_ = lp.SaveSessionLocalState(ctx, snap.SessionID, lm)
+			}
 			d.PersistSessionMeta(ctx, s)
 		}
 	}
@@ -1760,6 +1798,9 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 
 	sess.mu.Lock()
 	sess.state |= add
+	if kind != "trace_peer" {
+		sess.localState |= add
+	}
 	sess.nodeSeq++
 	node := AncestorNode{
 		Node:   fmt.Sprintf("D%d", sess.nodeSeq),
@@ -1775,7 +1816,12 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 		cp := node
 		sess.injectionPoint = &cp
 	}
+	if kind != "trace_peer" && add.IsTainted() && sess.localInjectionPoint == nil {
+		cp := node
+		sess.localInjectionPoint = &cp
+	}
 	newState := sess.state
+	localSt := sess.localState
 	sid := sess.id
 	psid := sess.parentID
 	aid := sess.agentID
@@ -1783,19 +1829,25 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 	tCorr := sess.traceCorrelated
 	tTTL := sess.traceTTL
 	var injCopy *AncestorNode
-	if sess.injectionPoint != nil {
-		cp := *sess.injectionPoint
-		injCopy = &cp
+	if localSt != StateClean {
+		if sess.localInjectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.injectionPoint)
+		}
 	}
 	sess.updatedAt = time.Now()
 	sess.mu.Unlock()
 
 	if d.persister != nil {
 		_ = d.persister.SaveSessionState(ctx, sid, psid, uint8(newState&StateMaskAll))
+		if lp, ok := d.persister.(LocalStatePersister); ok {
+			_ = lp.SaveSessionLocalState(ctx, sid, uint8(localSt&StateMaskAll))
+		}
 		d.PersistSessionMeta(ctx, sess)
 	}
 	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
-		_, _, _, _ = d.publishTraceUpdate(ctx, tid, newState, "", false, sid, aid, injCopy, tTTL)
+		_, _, _, _ = d.publishTraceUpdate(ctx, tid, localSt, "", false, sid, aid, injCopy, tTTL)
 	}
 	return newState
 }
@@ -1811,6 +1863,9 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 	}
 	sess.mu.Lock()
 	sess.state |= add
+	if kind != "trace_peer" {
+		sess.localState |= add
+	}
 	sess.nodeSeq++
 	node := AncestorNode{
 		Node:   fmt.Sprintf("D%d", sess.nodeSeq),
@@ -1826,7 +1881,12 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 		cp := node
 		sess.injectionPoint = &cp
 	}
+	if kind != "trace_peer" && add.IsTainted() && sess.localInjectionPoint == nil {
+		cp := node
+		sess.localInjectionPoint = &cp
+	}
 	newState := sess.state
+	localSt := sess.localState
 	sid := sess.id
 	psid := sess.parentID
 	aid := sess.agentID
@@ -1834,9 +1894,12 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 	tCorr := sess.traceCorrelated
 	tTTL := sess.traceTTL
 	var injCopy *AncestorNode
-	if sess.injectionPoint != nil {
-		cp := *sess.injectionPoint
-		injCopy = &cp
+	if localSt != StateClean {
+		if sess.localInjectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.injectionPoint)
+		}
 	}
 	sess.updatedAt = time.Now()
 	sess.mu.Unlock()
@@ -1845,10 +1908,17 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 		if err := d.persister.SaveSessionState(ctx, sid, psid, uint8(newState&StateMaskAll)); err != nil {
 			return newState, err
 		}
+		if lp, ok := d.persister.(LocalStatePersister); ok {
+			if err := lp.SaveSessionLocalState(ctx, sid, uint8(localSt&StateMaskAll)); err != nil {
+				return newState, err
+			}
+		}
 		d.PersistSessionMeta(ctx, sess)
 	}
 	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
-		_, _, _, _ = d.publishTraceUpdate(ctx, tid, newState, "", false, sid, aid, injCopy, tTTL)
+		if _, _, _, err := d.publishTraceUpdate(ctx, tid, localSt, "", false, sid, aid, injCopy, tTTL); err != nil {
+			return newState, err
+		}
 	}
 	return newState, nil
 }
@@ -2075,6 +2145,7 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 			normTier = config.MinTrustTier(pTier, normTier)
 		}
 	}
+	localNormTier := normTier
 	if d != nil && d.TraceCorrelationEnabled() && traceCorrForTier && traceIDForTier != "" {
 		if tTier, ok := d.LookupTraceMinTier(ctx, traceIDForTier); ok {
 			normTier = config.MinTrustTier(tTier, normTier)
@@ -2137,7 +2208,9 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 
 	effTier := sess.principalTier
 	isUntrustedPrincipal := untrustedUserInput || effTier == "anonymous" || effTier == "customer" || effTier == "partner"
+	isLocalUntrusted := untrustedUserInput || localNormTier == "anonymous" || localNormTier == "customer" || localNormTier == "partner"
 	changed := false
+	localChanged := false
 	if isUntrustedPrincipal && !sess.state.IsTainted() {
 		sess.state = sess.state.Join(StateTainted)
 		sess.nodeSeq++
@@ -2152,7 +2225,23 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 			nCopy := node
 			sess.injectionPoint = &nCopy
 		}
+		if isLocalUntrusted && sess.localInjectionPoint == nil {
+			nCopy := node
+			sess.localInjectionPoint = &nCopy
+		}
 		changed = true
+	}
+	if isLocalUntrusted && !sess.localState.IsTainted() {
+		sess.localState = sess.localState.Join(StateTainted)
+		if sess.localInjectionPoint == nil {
+			sess.localInjectionPoint = &AncestorNode{
+				Node:  fmt.Sprintf("U%d", sess.nodeSeq),
+				Kind:  "user_input",
+				Turn:  sess.turn,
+				Label: "untrusted_principal:" + localNormTier,
+			}
+		}
+		localChanged = true
 	}
 	masked := uint8(0)
 	if sess.state.IsSensitive() {
@@ -2168,11 +2257,14 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 	lockedTier, lockedRole := sess.principalTier, sess.callerRole
 	declCopy := sess.declaredPrincipalTier
 	traceIDCopy, traceCorrCopy, traceTTLCopy, strictScopeCopy := sess.traceID, sess.traceCorrelated, sess.traceTTL, sess.strictScopeAncestors
-	stCopy := sess.state
+	localStCopy := sess.localState
 	var injCopy *AncestorNode
-	if sess.injectionPoint != nil {
-		cp := *sess.injectionPoint
-		injCopy = &cp
+	if localStCopy != StateClean {
+		if sess.localInjectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.injectionPoint)
+		}
 	}
 	sess.mu.Unlock()
 
@@ -2190,9 +2282,16 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		if changed {
 			_ = d.persister.SaveSessionState(ctx, sidCopy, pidCopy, masked)
 		}
+		if changed || localChanged || newlyLocked {
+			if lp, ok := d.persister.(LocalStatePersister); ok {
+				_ = lp.SaveSessionLocalState(ctx, sidCopy, uint8(localStCopy&StateMaskAll))
+			}
+		}
 	}
 	if d != nil && d.TraceCorrelationEnabled() && traceCorrCopy && traceIDCopy != "" {
-		_, _, _, _ = d.publishTraceUpdate(ctx, traceIDCopy, stCopy, lockedTier, false, sidCopy, aidCopy, injCopy, traceTTLCopy)
+		if _, _, _, err := d.publishTraceUpdate(ctx, traceIDCopy, localStCopy, lockedTier, false, sidCopy, aidCopy, injCopy, traceTTLCopy); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -1830,6 +1830,8 @@ func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
 	for _, s := range candidates {
 		s.mu.Lock()
 		sid, psid, aggSt, localSt := s.id, s.parentID, s.state, s.localState
+		pDirty, pTier, cRole, pLocked := s.principalDirty, s.principalTier, s.callerRole, s.principalLocked
+		bDirty, declTier, tid, tCorr, strictScope := s.bindingDirty, s.declaredPrincipalTier, s.traceID, s.traceCorrelated, s.strictScopeAncestors
 		s.mu.Unlock()
 		if d.persister != nil {
 			if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
@@ -1843,6 +1845,45 @@ func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
 				s.stateDirty = false
 			}
 			s.mu.Unlock()
+
+			if pDirty {
+				if pp, ok := d.persister.(PrincipalPersister); ok && pLocked {
+					wCtx, cancel := detachWriteCtx(ctx)
+					pErr := pp.SaveSessionPrincipal(wCtx, sid, pTier, cRole, true)
+					cancel()
+					if pErr != nil {
+						continue // keep session in RAM until principal tier persists
+					}
+					s.mu.Lock()
+					if s.principalTier == pTier && s.callerRole == cRole {
+						s.principalDirty = false
+					}
+					s.mu.Unlock()
+				} else {
+					s.mu.Lock()
+					s.principalDirty = false
+					s.mu.Unlock()
+				}
+			}
+			if bDirty {
+				if bp, ok := d.persister.(SessionBindingPersister); ok {
+					wCtx, cancel := detachWriteCtx(ctx)
+					bErr := bp.SaveSessionBinding(wCtx, sid, declTier, tid, tCorr, strictScope)
+					cancel()
+					if bErr != nil {
+						continue // keep session in RAM until binding persists
+					}
+					s.mu.Lock()
+					if s.declaredPrincipalTier == declTier && s.traceID == tid && s.traceCorrelated == tCorr && s.strictScopeAncestors == strictScope {
+						s.bindingDirty = false
+					}
+					s.mu.Unlock()
+				} else {
+					s.mu.Lock()
+					s.bindingDirty = false
+					s.mu.Unlock()
+				}
+			}
 			d.PersistSessionMeta(ctx, s)
 		}
 		persistedOK = append(persistedOK, s)

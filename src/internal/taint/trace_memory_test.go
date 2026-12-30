@@ -746,11 +746,13 @@ type gatedFlushAndPrincipalPersister struct {
 	mu                 sync.Mutex
 	failNextState      int
 	failNextPrincipal  int
+	failNextBinding    int
 	onFirstFlushSave   func()
 	flushHookFired     bool
 	savedStateMask     uint8
 	savedLocalMask     uint8
 	savedPrincipalTier string
+	savedDeclaredTier  string
 }
 
 func (g *gatedFlushAndPrincipalPersister) LoadSessionState(context.Context, string) (string, uint8, bool, error) {
@@ -804,6 +806,21 @@ func (g *gatedFlushAndPrincipalPersister) LoadSessionPrincipal(context.Context, 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.savedPrincipalTier, "", g.savedPrincipalTier != "", g.savedPrincipalTier != "", nil
+}
+func (g *gatedFlushAndPrincipalPersister) SaveSessionBinding(ctx context.Context, sessionID, declaredTier, traceID string, traceCorrelated, strictScopeAncestors bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failNextBinding > 0 {
+		g.failNextBinding--
+		return errors.New("injected binding save error")
+	}
+	g.savedDeclaredTier = declaredTier
+	return nil
+}
+func (g *gatedFlushAndPrincipalPersister) LoadSessionBinding(context.Context, string) (string, string, bool, bool, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.savedDeclaredTier, "", false, false, g.savedDeclaredTier != "", nil
 }
 
 // TestR6_Minor_FlushDirtyRetriesConcurrentJoinAndPrincipalSaveRetries verifies both Round-6 Minor fixes:
@@ -880,6 +897,35 @@ func TestR6_Minor_FlushDirtyRetriesConcurrentJoinAndPrincipalSaveRetries(t *test
 		gp.mu.Unlock()
 		if tierAfter != "customer" {
 			t.Fatalf("R6-2 regression: retry bind did not persist customer tier, got %q", tierAfter)
+		}
+	})
+
+	t.Run("EvictIdleRetriesDirtyPrincipalAndBindingThenEvicts", func(t *testing.T) {
+		gp := &gatedFlushAndPrincipalPersister{failNextPrincipal: 2, failNextBinding: 2}
+		d := NewDAG(10*time.Millisecond, time.Second, gp)
+		sess, _, _ := d.GetOrCreateSession(ctx, "r7-evict-sess", "", "ag-r7", config.PresetMedium)
+
+		// Initial bind fails both principal and binding saves (uses 1 failure each -> 1 left each).
+		if err := d.BindPrincipalAndTurn0Taint(ctx, sess, "customer", "", false); err == nil {
+			t.Fatalf("expected initial bind failure")
+		}
+		// First EvictIdle sees storage still failing -> MUST keep session in RAM!
+		if ev := d.EvictIdle(ctx, time.Now().Add(time.Hour)); ev != 0 {
+			t.Fatalf("R7 regression: EvictIdle evicted session while principal/binding save still failed (ev=%d)", ev)
+		}
+		// Storage now recovers (fail counters hit 0) -> next EvictIdle retries both saves, clears dirty flags, and evicts!
+		gp.mu.Lock()
+		gp.failNextPrincipal = 0
+		gp.failNextBinding = 0
+		gp.mu.Unlock()
+		if ev := d.EvictIdle(ctx, time.Now().Add(time.Hour)); ev != 1 {
+			t.Fatalf("R7 regression: EvictIdle failed to clear dirty identity flags and evict after recovery (ev=%d)", ev)
+		}
+		gp.mu.Lock()
+		pTier, dTier := gp.savedPrincipalTier, gp.savedDeclaredTier
+		gp.mu.Unlock()
+		if pTier != "customer" || dTier != "customer" {
+			t.Fatalf("R7 regression: EvictIdle did not persist recovered identity (principal=%q declared=%q)", pTier, dTier)
 		}
 	})
 }

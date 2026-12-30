@@ -602,7 +602,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				}
 
 				if memKeyArg != "" && (memOp == "memory-write" || memOp == "memory-read") {
-					memKey, _ = extractMemoryKeyFromJSON(cleanedArgs, memKeyArg)
+					memKey, _ = extractMemoryKeyFromJSON(canonArgsBytes, memKeyArg)
 				}
 
 				// 2. Atomic L0_CALL_BUDGET reservation under Session mutex (eliminates concurrent TOCTOU race).
@@ -1553,7 +1553,12 @@ func extractMemoryKeyFromJSON(raw json.RawMessage, keyArg string) (string, bool)
 	case string:
 		norm = strings.ToLower(strings.TrimSpace(v))
 	case json.Number:
-		norm = strings.TrimSpace(v.String())
+		// Canonicalize JSON numbers per RFC 8785 JCS so "1e0", "1.0", and "1" map to one key even in observe mode.
+		if cb, err := jsonutil.CanonicalizeJSON([]byte(strings.TrimSpace(v.String()))); err == nil {
+			norm = strings.TrimSpace(string(cb))
+		} else {
+			norm = strings.TrimSpace(v.String())
+		}
 	case bool:
 		norm = strconv.FormatBool(v)
 	default:

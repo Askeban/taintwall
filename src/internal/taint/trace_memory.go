@@ -13,6 +13,7 @@ const (
 	maxTraceEntries     = 10000
 	maxTraceSessions    = 128
 	maxTraceAgents      = 64
+	durableWriteTimeout = 2 * time.Second
 )
 
 // MemoryKeyPersister extends Persister with RFC-006 key-scoped and TTL-aware memory taint storage.
@@ -32,6 +33,7 @@ type PersistedTraceState struct {
 	AnyEnforce       bool
 	SessionIDs       []string
 	AgentIDs         []string
+	SessionStates    map[string]uint8
 	InjectionPoint   *AncestorNode
 	UpdatedAtMs      int64
 	ExpiresAtMs      int64
@@ -47,6 +49,7 @@ type memoryTaintEntry struct {
 	state       State
 	updatedAtMs int64
 	expiresAtMs int64
+	persisted   bool
 }
 
 type traceRecord struct {
@@ -55,9 +58,17 @@ type traceRecord struct {
 	anyEnforce       bool
 	sessionIDs       []string
 	agentIDs         []string
+	sessionStates    map[string]State
 	injectionPoint   *AncestorNode
 	updatedAtMs      int64
 	expiresAtMs      int64
+}
+
+func detachWriteCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), durableWriteTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), durableWriteTimeout)
 }
 
 func entryExpired(updatedAtMs, expiresAtMs, nowMs int64, readerTTL time.Duration) bool {
@@ -80,6 +91,13 @@ func mergeMemoryExpiry(existingExp, newExp int64) int64 {
 	return existingExp
 }
 
+func maxInt64(a, b int64) int64 {
+	if a >= b {
+		return a
+	}
+	return b
+}
+
 func (d *DAG) evictExpiredMemoryAndTracesLocked(nowMs int64) {
 	for k, e := range d.memoryEntries {
 		if e.expiresAtMs > 0 && nowMs >= e.expiresAtMs {
@@ -99,6 +117,8 @@ func (d *DAG) evictExpiredMemoryAndTracesLocked(nowMs int64) {
 	}
 }
 
+// ensureMemoryKeyCapacityLocked bounds RAM key taint entries without ever dropping unpersisted taint.
+// If only unpersisted entries exist, the evicted entry's taint is promoted fail-closed to coarse namespace taint.
 func (d *DAG) ensureMemoryKeyCapacityLocked(nowMs int64) {
 	if len(d.memoryKeyTaint) < maxMemoryKeyEntries {
 		return
@@ -111,18 +131,52 @@ func (d *DAG) ensureMemoryKeyCapacityLocked(nowMs int64) {
 	if len(d.memoryKeyTaint) < maxMemoryKeyEntries {
 		return
 	}
-	var oldestKey string
-	var oldestTs int64
-	first := true
+	// Prefer evicting the oldest durably persisted entry (SQLite remains cold fallback).
+	var oldestPersistedKey string
+	var oldestPersistedTs int64
+	hasPersisted := false
+	var oldestAnyKey string
+	var oldestAnyTs int64
+	hasAny := false
 	for k, e := range d.memoryKeyTaint {
-		if first || e.updatedAtMs < oldestTs {
-			oldestKey = k
-			oldestTs = e.updatedAtMs
-			first = false
+		if !hasAny || e.updatedAtMs < oldestAnyTs {
+			oldestAnyKey = k
+			oldestAnyTs = e.updatedAtMs
+			hasAny = true
+		}
+		if e.persisted && (!hasPersisted || e.updatedAtMs < oldestPersistedTs) {
+			oldestPersistedKey = k
+			oldestPersistedTs = e.updatedAtMs
+			hasPersisted = true
 		}
 	}
-	if !first {
-		delete(d.memoryKeyTaint, oldestKey)
+	if hasPersisted {
+		delete(d.memoryKeyTaint, oldestPersistedKey)
+		return
+	}
+	if hasAny {
+		ev := d.memoryKeyTaint[oldestAnyKey]
+		delete(d.memoryKeyTaint, oldestAnyKey)
+		if ev.state != StateClean {
+			// Fail-closed promotion to coarse namespace taint so unpersisted taint is never lost.
+			if nsKey, _, ok := strings.Cut(oldestAnyKey, "\x00"); ok && nsKey != "" {
+				if d.memoryEntries == nil {
+					d.memoryEntries = make(map[string]memoryTaintEntry)
+				}
+				cur := d.memoryEntries[nsKey]
+				if cur.expiresAtMs > 0 && nowMs >= cur.expiresAtMs {
+					cur = memoryTaintEntry{}
+				}
+				promoted := cur.state.Join(ev.state)
+				d.memoryEntries[nsKey] = memoryTaintEntry{
+					state:       promoted,
+					updatedAtMs: nowMs,
+					expiresAtMs: 0,
+					persisted:   false,
+				}
+				d.memoryTaint[nsKey] = promoted
+			}
+		}
 	}
 }
 
@@ -189,13 +243,16 @@ func (d *DAG) recordCoarseMemoryWrite(ctx context.Context, server, namespace str
 	if !hasRAM && d.persister != nil {
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
 			mask, upd, exp, found, err := mkp.LoadMemoryTaintWithMeta(ctx, server, namespace)
-			if err == nil && found && !entryExpired(upd, exp, nowMs, 0) {
-				curEntry = memoryTaintEntry{state: State(mask) & StateMaskAll, updatedAtMs: upd, expiresAtMs: exp}
-				hasRAM = true
+			if err != nil {
+				// Fail closed on DB read error so a weaker write can never hide stronger persisted taint.
+				curEntry = memoryTaintEntry{state: StateTaintedSecret, updatedAtMs: nowMs, expiresAtMs: 0}
+			} else if found && !entryExpired(upd, exp, nowMs, 0) {
+				curEntry = memoryTaintEntry{state: State(mask) & StateMaskAll, updatedAtMs: upd, expiresAtMs: exp, persisted: true}
 			}
-		} else if mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace); err == nil && found {
-			curEntry = memoryTaintEntry{state: State(mask) & StateMaskAll, updatedAtMs: nowMs}
-			hasRAM = true
+		} else if mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace); err != nil {
+			curEntry = memoryTaintEntry{state: StateTaintedSecret, updatedAtMs: nowMs, expiresAtMs: 0}
+		} else if found {
+			curEntry = memoryTaintEntry{state: State(mask) & StateMaskAll, updatedAtMs: nowMs, persisted: true}
 		}
 	}
 	if sessState == StateClean {
@@ -203,28 +260,52 @@ func (d *DAG) recordCoarseMemoryWrite(ctx context.Context, server, namespace str
 	}
 
 	d.mu.Lock()
-	if e, ok := d.memoryEntries[nsKey]; ok && !entryExpired(e.updatedAtMs, e.expiresAtMs, nowMs, 0) {
-		curEntry = e
+	if d.memoryEntries == nil {
+		d.memoryEntries = make(map[string]memoryTaintEntry)
+	}
+	if e, hasMeta := d.memoryEntries[nsKey]; hasMeta {
+		if !entryExpired(e.updatedAtMs, e.expiresAtMs, nowMs, 0) {
+			if curEntry.state != StateClean {
+				curEntry.state = curEntry.state.Join(e.state)
+				curEntry.expiresAtMs = mergeMemoryExpiry(curEntry.expiresAtMs, e.expiresAtMs)
+			} else {
+				curEntry = e
+			}
+		} else {
+			// Expired metadata entry must replace, never revive from legacy memoryTaint shadow.
+			delete(d.memoryTaint, nsKey)
+			if curEntry.state == StateClean {
+				curEntry = memoryTaintEntry{}
+			}
+		}
 	} else if st, ok := d.memoryTaint[nsKey]; ok && st != StateClean && curEntry.state == StateClean {
 		curEntry = memoryTaintEntry{state: st, updatedAtMs: nowMs}
 	}
-	nextState := curEntry.state.Join(sessState)
+	nextState := curEntry.state.Join(sessState) & StateMaskAll
 	nextExp := expiresAtMs
 	if curEntry.state != StateClean {
 		nextExp = mergeMemoryExpiry(curEntry.expiresAtMs, expiresAtMs)
 	}
-	if d.memoryEntries == nil {
-		d.memoryEntries = make(map[string]memoryTaintEntry)
-	}
-	d.memoryEntries[nsKey] = memoryTaintEntry{state: nextState, updatedAtMs: nowMs, expiresAtMs: nextExp}
+	d.memoryEntries[nsKey] = memoryTaintEntry{state: nextState, updatedAtMs: nowMs, expiresAtMs: nextExp, persisted: false}
 	d.memoryTaint[nsKey] = nextState
 	d.mu.Unlock()
 
 	if d.persister != nil {
+		wCtx, cancel := detachWriteCtx(ctx)
+		var saveErr error
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
-			_ = mkp.SaveMemoryTaintWithTTL(ctx, server, namespace, uint8(nextState), nextExp)
+			saveErr = mkp.SaveMemoryTaintWithTTL(wCtx, server, namespace, uint8(nextState&StateMaskAll), nextExp)
 		} else {
-			_ = d.persister.SaveMemoryTaint(ctx, server, namespace, uint8(nextState))
+			saveErr = d.persister.SaveMemoryTaint(wCtx, server, namespace, uint8(nextState&StateMaskAll))
+		}
+		cancel()
+		if saveErr == nil {
+			d.mu.Lock()
+			if cur, ok := d.memoryEntries[nsKey]; ok && cur.updatedAtMs == nowMs {
+				cur.persisted = true
+				d.memoryEntries[nsKey] = cur
+			}
+			d.mu.Unlock()
 		}
 	}
 	return nextState
@@ -236,8 +317,11 @@ func (d *DAG) recordKeyMemoryWrite(ctx context.Context, server, namespace, recor
 	if !hasRAM && d.persister != nil {
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
 			mask, upd, exp, found, err := mkp.LoadMemoryKeyTaint(ctx, server, namespace, recordKey)
-			if err == nil && found && !entryExpired(upd, exp, nowMs, 0) {
-				curEntry = memoryTaintEntry{state: State(mask) & StateMaskAll, updatedAtMs: upd, expiresAtMs: exp}
+			if err != nil {
+				// Fail closed on DB read error so a weaker write can never cache over stronger persisted taint.
+				curEntry = memoryTaintEntry{state: StateTaintedSecret, updatedAtMs: nowMs, expiresAtMs: 0}
+			} else if found && !entryExpired(upd, exp, nowMs, 0) {
+				curEntry = memoryTaintEntry{state: State(mask) & StateMaskAll, updatedAtMs: upd, expiresAtMs: exp, persisted: true}
 			}
 		}
 	}
@@ -249,21 +333,40 @@ func (d *DAG) recordKeyMemoryWrite(ctx context.Context, server, namespace, recor
 	if d.memoryKeyTaint == nil {
 		d.memoryKeyTaint = make(map[string]memoryTaintEntry)
 	}
-	if e, ok := d.memoryKeyTaint[fullKey]; ok && !entryExpired(e.updatedAtMs, e.expiresAtMs, nowMs, 0) {
-		curEntry = e
+	if e, ok := d.memoryKeyTaint[fullKey]; ok {
+		if !entryExpired(e.updatedAtMs, e.expiresAtMs, nowMs, 0) {
+			if curEntry.state != StateClean {
+				curEntry.state = curEntry.state.Join(e.state)
+				curEntry.expiresAtMs = mergeMemoryExpiry(curEntry.expiresAtMs, e.expiresAtMs)
+			} else {
+				curEntry = e
+			}
+		} else if curEntry.state == StateClean {
+			curEntry = memoryTaintEntry{}
+		}
 	}
-	nextState := curEntry.state.Join(sessState)
+	nextState := curEntry.state.Join(sessState) & StateMaskAll
 	nextExp := expiresAtMs
 	if curEntry.state != StateClean {
 		nextExp = mergeMemoryExpiry(curEntry.expiresAtMs, expiresAtMs)
 	}
 	d.ensureMemoryKeyCapacityLocked(nowMs)
-	d.memoryKeyTaint[fullKey] = memoryTaintEntry{state: nextState, updatedAtMs: nowMs, expiresAtMs: nextExp}
+	d.memoryKeyTaint[fullKey] = memoryTaintEntry{state: nextState, updatedAtMs: nowMs, expiresAtMs: nextExp, persisted: false}
 	d.mu.Unlock()
 
 	if d.persister != nil {
 		if mkp, ok := d.persister.(MemoryKeyPersister); ok {
-			_ = mkp.SaveMemoryKeyTaint(ctx, server, namespace, recordKey, uint8(nextState), nextExp)
+			wCtx, cancel := detachWriteCtx(ctx)
+			saveErr := mkp.SaveMemoryKeyTaint(wCtx, server, namespace, recordKey, uint8(nextState&StateMaskAll), nextExp)
+			cancel()
+			if saveErr == nil {
+				d.mu.Lock()
+				if cur, ok := d.memoryKeyTaint[fullKey]; ok && cur.updatedAtMs == nowMs {
+					cur.persisted = true
+					d.memoryKeyTaint[fullKey] = cur
+				}
+				d.mu.Unlock()
+			}
 		}
 	}
 	return nextState
@@ -271,12 +374,12 @@ func (d *DAG) recordKeyMemoryWrite(ctx context.Context, server, namespace, recor
 
 func (d *DAG) getCoarseRAM(nsKey string, nowMs int64, readerTTL time.Duration) (memoryTaintEntry, bool) {
 	d.mu.RLock()
-	e, ok := d.memoryEntries[nsKey]
+	e, hasMeta := d.memoryEntries[nsKey]
 	legacySt, hasLegacy := d.memoryTaint[nsKey]
 	d.mu.RUnlock()
-	if ok {
+	if hasMeta {
 		if entryExpired(e.updatedAtMs, e.expiresAtMs, nowMs, readerTTL) {
-			return memoryTaintEntry{}, true // known expired
+			return memoryTaintEntry{}, true // known expired; never fall back to legacy shadow
 		}
 		return e, true
 	}
@@ -321,12 +424,22 @@ func (d *DAG) loadCoarseMemoryState(ctx context.Context, server, namespace strin
 		if d.memoryEntries == nil {
 			d.memoryEntries = make(map[string]memoryTaintEntry)
 		}
-		cur := d.memoryEntries[nsKey]
-		merged := cur.state.Join(st)
-		d.memoryEntries[nsKey] = memoryTaintEntry{state: merged, updatedAtMs: upd, expiresAtMs: exp}
-		d.memoryTaint[nsKey] = merged
+		if cur, exists := d.memoryEntries[nsKey]; exists && !entryExpired(cur.updatedAtMs, cur.expiresAtMs, nowMs, 0) {
+			merged := cur.state.Join(st)
+			d.memoryEntries[nsKey] = memoryTaintEntry{
+				state:       merged,
+				updatedAtMs: maxInt64(cur.updatedAtMs, upd),
+				expiresAtMs: mergeMemoryExpiry(cur.expiresAtMs, exp),
+				persisted:   cur.persisted,
+			}
+			d.memoryTaint[nsKey] = merged
+			d.mu.Unlock()
+			return merged
+		}
+		d.memoryEntries[nsKey] = memoryTaintEntry{state: st, updatedAtMs: upd, expiresAtMs: exp, persisted: true}
+		d.memoryTaint[nsKey] = st
 		d.mu.Unlock()
-		return merged
+		return st
 	}
 	mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace)
 	if err != nil {
@@ -368,12 +481,21 @@ func (d *DAG) loadKeyMemoryState(ctx context.Context, server, namespace, recordK
 	if d.memoryKeyTaint == nil {
 		d.memoryKeyTaint = make(map[string]memoryTaintEntry)
 	}
+	if cur, exists := d.memoryKeyTaint[fullKey]; exists && !entryExpired(cur.updatedAtMs, cur.expiresAtMs, nowMs, 0) {
+		merged := cur.state.Join(st)
+		d.memoryKeyTaint[fullKey] = memoryTaintEntry{
+			state:       merged,
+			updatedAtMs: maxInt64(cur.updatedAtMs, upd),
+			expiresAtMs: mergeMemoryExpiry(cur.expiresAtMs, exp),
+			persisted:   cur.persisted,
+		}
+		d.mu.Unlock()
+		return merged
+	}
 	d.ensureMemoryKeyCapacityLocked(nowMs)
-	cur := d.memoryKeyTaint[fullKey]
-	merged := cur.state.Join(st)
-	d.memoryKeyTaint[fullKey] = memoryTaintEntry{state: merged, updatedAtMs: upd, expiresAtMs: exp}
+	d.memoryKeyTaint[fullKey] = memoryTaintEntry{state: st, updatedAtMs: upd, expiresAtMs: exp, persisted: true}
 	d.mu.Unlock()
-	return merged
+	return st
 }
 
 func (d *DAG) loadAnyKeyMemoryState(ctx context.Context, server, namespace string, nowMs int64, readerTTL time.Duration) State {
@@ -455,20 +577,20 @@ func (d *DAG) effectiveTraceTTL(ttl time.Duration) time.Duration {
 	return config.DefaultSessionTTL
 }
 
-func appendBoundedUnique(list []string, item string, limit int) []string {
+func appendBoundedUniqueChecked(list []string, item string, limit int) ([]string, bool) {
 	item = strings.TrimSpace(item)
 	if item == "" {
-		return list
+		return list, true
 	}
 	for _, existing := range list {
 		if existing == item {
-			return list
+			return list, true
 		}
 	}
 	if len(list) >= limit {
-		return list
+		return list, false
 	}
-	return append(list, item)
+	return append(list, item), true
 }
 
 func copyAncestorPtr(n *AncestorNode) *AncestorNode {
@@ -477,6 +599,39 @@ func copyAncestorPtr(n *AncestorNode) *AncestorNode {
 	}
 	cp := *n
 	return &cp
+}
+
+func copyStateMap(src map[string]State) map[string]State {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]State, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func toUint8StateMap(src map[string]State) map[string]uint8 {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]uint8, len(src))
+	for k, v := range src {
+		out[k] = uint8(v & StateMaskAll)
+	}
+	return out
+}
+
+func fromUint8StateMap(src map[string]uint8) map[string]State {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]State, len(src))
+	for k, v := range src {
+		out[k] = State(v) & StateMaskAll
+	}
+	return out
 }
 
 func (d *DAG) loadTraceRecord(ctx context.Context, traceID string, nowMs int64) (*traceRecord, bool, error) {
@@ -491,6 +646,7 @@ func (d *DAG) loadTraceRecord(ctx context.Context, traceID string, nowMs int64) 
 				anyEnforce:       tr.anyEnforce,
 				sessionIDs:       append([]string(nil), tr.sessionIDs...),
 				agentIDs:         append([]string(nil), tr.agentIDs...),
+				sessionStates:    copyStateMap(tr.sessionStates),
 				injectionPoint:   copyAncestorPtr(tr.injectionPoint),
 				updatedAtMs:      tr.updatedAtMs,
 				expiresAtMs:      tr.expiresAtMs,
@@ -515,6 +671,7 @@ func (d *DAG) loadTraceRecord(ctx context.Context, traceID string, nowMs int64) 
 					anyEnforce:       pst.AnyEnforce,
 					sessionIDs:       append([]string(nil), pst.SessionIDs...),
 					agentIDs:         append([]string(nil), pst.AgentIDs...),
+					sessionStates:    fromUint8StateMap(pst.SessionStates),
 					injectionPoint:   copyAncestorPtr(pst.InjectionPoint),
 					updatedAtMs:      pst.UpdatedAtMs,
 					expiresAtMs:      pst.ExpiresAtMs,
@@ -528,6 +685,7 @@ func (d *DAG) loadTraceRecord(ctx context.Context, traceID string, nowMs int64) 
 
 // publishTraceUpdate monotonically merges session taint/tier/enforce/participants into traceStates[traceID]
 // and persists to SQLite TracePersister without holding d.mu during I/O.
+// Returns peerState strictly from OTHER sessions (sid != sessionID) so a session never imports its own state as __trace__.
 func (d *DAG) publishTraceUpdate(
 	ctx context.Context,
 	traceID string,
@@ -537,9 +695,9 @@ func (d *DAG) publishTraceUpdate(
 	sessionID, agentID string,
 	inj *AncestorNode,
 	ttl time.Duration,
-) (priorState State, priorInj *AncestorNode, priorAgents []string) {
+) (peerState State, peerInj *AncestorNode, priorAgents []string, err error) {
 	if d == nil || traceID == "" {
-		return StateClean, nil, nil
+		return StateClean, nil, nil, nil
 	}
 	nowMs := time.Now().UnixMilli()
 	expMs := nowMs + d.effectiveTraceTTL(ttl).Milliseconds()
@@ -550,7 +708,7 @@ func (d *DAG) publishTraceUpdate(
 	d.mu.RUnlock()
 	var coldRec *traceRecord
 	if !inRAM {
-		if rec, found, err := d.loadTraceRecord(ctx, traceID, nowMs); err != nil {
+		if rec, found, lErr := d.loadTraceRecord(ctx, traceID, nowMs); lErr != nil {
 			// Fail closed on DB error so downstream peers never treat a trace as Clean.
 			coldRec = &traceRecord{
 				state:            StateTaintedSecret,
@@ -583,12 +741,47 @@ func (d *DAG) publishTraceUpdate(
 		d.traceStates[traceID] = tr
 	}
 
-	// Capture prior agents BEFORE adding this session's agentID (for optional traceparent_inherit_scope).
-	priorState = tr.state
-	priorInj = copyAncestorPtr(tr.injectionPoint)
-	priorAgents = append([]string(nil), tr.agentIDs...)
+	// CR-8: Fail closed rather than silently dropping participants beyond kill-tracking bounds.
+	nextSids, sidOK := appendBoundedUniqueChecked(tr.sessionIDs, sessionID, maxTraceSessions)
+	if !sidOK {
+		d.mu.Unlock()
+		return StateClean, nil, nil, ErrTraceParticipantLimit
+	}
+	nextAids, aidOK := appendBoundedUniqueChecked(tr.agentIDs, agentID, maxTraceAgents)
+	if !aidOK {
+		d.mu.Unlock()
+		return StateClean, nil, nil, ErrTraceParticipantLimit
+	}
 
+	// Capture prior agents & strictly peer-contributed taint BEFORE mutating this session's contribution.
+	priorAgents = append([]string(nil), tr.agentIDs...)
+	if len(tr.sessionStates) > 0 {
+		for sid, st := range tr.sessionStates {
+			if sid != sessionID {
+				peerState |= st
+			}
+		}
+	} else if tr.state != StateClean {
+		// Backward-compatible / DB fail-closed synthetic trace state with no per-session breakdown.
+		// Only skip when this session is the sole known participant.
+		soleSelf := len(tr.sessionIDs) == 1 && tr.sessionIDs[0] == sessionID
+		if !soleSelf {
+			peerState = tr.state
+		}
+	}
+	if peerState != StateClean {
+		peerInj = copyAncestorPtr(tr.injectionPoint)
+	}
+
+	tr.sessionIDs = nextSids
+	tr.agentIDs = nextAids
 	tr.state |= addState
+	if sessionID != "" {
+		if tr.sessionStates == nil {
+			tr.sessionStates = make(map[string]State)
+		}
+		tr.sessionStates[sessionID] |= addState
+	}
 	if tier != "" {
 		if tr.minPrincipalTier == "" {
 			tr.minPrincipalTier = tier
@@ -599,8 +792,6 @@ func (d *DAG) publishTraceUpdate(
 	if enforce {
 		tr.anyEnforce = true
 	}
-	tr.sessionIDs = appendBoundedUnique(tr.sessionIDs, sessionID, maxTraceSessions)
-	tr.agentIDs = appendBoundedUnique(tr.agentIDs, agentID, maxTraceAgents)
 	if tr.injectionPoint == nil && inj != nil {
 		tr.injectionPoint = copyAncestorPtr(inj)
 	}
@@ -611,11 +802,12 @@ func (d *DAG) publishTraceUpdate(
 
 	persistSnap := PersistedTraceState{
 		TraceID:          traceID,
-		StateMask:        uint8(tr.state),
+		StateMask:        uint8(tr.state & StateMaskAll),
 		MinPrincipalTier: tr.minPrincipalTier,
 		AnyEnforce:       tr.anyEnforce,
 		SessionIDs:       append([]string(nil), tr.sessionIDs...),
 		AgentIDs:         append([]string(nil), tr.agentIDs...),
+		SessionStates:    toUint8StateMap(tr.sessionStates),
 		InjectionPoint:   copyAncestorPtr(tr.injectionPoint),
 		UpdatedAtMs:      tr.updatedAtMs,
 		ExpiresAtMs:      tr.expiresAtMs,
@@ -624,28 +816,32 @@ func (d *DAG) publishTraceUpdate(
 
 	if d.persister != nil {
 		if tp, ok := d.persister.(TracePersister); ok {
-			_ = tp.SaveTraceState(ctx, persistSnap)
+			wCtx, cancel := detachWriteCtx(ctx)
+			_ = tp.SaveTraceState(wCtx, persistSnap)
+			cancel()
 		}
 	}
-	return priorState, priorInj, priorAgents
+	return peerState, peerInj, priorAgents, nil
 }
 
-// CorrelateSessionWithTrace binds sess to a verified W3C traceparent trace_id,
-// monotonically imports shared trace taint + causal injection_point into sess,
-// and exports sess's existing taint into the shared trace record.
+// CorrelateSessionWithTrace durably binds sess to a verified W3C traceparent trace_id,
+// monotonically imports strictly peer-contributed taint + causal injection_point into sess,
+// applies optional strict scope intersection (even on clean traces), and exports sess's state.
 func (d *DAG) CorrelateSessionWithTrace(ctx context.Context, sess *Session, traceID string, inheritScope bool, ttl time.Duration) error {
 	if d == nil || sess == nil || traceID == "" {
 		return nil
 	}
 
+	effTTL := d.effectiveTraceTTL(ttl)
 	sess.mu.Lock()
 	if sess.traceID != "" && sess.traceID != traceID {
 		existing := sess.traceID
 		sess.mu.Unlock()
 		return ErrTraceIDMismatchWrap(sess.id, existing, traceID)
 	}
-	sess.traceID = traceID
-	sess.traceCorrelated = true
+	needsBindPersist := !sess.traceCorrelated || sess.traceID == ""
+	prevStrictScope := sess.strictScopeAncestors
+	declTier := sess.declaredPrincipalTier
 	sessState := sess.state
 	sessTier := ""
 	if sess.principalLocked {
@@ -656,41 +852,78 @@ func (d *DAG) CorrelateSessionWithTrace(ctx context.Context, sess *Session, trac
 	sessInj := copyAncestorPtr(sess.injectionPoint)
 	sess.mu.Unlock()
 
-	priorState, priorInj, priorAgents := d.publishTraceUpdate(ctx, traceID, sessState, sessTier, false, sessSID, sessAID, sessInj, ttl)
-	if priorState == StateClean {
-		return nil
+	peerState, peerInj, priorAgents, pErr := d.publishTraceUpdate(ctx, traceID, sessState, sessTier, false, sessSID, sessAID, sessInj, effTTL)
+	if pErr != nil {
+		return pErr
+	}
+
+	hasDistinctPeer := false
+	for _, pa := range priorAgents {
+		if pa != "" && pa != sessAID {
+			hasDistinctPeer = true
+			break
+		}
+	}
+	nextStrictScope := prevStrictScope || (inheritScope && hasDistinctPeer)
+
+	// CR-9: Persist the session-to-trace binding BEFORE accepting it in RAM so restart/eviction cannot break binding.
+	if (needsBindPersist || nextStrictScope != prevStrictScope) && d.persister != nil {
+		if bp, ok := d.persister.(SessionBindingPersister); ok {
+			wCtx, cancel := detachWriteCtx(ctx)
+			bErr := bp.SaveSessionBinding(wCtx, sessSID, declTier, traceID, true, nextStrictScope)
+			cancel()
+			if bErr != nil {
+				return bErr
+			}
+		}
 	}
 
 	sess.mu.Lock()
-	if sess.injectionPoint == nil && priorInj != nil {
-		sess.injectionPoint = copyAncestorPtr(priorInj)
+	if sess.traceID != "" && sess.traceID != traceID {
+		existing := sess.traceID
+		sess.mu.Unlock()
+		return ErrTraceIDMismatchWrap(sess.id, existing, traceID)
 	}
+	sess.traceID = traceID
+	sess.traceCorrelated = true
+	sess.traceTTL = effTTL
+
 	metaChanged := false
-	if inheritScope {
-		addedPeer := false
+	// CR-10: Apply strict traceparent_inherit_scope even when the trace is Clean!
+	if inheritScope && hasDistinctPeer {
 		for _, pa := range priorAgents {
 			if pa != "" && pa != sess.agentID {
 				if sess.parentAgentID == "" {
 					sess.parentAgentID = pa
 				}
 				sess.ancestorAgentIDs = mergeUniqueAgents(sess.ancestorAgentIDs, pa, nil)
-				addedPeer = true
 				metaChanged = true
 			}
 		}
-		if addedPeer && !sess.parentTainted {
+		if !sess.strictScopeAncestors {
+			sess.strictScopeAncestors = true
+			metaChanged = true
+		}
+		if peerState != StateClean && !sess.parentTainted {
 			sess.parentTainted = true
 			metaChanged = true
 		}
 	}
-	newBits := (priorState &^ sess.traceImportedState) != 0 || (sess.state|priorState) != sess.state
-	if newBits {
-		sess.traceImportedState |= priorState
+
+	var newBits bool
+	if peerState != StateClean {
+		if sess.injectionPoint == nil && peerInj != nil {
+			sess.injectionPoint = copyAncestorPtr(peerInj)
+		}
+		newBits = (peerState &^ sess.traceImportedState) != 0 || (sess.state|peerState) != sess.state
+		if newBits {
+			sess.traceImportedState |= peerState
+		}
 	}
 	sess.mu.Unlock()
 
 	if newBits {
-		d.JoinState(ctx, sess, priorState, "trace_peer", "trace", traceID, "")
+		d.JoinState(ctx, sess, peerState, "trace_peer", "trace", traceID, "")
 	} else if metaChanged {
 		d.PersistSessionMeta(ctx, sess)
 	}
@@ -730,15 +963,19 @@ func (d *DAG) LookupTraceMinTier(ctx context.Context, traceID string) (string, b
 }
 
 // LookupTraceParticipants returns session IDs and agent IDs observed in traceID (for kill propagation).
-func (d *DAG) LookupTraceParticipants(ctx context.Context, traceID string) (sessionIDs []string, agentIDs []string) {
+// Returns any storage lookup error so callers fail closed instead of skipping killed peers (CR-12).
+func (d *DAG) LookupTraceParticipants(ctx context.Context, traceID string) (sessionIDs []string, agentIDs []string, err error) {
 	if d == nil || traceID == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	rec, found, err := d.loadTraceRecord(ctx, traceID, time.Now().UnixMilli())
-	if err != nil || !found || rec == nil {
-		return nil, nil
+	if err != nil {
+		return nil, nil, err
 	}
-	return rec.sessionIDs, rec.agentIDs
+	if !found || rec == nil {
+		return nil, nil, nil
+	}
+	return rec.sessionIDs, rec.agentIDs, nil
 }
 
 // TraceHasEnforce reports whether any prior participant in traceID executed under ModeEnforce.
@@ -758,5 +995,5 @@ func (d *DAG) MarkTraceEnforce(ctx context.Context, traceID, sessionID, agentID 
 	if d == nil || traceID == "" {
 		return
 	}
-	d.publishTraceUpdate(ctx, traceID, StateClean, "", true, sessionID, agentID, nil, ttl)
+	_, _, _, _ = d.publishTraceUpdate(ctx, traceID, StateClean, "", true, sessionID, agentID, nil, ttl)
 }

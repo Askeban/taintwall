@@ -507,7 +507,7 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 			sort.Strings(ntSorted)
 			ovSorted := make([]string, 0, len(cs.toolOverrides))
 			for k, tv := range cs.toolOverrides {
-				ovSorted = append(ovSorted, fmt.Sprintf("%s:%v:%v", k, tv.Sources, tv.Sinks))
+				ovSorted = append(ovSorted, fmt.Sprintf("%s:%v:%v|mem=%s:%s:%s:%s", k, tv.Sources, tv.Sinks, tv.MemoryOp, tv.MemoryNamespace, tv.MemoryKeyArg, tv.MemoryTTL))
 			}
 			sort.Strings(ovSorted)
 			h.Write([]byte(fmt.Sprintf("agent_rfc004:%s|%t|%s|%v|%v\n", id, uuiVal, cs.defaultPrincipalTier, ntSorted, ovSorted)))

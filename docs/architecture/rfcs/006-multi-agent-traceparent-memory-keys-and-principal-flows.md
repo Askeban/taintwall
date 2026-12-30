@@ -108,8 +108,12 @@ upstreams:
 |---|---|
 | `correlate_by_traceparent: true` with no `trusted_proxy_cidrs` and `!mode_b_enabled` | Startup config validation error. |
 | Duplicate `traceparent` headers while enabled | `400 INVALID_TRACEPARENT`. |
-| Session re-bound to a different `trace_id` | `403 TRACE_ID_MISMATCH`. |
-| SQLite read error on `memory_key_taint` or `trace_states` | Elevate to `StateTaintedSecret` (and `anonymous` tier for trace lookup). |
+| Session re-bound to a different `trace_id` (in RAM or after cold restart) | `403 TRACE_ID_MISMATCH`. |
+| Subsequent request omits/malforms `traceparent` on a trace-bound session | Re-applies persisted session→trace binding for kill checks, correlation refresh, and `enforce` floor. |
+| Trace exceeds participant bound (128 sessions or 64 agents) | `403 TRACE_PARTICIPANT_LIMIT` (never silently drops participants from kill enforcement). |
+| SQLite read error on `LookupTraceParticipants` | `503 TRACE_STORE_ERROR` (fails closed before forwarding; never skips killed peers). |
+| SQLite read error on `memory_key_taint` / `memory_taint` (read or write path) | Fail closed to `StateTaintedSecret` (infinite expiry). |
+| Cancelled caller context during memory-key write / unpersisted eviction | Detached 2s durable write context; unpersisted entries never evicted without coarse fail-closed promotion. |
 | `memory_key_arg` missing / null / non-scalar on `memory-write` | Fallback to coarse namespace `memory_taint[server:namespace]`. |
 | `memory_key_arg` missing / null / non-scalar (or unkeyed tool) on `memory-read` | Join `coarse[ns] ⊔ ⊔_{k non-expired} key[ns, k]` (never misses poisoned keys). |
 | Unknown `__...__` sentinel in `allow_flows.from` | Startup config validation error. |

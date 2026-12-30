@@ -549,7 +549,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	killSessIDs := append([]string{route.SessionID, route.ParentSessionID}, route.Lineage...)
 	killAgentIDs := []string{route.AgentID}
 	if canCorrelateTrace && traceID != "" {
-		tSids, tAids := p.dag.LookupTraceParticipants(r.Context(), traceID)
+		tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), traceID)
+		if tpErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
+			return
+		}
 		killSessIDs = append(killSessIDs, tSids...)
 		killAgentIDs = append(killAgentIDs, tAids...)
 	}
@@ -600,12 +604,44 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// RFC-006: Optional trusted W3C traceparent correlation across unlinked microservices.
-	if canCorrelateTrace && traceID != "" {
+	// CR-1: Once a session is durably bound to a trace, omitting/malforming the header on later requests
+	// must NOT disable kill propagation, correlation refresh, or the trace enforce floor.
+	boundTraceID, boundTraceCorr := sess.BoundTrace()
+	effectiveTraceID := traceID
+	if boundTraceCorr && boundTraceID != "" {
+		if traceID != "" && traceID != boundTraceID {
+			writeJSONError(w, http.StatusForbidden, "TRACE_ID_MISMATCH",
+				taint.ErrTraceIDMismatchWrap(route.SessionID, boundTraceID, traceID).Error())
+			return
+		}
+		if effectiveTraceID == "" {
+			effectiveTraceID = boundTraceID
+			traceID = boundTraceID
+		}
+	}
+	useTraceCorr := (canCorrelateTrace && effectiveTraceID != "") || (curCfg.Auth.CorrelateByTraceparent && boundTraceCorr && effectiveTraceID != "")
+	if useTraceCorr {
+		// Re-verify kill lineage using the session's bound trace (covers omitted-header requests & cold restore).
+		if !(canCorrelateTrace && len(tpVals) == 1 && ParseTraceparent(tpVals[0]) == effectiveTraceID) {
+			tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), effectiveTraceID)
+			if tpErr != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
+				return
+			}
+			if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), append(killSessIDs, tSids...), append(killAgentIDs, tAids...)); killed {
+				p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
+				return
+			}
+		}
 		if tErr := p.dag.CorrelateSessionWithTrace(
-			r.Context(), sess, traceID, curCfg.Auth.TraceparentInheritScope, curCfg.Auth.TraceTTL,
+			r.Context(), sess, effectiveTraceID, curCfg.Auth.TraceparentInheritScope, curCfg.Auth.TraceTTL,
 		); tErr != nil {
 			if errors.Is(tErr, taint.ErrTraceIDMismatch) {
 				writeJSONError(w, http.StatusForbidden, "TRACE_ID_MISMATCH", tErr.Error())
+				return
+			}
+			if errors.Is(tErr, taint.ErrTraceParticipantLimit) {
+				writeJSONError(w, http.StatusForbidden, "TRACE_PARTICIPANT_LIMIT", tErr.Error())
 				return
 			}
 			writeJSONError(w, http.StatusInternalServerError, "TRACE_CORRELATION_ERROR", tErr.Error())
@@ -646,13 +682,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(route.Lineage) > 2 {
 		p.dag.InheritLineageAncestors(r.Context(), sess, route.Lineage[:len(route.Lineage)-1])
 	}
-	traceEnforce := canCorrelateTrace && traceID != "" && p.dag.TraceHasEnforce(r.Context(), traceID)
+	traceEnforce := useTraceCorr && p.dag.TraceHasEnforce(r.Context(), effectiveTraceID)
 	hasParentRef := route.ParentSessionID != "" || sess.Snapshot().ParentSessionID != ""
 	parentEnforce := traceEnforce || curEng.HasEnforceAncestor(sess.ParentAgentID(), sess.AncestorAgentIDs()) ||
 		(hasParentRef && sess.ParentAgentID() == "" && curCfg.Mode == config.ModeEnforce)
 	effMode := curEng.EffectiveMode(route.AgentID, parentEnforce)
-	if canCorrelateTrace && traceID != "" && effMode == config.ModeEnforce {
-		p.dag.MarkTraceEnforce(r.Context(), traceID, route.SessionID, route.AgentID, curCfg.Auth.TraceTTL)
+	if useTraceCorr && effMode == config.ModeEnforce {
+		p.dag.MarkTraceEnforce(r.Context(), effectiveTraceID, route.SessionID, route.AgentID, curCfg.Auth.TraceTTL)
 	}
 
 	// OpenAI /v1/responses native adapter: POST /v1/responses (and /responses) is natively enforced
@@ -1065,6 +1101,33 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomainsForAgent(route.AgentID), sess)
 				fsm.SetPlaceholder(curCfg.RedactionPlaceholder)
+				emitF05Redaction := func(count int) {
+					if count <= 0 {
+						return
+					}
+					p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+					if p.auditRing != nil {
+						snap := sess.Snapshot()
+						_ = p.auditRing.Enqueue(audit.DecisionRecord{
+							DecisionID:          audit.NewDecisionID(),
+							PolicyVersion:       curEng.PolicyVersion(),
+							SessionID:           route.SessionID,
+							AgentID:             route.AgentID,
+							TraceID:             traceID,
+							Turn:                snap.Turn,
+							SessionState:        snap.StateName,
+							EffectiveState:      sess.State().String(),
+							Action:              "REDACT",
+							RuleLayer:           policy.LayerL1,
+							RuleID:              policy.RuleF05OutputExfil,
+							Detail:              fmt.Sprintf("F05_OUTPUT_EXFIL_REDACTED:%d", count),
+							TrifectaLegs:        audit.ComputeTrifectaLegs(sess.State(), true),
+							InjectionPoint:      snap.InjectionPoint,
+							TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+							TaintedAncestors:    snap.Ancestors,
+						})
+					}
+				}
 				if strings.Contains(ct, "text/event-stream") {
 					if effMode != config.ModeEnforce {
 						return nil
@@ -1072,11 +1135,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
 					}
-					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, func(count int) {
-						if count > 0 {
-							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
-						}
-					})
+					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, emitF05Redaction)
 					resp.ContentLength = -1
 					resp.Header.Del("Content-Length")
 					return nil
@@ -1098,7 +1157,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						var changed bool
 						outBody, changed = llm.SanitizeLLMJSONResponse(outBody, fsm)
 						if changed && fsm.RedactedCount() > 0 {
-							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+							emitF05Redaction(fsm.RedactedCount())
 						}
 					}
 					if hasLLMOutputDLP {

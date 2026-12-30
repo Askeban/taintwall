@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/taint"
 )
 
@@ -1037,18 +1038,95 @@ ON CONFLICT(server_name, namespace, record_key) DO UPDATE SET
 	return err
 }
 
+// SaveSessionBinding durably persists immutable declared_principal_tier, trace_id binding,
+// trace_correlated, and strict_scope_ancestors to SQLite session_states (RFC-006 CR-9 / CR-14).
+func (s *Store) SaveSessionBinding(ctx context.Context, sessionID, declaredTier, traceID string, traceCorrelated, strictScopeAncestors bool) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	corrInt := 0
+	if traceCorrelated {
+		corrInt = 1
+	}
+	strictInt := 0
+	if strictScopeAncestors {
+		strictInt = 1
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, declared_principal_tier, trace_id, trace_correlated, strict_scope_ancestors, state_mask, updated_at
+) VALUES (?, '', ?, ?, ?, ?, 0, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    declared_principal_tier = CASE WHEN session_states.declared_principal_tier = '' THEN excluded.declared_principal_tier ELSE session_states.declared_principal_tier END,
+    trace_id                = CASE WHEN session_states.trace_id = '' THEN excluded.trace_id ELSE session_states.trace_id END,
+    trace_correlated        = CASE WHEN session_states.trace_correlated != 0 OR excluded.trace_correlated != 0 THEN 1 ELSE 0 END,
+    strict_scope_ancestors  = CASE WHEN session_states.strict_scope_ancestors != 0 OR excluded.strict_scope_ancestors != 0 THEN 1 ELSE 0 END,
+    updated_at              = excluded.updated_at
+`, sessionID, declaredTier, traceID, corrInt, strictInt, time.Now().UnixMilli())
+	return err
+}
+
+// LoadSessionBinding restores declared_principal_tier, trace_id binding, trace_correlated,
+// and strict_scope_ancestors from SQLite session_states (RFC-006 CR-9 / CR-14).
+func (s *Store) LoadSessionBinding(ctx context.Context, sessionID string) (declaredTier, traceID string, traceCorrelated, strictScopeAncestors, found bool, err error) {
+	if s == nil || s.db == nil || sessionID == "" {
+		return "", "", false, false, false, nil
+	}
+	var corrInt, strictInt int
+	err = s.db.QueryRowContext(ctx, `
+SELECT declared_principal_tier, trace_id, trace_correlated, strict_scope_ancestors
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&declaredTier, &traceID, &corrInt, &strictInt)
+	if err == sql.ErrNoRows {
+		return "", "", false, false, false, nil
+	}
+	if err != nil {
+		return "", "", false, false, false, err
+	}
+	return declaredTier, traceID, corrInt != 0, strictInt != 0, true, nil
+}
+
+func unionStringSlices(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // LoadTraceState loads persisted W3C traceparent correlation state from SQLite trace_states (RFC-006).
 func (s *Store) LoadTraceState(ctx context.Context, traceID string) (taint.PersistedTraceState, bool, error) {
 	if s == nil || s.db == nil || traceID == "" {
 		return taint.PersistedTraceState{}, false, nil
 	}
 	var mask, enforceInt int
-	var minTier, sidsRaw, aidsRaw, injRaw string
+	var minTier, sidsRaw, aidsRaw, ssRaw, injRaw string
 	var upd, exp int64
 	err := s.db.QueryRowContext(ctx, `
-SELECT state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, injection_point_json, updated_at, expires_at
+SELECT state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, session_states_json, injection_point_json, updated_at, expires_at
 FROM trace_states WHERE trace_id = ?
-`, traceID).Scan(&mask, &minTier, &enforceInt, &sidsRaw, &aidsRaw, &injRaw, &upd, &exp)
+`, traceID).Scan(&mask, &minTier, &enforceInt, &sidsRaw, &aidsRaw, &ssRaw, &injRaw, &upd, &exp)
 	if err == sql.ErrNoRows {
 		return taint.PersistedTraceState{}, false, nil
 	}
@@ -1062,6 +1140,10 @@ FROM trace_states WHERE trace_id = ?
 			inj = &node
 		}
 	}
+	var sessStates map[string]uint8
+	if strings.TrimSpace(ssRaw) != "" && ssRaw != "{}" {
+		_ = json.Unmarshal([]byte(ssRaw), &sessStates)
+	}
 	return taint.PersistedTraceState{
 		TraceID:          traceID,
 		StateMask:        uint8(mask),
@@ -1069,78 +1151,109 @@ FROM trace_states WHERE trace_id = ?
 		AnyEnforce:       enforceInt != 0,
 		SessionIDs:       unmarshalStringSlice(sidsRaw),
 		AgentIDs:         unmarshalStringSlice(aidsRaw),
+		SessionStates:    sessStates,
 		InjectionPoint:   inj,
 		UpdatedAtMs:      upd,
 		ExpiresAtMs:      exp,
 	}, true, nil
 }
 
-// SaveTraceState monotonically persists W3C traceparent correlation state to SQLite trace_states (RFC-006).
+// SaveTraceState atomically unions and monotonically persists W3C traceparent correlation state
+// under s.writeMu so concurrent delayed saves or RAM evictions never drop participants (RFC-006 CR-13).
 func (s *Store) SaveTraceState(ctx context.Context, st taint.PersistedTraceState) error {
 	if s == nil || s.db == nil || st.TraceID == "" {
 		return nil
-	}
-	enforceInt := 0
-	if st.AnyEnforce {
-		enforceInt = 1
-	}
-	sidsJSON := marshalStringSlice(st.SessionIDs)
-	aidsJSON := marshalStringSlice(st.AgentIDs)
-	injJSON := ""
-	if st.InjectionPoint != nil {
-		if b, err := json.Marshal(st.InjectionPoint); err == nil {
-			injJSON = string(b)
-		}
 	}
 	upd := st.UpdatedAtMs
 	if upd == 0 {
 		upd = time.Now().UnixMilli()
 	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+
+	mergedMask := st.StateMask
+	mergedMinTier := st.MinPrincipalTier
+	mergedEnforce := st.AnyEnforce
+	mergedSids := append([]string(nil), st.SessionIDs...)
+	mergedAids := append([]string(nil), st.AgentIDs...)
+	mergedSS := make(map[string]uint8, len(st.SessionStates))
+	for k, v := range st.SessionStates {
+		mergedSS[k] = v
+	}
+	mergedInj := ""
+	if st.InjectionPoint != nil {
+		if b, err := json.Marshal(st.InjectionPoint); err == nil {
+			mergedInj = string(b)
+		}
+	}
+	mergedExp := st.ExpiresAtMs
+
+	var curMask, curEnf int
+	var curMinTier, curSidsRaw, curAidsRaw, curSSRaw, curInjRaw string
+	var curExp int64
+	qErr := s.db.QueryRowContext(ctx, `
+SELECT state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, session_states_json, injection_point_json, expires_at
+FROM trace_states WHERE trace_id = ?
+`, st.TraceID).Scan(&curMask, &curMinTier, &curEnf, &curSidsRaw, &curAidsRaw, &curSSRaw, &curInjRaw, &curExp)
+	if qErr != nil && qErr != sql.ErrNoRows {
+		return qErr
+	}
+	if qErr == nil && (curExp == 0 || curExp > upd) {
+		mergedMask |= uint8(curMask)
+		if curMinTier != "" {
+			if mergedMinTier == "" {
+				mergedMinTier = curMinTier
+			} else {
+				mergedMinTier = config.MinTrustTier(curMinTier, mergedMinTier)
+			}
+		}
+		mergedEnforce = mergedEnforce || curEnf != 0
+		mergedSids = unionStringSlices(unmarshalStringSlice(curSidsRaw), mergedSids)
+		mergedAids = unionStringSlices(unmarshalStringSlice(curAidsRaw), mergedAids)
+		if strings.TrimSpace(curSSRaw) != "" && curSSRaw != "{}" {
+			var curSS map[string]uint8
+			if json.Unmarshal([]byte(curSSRaw), &curSS) == nil {
+				for k, v := range curSS {
+					mergedSS[k] |= v
+				}
+			}
+		}
+		if curInjRaw != "" {
+			mergedInj = curInjRaw
+		}
+		if curExp > mergedExp {
+			mergedExp = curExp
+		}
+	}
+
+	enforceInt := 0
+	if mergedEnforce {
+		enforceInt = 1
+	}
+	sidsJSON := marshalStringSlice(mergedSids)
+	aidsJSON := marshalStringSlice(mergedAids)
+	ssJSON := "{}"
+	if len(mergedSS) > 0 {
+		if b, err := json.Marshal(mergedSS); err == nil {
+			ssJSON = string(b)
+		}
+	}
+
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO trace_states (
-    trace_id, state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, injection_point_json, updated_at, expires_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    trace_id, state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, session_states_json, injection_point_json, updated_at, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(trace_id) DO UPDATE SET
-    state_mask = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.state_mask
-        ELSE trace_states.state_mask | excluded.state_mask
-    END,
-    min_principal_tier = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.min_principal_tier
-        WHEN trace_states.min_principal_tier = '' THEN excluded.min_principal_tier
-        WHEN excluded.min_principal_tier = '' THEN trace_states.min_principal_tier
-        WHEN (CASE excluded.min_principal_tier WHEN 'anonymous' THEN 0 WHEN 'customer' THEN 1 WHEN 'partner' THEN 2 WHEN 'internal' THEN 3 ELSE 0 END) <
-             (CASE trace_states.min_principal_tier WHEN 'anonymous' THEN 0 WHEN 'customer' THEN 1 WHEN 'partner' THEN 2 WHEN 'internal' THEN 3 ELSE 0 END)
-             THEN excluded.min_principal_tier
-        ELSE trace_states.min_principal_tier
-    END,
-    any_enforce = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.any_enforce
-        ELSE CASE WHEN trace_states.any_enforce != 0 OR excluded.any_enforce != 0 THEN 1 ELSE 0 END
-    END,
-    session_ids_json = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.session_ids_json
-        WHEN length(excluded.session_ids_json) >= length(trace_states.session_ids_json) THEN excluded.session_ids_json
-        ELSE trace_states.session_ids_json
-    END,
-    agent_ids_json = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.agent_ids_json
-        WHEN length(excluded.agent_ids_json) >= length(trace_states.agent_ids_json) THEN excluded.agent_ids_json
-        ELSE trace_states.agent_ids_json
-    END,
-    injection_point_json = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.injection_point_json
-        WHEN trace_states.injection_point_json != '' THEN trace_states.injection_point_json
-        ELSE excluded.injection_point_json
-    END,
-    expires_at = CASE
-        WHEN trace_states.expires_at > 0 AND trace_states.expires_at <= excluded.updated_at THEN excluded.expires_at
-        WHEN excluded.expires_at > trace_states.expires_at THEN excluded.expires_at
-        ELSE trace_states.expires_at
-    END,
-    updated_at = excluded.updated_at
-`, st.TraceID, int(st.StateMask), st.MinPrincipalTier, enforceInt, sidsJSON, aidsJSON, injJSON, upd, st.ExpiresAtMs)
+    state_mask           = excluded.state_mask,
+    min_principal_tier   = excluded.min_principal_tier,
+    any_enforce          = excluded.any_enforce,
+    session_ids_json     = excluded.session_ids_json,
+    agent_ids_json       = excluded.agent_ids_json,
+    session_states_json  = excluded.session_states_json,
+    injection_point_json = excluded.injection_point_json,
+    updated_at           = excluded.updated_at,
+    expires_at           = excluded.expires_at
+`, st.TraceID, int(mergedMask), mergedMinTier, enforceInt, sidsJSON, aidsJSON, ssJSON, mergedInj, upd, mergedExp)
 	return err
 }

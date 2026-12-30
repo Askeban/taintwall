@@ -74,8 +74,12 @@ CREATE TABLE IF NOT EXISTS session_states (
     last_completed_server   TEXT NOT NULL DEFAULT '',
     last_completed_tool     TEXT NOT NULL DEFAULT '',
     principal_tier          TEXT NOT NULL DEFAULT '',
+    declared_principal_tier TEXT NOT NULL DEFAULT '',
     caller_role             TEXT NOT NULL DEFAULT '',
     principal_locked        INTEGER NOT NULL DEFAULT 0,
+    trace_id                TEXT NOT NULL DEFAULT '',
+    trace_correlated        INTEGER NOT NULL DEFAULT 0,
+    strict_scope_ancestors  INTEGER NOT NULL DEFAULT 0,
     state_mask              INTEGER NOT NULL DEFAULT 0,
     updated_at              INTEGER NOT NULL
 );
@@ -107,6 +111,7 @@ CREATE TABLE IF NOT EXISTS trace_states (
     any_enforce          INTEGER NOT NULL DEFAULT 0,
     session_ids_json     TEXT NOT NULL DEFAULT '[]',
     agent_ids_json       TEXT NOT NULL DEFAULT '[]',
+    session_states_json  TEXT NOT NULL DEFAULT '{}',
     injection_point_json TEXT NOT NULL DEFAULT '',
     updated_at           INTEGER NOT NULL,
     expires_at           INTEGER NOT NULL DEFAULT 0
@@ -310,6 +315,11 @@ func Open(dbPath string) (*Store, error) {
 		{"session_states", "principal_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"approvals", "context_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"memory_taint", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"session_states", "declared_principal_tier", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "trace_id", "TEXT NOT NULL DEFAULT ''"},
+		{"session_states", "trace_correlated", "INTEGER NOT NULL DEFAULT 0"},
+		{"session_states", "strict_scope_ancestors", "INTEGER NOT NULL DEFAULT 0"},
+		{"trace_states", "session_states_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if err := ensureColumn(db, colSpec[0], colSpec[1], colSpec[2]); err != nil {
 			_ = db.Close()

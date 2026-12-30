@@ -608,7 +608,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// must NOT disable kill propagation, correlation refresh, or the trace enforce floor.
 	boundTraceID, boundTraceCorr := sess.BoundTrace()
 	effectiveTraceID := traceID
-	if boundTraceCorr && boundTraceID != "" {
+	// R3: Gate bound-trace mismatch enforcement on correlation being enabled so disabling
+	// auth.correlate_by_traceparent restores logging-only trace handling across restarts.
+	if curCfg.Auth.CorrelateByTraceparent && boundTraceCorr && boundTraceID != "" {
 		if traceID != "" && traceID != boundTraceID {
 			writeJSONError(w, http.StatusForbidden, "TRACE_ID_MISMATCH",
 				taint.ErrTraceIDMismatchWrap(route.SessionID, boundTraceID, traceID).Error())
@@ -621,14 +623,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	useTraceCorr := (canCorrelateTrace && effectiveTraceID != "") || (curCfg.Auth.CorrelateByTraceparent && boundTraceCorr && effectiveTraceID != "")
 	if useTraceCorr {
-		// Re-verify kill lineage using the session's bound trace (covers omitted-header requests & cold restore).
+		// Re-verify kill lineage using the session's bound trace (covers omitted-header requests & cold restore)
+		// and retain trace participants in killSessIDs/killAgentIDs for downstream kill checks (R1).
 		if !(canCorrelateTrace && len(tpVals) == 1 && ParseTraceparent(tpVals[0]) == effectiveTraceID) {
 			tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), effectiveTraceID)
 			if tpErr != nil {
 				writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
 				return
 			}
-			if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), append(killSessIDs, tSids...), append(killAgentIDs, tAids...)); killed {
+			killSessIDs = append(killSessIDs, tSids...)
+			killAgentIDs = append(killAgentIDs, tAids...)
+			if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, killAgentIDs); killed {
 				p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
 				return
 			}
@@ -704,15 +709,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.Printf("WARN UNMONITORED_RESPONSES_API session_id=%s agent_id=%s upstream=%s path=%s",
 			route.SessionID, route.AgentID, route.UpstreamName, route.UpstreamPath)
 	}
-	postSessLineageIDs := append(killSessIDs, sess.Snapshot().ParentSessionID)
-	postAgentIDs := append([]string{route.AgentID, sess.ParentAgentID()}, sess.AncestorAgentIDs()...)
+	postSessLineageIDs := append(append([]string(nil), killSessIDs...), sess.Snapshot().ParentSessionID)
+	postAgentIDs := append(append([]string(nil), killAgentIDs...), sess.ParentAgentID())
+	postAgentIDs = append(postAgentIDs, sess.AncestorAgentIDs()...)
 	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
-		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+		p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
 		return
 	}
 
 	var mcpPlan *mcp.RequestPlan
-	var llmEffectiveState taint.State
+	llmEffectiveState := sess.EffectiveState()
 
 	// Body validation & enforcement on any request carrying a non-empty body.
 	if len(bodyBytes) > 0 {
@@ -1026,8 +1032,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Re-check Kill Switch immediately before Mode B credential brokering or upstream forwarding (closes Sync Hold / Source Barrier TOCTOU window).
-	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
-		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+	// R1: Refresh trace participants right before forwarding so peer sessions/agents added or killed
+	// during HITL Sync Hold / Source Barrier wait are enforced fail-closed.
+	finalSessLineageIDs := postSessLineageIDs
+	finalAgentIDs := postAgentIDs
+	if useTraceCorr && effectiveTraceID != "" {
+		tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), effectiveTraceID)
+		if tpErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
+			return
+		}
+		finalSessLineageIDs = append(append([]string(nil), postSessLineageIDs...), tSids...)
+		finalAgentIDs = append(append([]string(nil), postAgentIDs...), tAids...)
+	}
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), finalSessLineageIDs, finalAgentIDs); killed {
+		p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
 		return
 	}
 
@@ -1101,14 +1120,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomainsForAgent(route.AgentID), sess)
 				fsm.SetPlaceholder(curCfg.RedactionPlaceholder)
-				emitF05Redaction := func(count int) {
+				emitF05Redaction := func(count int) error {
 					if count <= 0 {
-						return
+						return nil
 					}
-					p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
 					if p.auditRing != nil {
 						snap := sess.Snapshot()
-						_ = p.auditRing.Enqueue(audit.DecisionRecord{
+						if err := p.auditRing.Enqueue(audit.DecisionRecord{
 							DecisionID:          audit.NewDecisionID(),
 							PolicyVersion:       curEng.PolicyVersion(),
 							SessionID:           route.SessionID,
@@ -1116,17 +1134,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							TraceID:             traceID,
 							Turn:                snap.Turn,
 							SessionState:        snap.StateName,
-							EffectiveState:      sess.State().String(),
+							EffectiveState:      llmEffectiveState.String(),
 							Action:              "REDACT",
 							RuleLayer:           policy.LayerL1,
 							RuleID:              policy.RuleF05OutputExfil,
 							Detail:              fmt.Sprintf("F05_OUTPUT_EXFIL_REDACTED:%d", count),
-							TrifectaLegs:        audit.ComputeTrifectaLegs(sess.State(), true),
+							TrifectaLegs:        audit.ComputeTrifectaLegs(llmEffectiveState, true),
 							InjectionPoint:      snap.InjectionPoint,
 							TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
 							TaintedAncestors:    snap.Ancestors,
-						})
+						}); err != nil {
+							return err
+						}
 					}
+					p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+					return nil
 				}
 				if strings.Contains(ct, "text/event-stream") {
 					if effMode != config.ModeEnforce {
@@ -1135,7 +1157,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
 					}
-					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, emitF05Redaction)
+					resp.Body = llm.NewSSESanitizerWithAuditErr(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, emitF05Redaction)
 					resp.ContentLength = -1
 					resp.Header.Del("Content-Length")
 					return nil
@@ -1157,7 +1179,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						var changed bool
 						outBody, changed = llm.SanitizeLLMJSONResponse(outBody, fsm)
 						if changed && fsm.RedactedCount() > 0 {
-							emitF05Redaction(fsm.RedactedCount())
+							if err := emitF05Redaction(fsm.RedactedCount()); errors.Is(err, audit.ErrAuditBackpressure) {
+								return err
+							}
 						}
 					}
 					if hasLLMOutputDLP {
@@ -1444,6 +1468,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+			if errors.Is(proxyErr, audit.ErrAuditBackpressure) {
+				p.logger.Printf("ERROR audit ring backpressure on response session_id=%s err=%v",
+					route.SessionID, proxyErr)
+				writeJSONError(rw, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
+				return
+			}
 			if errors.Is(proxyErr, ErrSSRFBlocked) || errors.Is(proxyErr, ErrSSELineTooLong) {
 				p.logger.Printf("ERROR upstream sse closed due to SSE/SSRF guard session_id=%s err=%v",
 					route.SessionID, proxyErr)

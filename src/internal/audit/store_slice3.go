@@ -1054,7 +1054,18 @@ func (s *Store) SaveSessionBinding(ctx context.Context, sessionID, declaredTier,
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.ExecContext(ctx, `
+	if traceID != "" {
+		var existingTraceID string
+		qErr := s.db.QueryRowContext(ctx, `SELECT trace_id FROM session_states WHERE session_id = ?`, sessionID).Scan(&existingTraceID)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return qErr
+		}
+		if qErr == nil && existingTraceID != "" && existingTraceID != traceID {
+			return taint.ErrTraceIDMismatchWrap(sessionID, existingTraceID, traceID)
+		}
+	}
+	var storedTraceID string
+	err := s.db.QueryRowContext(ctx, `
 INSERT INTO session_states (
     session_id, parent_session_id, declared_principal_tier, trace_id, trace_correlated, strict_scope_ancestors, state_mask, updated_at
 ) VALUES (?, '', ?, ?, ?, ?, 0, ?)
@@ -1064,8 +1075,15 @@ ON CONFLICT(session_id) DO UPDATE SET
     trace_correlated        = CASE WHEN session_states.trace_correlated != 0 OR excluded.trace_correlated != 0 THEN 1 ELSE 0 END,
     strict_scope_ancestors  = CASE WHEN session_states.strict_scope_ancestors != 0 OR excluded.strict_scope_ancestors != 0 THEN 1 ELSE 0 END,
     updated_at              = excluded.updated_at
-`, sessionID, declaredTier, traceID, corrInt, strictInt, time.Now().UnixMilli())
-	return err
+RETURNING trace_id
+`, sessionID, declaredTier, traceID, corrInt, strictInt, time.Now().UnixMilli()).Scan(&storedTraceID)
+	if err != nil {
+		return err
+	}
+	if traceID != "" && storedTraceID != "" && storedTraceID != traceID {
+		return taint.ErrTraceIDMismatchWrap(sessionID, storedTraceID, traceID)
+	}
+	return nil
 }
 
 // LoadSessionBinding restores declared_principal_tier, trace_id binding, trace_correlated,

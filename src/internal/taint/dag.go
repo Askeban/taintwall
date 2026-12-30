@@ -90,9 +90,9 @@ func (s State) String() string {
 }
 
 var (
-	ErrUnknownParentSession = errors.New("UNKNOWN_PARENT_SESSION")
-	ErrAgentIDMismatch      = errors.New("AGENT_ID_MISMATCH")
-	ErrSessionKilled        = errors.New("SESSION_KILLED")
+	ErrUnknownParentSession  = errors.New("UNKNOWN_PARENT_SESSION")
+	ErrAgentIDMismatch       = errors.New("AGENT_ID_MISMATCH")
+	ErrSessionKilled         = errors.New("SESSION_KILLED")
 	ErrPrincipalMismatch     = errors.New("PRINCIPAL_MISMATCH")
 	ErrTraceIDMismatch       = errors.New("TRACE_ID_MISMATCH")
 	ErrTraceParticipantLimit = errors.New("TRACE_PARTICIPANT_LIMIT")
@@ -197,11 +197,11 @@ const (
 // BlockedCallRecord binds a locally denied/approval-gated MCP tool call ID to
 // Taintwall's decision metadata for anti-spoof F04 verification.
 type BlockedCallRecord struct {
-	DecisionID  string
-	RuleID      string
-	Reason      string
-	ToolName    string
-	ErrorCode   int
+	DecisionID       string
+	RuleID           string
+	Reason           string
+	ToolName         string
+	ErrorCode        int
 	Consumed         bool
 	ConsumedByCallID string
 	ContentHash      [32]byte
@@ -861,6 +861,7 @@ type DAG struct {
 	memoryTaint     map[string]State
 	memoryEntries   map[string]memoryTaintEntry
 	memoryKeyTaint  map[string]memoryTaintEntry
+	memWriteGen     uint64
 	traceStates     map[string]*traceRecord
 	trustedTargets  map[string]struct{}
 	killedSessions  map[string]PersistedKill

@@ -518,6 +518,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prelimAgentID := strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+	if prelimAgentID == "" {
+		prelimAgentID = PeekURLAgentID(r.URL.Path, r.URL.RawPath)
+	}
 	effPreset := curEng.EffectivePreset(prelimAgentID)
 	route, err := ParseRoute(r, effPreset, curCfg.AllowIPFallback, bodyBytes)
 	if err != nil {
@@ -749,12 +752,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					p.mcpInterceptor.ObserveLLMToolsForMode(r.Context(), route.SessionID, route.ParentSessionID, bodyBytes, effMode)
 				}
 
-				// F04: Incremental messages[] tail scan (UNMONITORED_TOOL_RESULT + provenance URLs + ingress Unicode strip).
-				tailRes, tailErr := llm.ScanMessagesTailWithTrustedTargets(
+				// F04: Incremental messages[] tail scan (UNMONITORED_TOOL_RESULT + RFC-007 content-hash binding + handoff Gate D).
+				tailRes, tailErr := llm.ScanMessagesTailWithOptions(
 					r.Context(), p.dag, sess, bodyBytes,
-					r.Header.Get("X-Taintwall-Input-Taint"),
-					effPreset, effMode,
-					curEng.AgentTrustedEntities(route.AgentID),
+					llm.TailScanOptions{
+						InputTaintHeader:    r.Header.Get("X-Taintwall-Input-Taint"),
+						Preset:              effPreset,
+						Mode:                effMode,
+						ExtraTrustedTargets: curEng.AgentTrustedEntities(route.AgentID),
+						TraceID:             traceID,
+						CanCorrelateTrace:   canCorrelateTrace,
+						IsHandoffToolAllowed: func(toolName string) bool {
+							return curEng.IsHandoffToolAllowed(route.AgentID, toolName)
+						},
+					},
 				)
 				if tailErr != nil {
 					if errors.Is(tailErr, llm.ErrUnmonitoredToolResult) {
@@ -1354,6 +1365,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						p.logger.Printf("ERROR %v session_id=%s upstream=%s",
 							ssrfErr, route.SessionID, route.UpstreamName)
 					},
+					withSSEURLAgentID(route.URLAgentID),
 					withSSEPreamble(mcp.DeniedBatchSSEFrames(mcpPlan)),
 					withSSEPayloadInspector(func(data []byte) ([]byte, error) {
 						out, err := p.mcpInterceptor.InspectSSEPayload(

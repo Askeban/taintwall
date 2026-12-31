@@ -251,9 +251,13 @@ type Session struct {
 	localInjectionPoint   *AncestorNode
 	inFlight              map[uint64]*inFlightSource
 	nextInFlight          uint64
-	knownMCPCallIDs       map[string]struct{}
-	blockedMCPCallIDs     map[string]*BlockedCallRecord
-	historicalToolNames   map[string]struct{}
+	knownMCPCallIDs        map[string]struct{}
+	blockedMCPCallIDs      map[string]*BlockedCallRecord
+	monitoredResultCounts  map[[32]byte]int
+	monitoredResultOrder   [][32]byte
+	pinnedMonitoredCallIDs map[string][32]byte
+	llmToolCallNames       map[string]string
+	historicalToolNames    map[string]struct{}
 	lastMsgCount          int
 	msgPrefixHash         [32]byte
 	provenanceURLs        map[string]struct{}
@@ -2464,4 +2468,305 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		}
 	}
 	return principalErr
+}
+
+const (
+	MaxMonitoredResultHashes  = 256
+	MaxMonitoredResultCopies  = 32
+	MaxPinnedMonitoredCallIDs = 256
+	MaxLLMToolCallNames       = 256
+	MaxHandoffToolResultBytes = 512
+)
+
+// RegisterMonitoredMCPResult records the SHA-256 of an exact post-DLP/F01 MCP response text
+// observed on the proxy so unmodified OSS SDKs whose LLM tool_call_id differs from MCP JSON-RPC id
+// can verify tool results without disabling F04 (RFC-007).
+func (s *Session) RegisterMonitoredMCPResult(text string) {
+	if s == nil {
+		return
+	}
+	norm := strings.TrimSpace(text)
+	if norm == "" {
+		return
+	}
+	sum := sha256.Sum256([]byte(norm))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.monitoredResultCounts == nil {
+		s.monitoredResultCounts = make(map[[32]byte]int, 16)
+	}
+	if cur, exists := s.monitoredResultCounts[sum]; exists {
+		if cur < MaxMonitoredResultCopies {
+			s.monitoredResultCounts[sum] = cur + 1
+		}
+		return
+	}
+	if len(s.monitoredResultOrder) > MaxMonitoredResultHashes*2 {
+		compacted := s.monitoredResultOrder[:0]
+		for _, k := range s.monitoredResultOrder {
+			if s.monitoredResultCounts[k] > 0 {
+				compacted = append(compacted, k)
+			}
+		}
+		s.monitoredResultOrder = compacted
+	}
+	for len(s.monitoredResultCounts) >= MaxMonitoredResultHashes && len(s.monitoredResultOrder) > 0 {
+		oldest := s.monitoredResultOrder[0]
+		s.monitoredResultOrder = s.monitoredResultOrder[1:]
+		delete(s.monitoredResultCounts, oldest)
+	}
+	s.monitoredResultCounts[sum] = 1
+	s.monitoredResultOrder = append(s.monitoredResultOrder, sum)
+}
+
+// VerifyAndConsumeMonitoredMCPResult validates a client-supplied LLM tool result against
+// exact post-DLP/F01 MCP responses observed in this session (single-use per distinct callID,
+// content-pinned for idempotent multi-turn history replay; exact SHA-256 match only — zero substring).
+func (s *Session) VerifyAndConsumeMonitoredMCPResult(callID, text string) bool {
+	if s == nil {
+		return false
+	}
+	norm := strings.TrimSpace(text)
+	if norm == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(norm))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if callID != "" && s.pinnedMonitoredCallIDs != nil {
+		if pinned, ok := s.pinnedMonitoredCallIDs[callID]; ok {
+			return pinned == sum
+		}
+	}
+	if s.monitoredResultCounts == nil {
+		return false
+	}
+	cnt := s.monitoredResultCounts[sum]
+	if cnt <= 0 {
+		return false
+	}
+	if cnt == 1 {
+		delete(s.monitoredResultCounts, sum)
+	} else {
+		s.monitoredResultCounts[sum] = cnt - 1
+	}
+	if callID != "" {
+		if s.pinnedMonitoredCallIDs == nil {
+			s.pinnedMonitoredCallIDs = make(map[string][32]byte, 16)
+		}
+		if len(s.pinnedMonitoredCallIDs) < MaxPinnedMonitoredCallIDs {
+			s.pinnedMonitoredCallIDs[callID] = sum
+		}
+	}
+	return true
+}
+
+func (s *Session) hasPinnedMonitoredCallID(callID string, sum [32]byte) bool {
+	if s == nil || callID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pinnedMonitoredCallIDs == nil {
+		return false
+	}
+	pinned, ok := s.pinnedMonitoredCallIDs[callID]
+	return ok && pinned == sum
+}
+
+func (s *Session) consumeMonitoredHashOnly(sum [32]byte) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.monitoredResultCounts == nil {
+		return false
+	}
+	cnt := s.monitoredResultCounts[sum]
+	if cnt <= 0 {
+		return false
+	}
+	if cnt == 1 {
+		delete(s.monitoredResultCounts, sum)
+	} else {
+		s.monitoredResultCounts[sum] = cnt - 1
+	}
+	return true
+}
+
+func (s *Session) pinMonitoredCallIDHash(callID string, sum [32]byte) {
+	if s == nil || callID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pinnedMonitoredCallIDs == nil {
+		s.pinnedMonitoredCallIDs = make(map[string][32]byte, 16)
+	}
+	if _, exists := s.pinnedMonitoredCallIDs[callID]; !exists && len(s.pinnedMonitoredCallIDs) < MaxPinnedMonitoredCallIDs {
+		s.pinnedMonitoredCallIDs[callID] = sum
+	}
+}
+
+// RecordLLMToolCallName associates an LLM-generated call_id/tool_use_id with its tool name
+// so F04 can verify explicitly configured allow_handoff_tools (RFC-007).
+func (s *Session) RecordLLMToolCallName(callID, name string) {
+	if s == nil || callID == "" || name == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.llmToolCallNames == nil {
+		s.llmToolCallNames = make(map[string]string, 16)
+	}
+	if _, exists := s.llmToolCallNames[callID]; !exists && len(s.llmToolCallNames) >= MaxLLMToolCallNames {
+		return
+	}
+	s.llmToolCallNames[callID] = name
+}
+
+// LookupLLMToolCallName returns the recorded LLM tool name for callID in this session.
+func (s *Session) LookupLLMToolCallName(callID string) string {
+	if s == nil || callID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.llmToolCallNames == nil {
+		return ""
+	}
+	return s.llmToolCallNames[callID]
+}
+
+// VerifyAndConsumeHandoffToolCall validates a local SDK orchestration handoff tool output
+// (e.g. OpenAI Agents SDK transfer_to_*) using Gate D: <=512B, zero secrets, zero URLs/domains,
+// zero stealth Unicode, zero IPI directives, and callID->sha256 content pinning (RFC-007).
+func (s *Session) VerifyAndConsumeHandoffToolCall(callID, text string) bool {
+	if s == nil || callID == "" {
+		return false
+	}
+	norm := strings.TrimSpace(text)
+	if norm == "" || len(norm) > MaxHandoffToolResultBytes {
+		return false
+	}
+	sum := sha256.Sum256([]byte(norm))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pinnedMonitoredCallIDs != nil {
+		if pinned, ok := s.pinnedMonitoredCallIDs[callID]; ok {
+			return pinned == sum
+		}
+	}
+	if isUnsafeBlockedPayload(norm, s.provenanceURLs, s.provenanceEntities) {
+		return false
+	}
+	if s.pinnedMonitoredCallIDs == nil {
+		s.pinnedMonitoredCallIDs = make(map[string][32]byte, 16)
+	}
+	if len(s.pinnedMonitoredCallIDs) < MaxPinnedMonitoredCallIDs {
+		s.pinnedMonitoredCallIDs[callID] = sum
+	}
+	return true
+}
+
+// collectCorrelatedPeerSessions gathers live parent-lineage and trusted-trace peer sessions
+// under d.mu.RLock() and releases d.mu before returning to maintain strict lock ordering.
+func (d *DAG) collectCorrelatedPeerSessions(sess *Session, traceID string, canCorrelateTrace bool) []*Session {
+	if d == nil || sess == nil {
+		return nil
+	}
+	selfID := sess.id
+	parentID := sess.parentID
+
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	seen := map[string]struct{}{selfID: {}}
+	var peers []*Session
+
+	// 1. Walk parent lineage chain (max 8 hops).
+	curPID := parentID
+	for depth := 0; depth < 8 && curPID != ""; depth++ {
+		if _, dup := seen[curPID]; dup {
+			break
+		}
+		seen[curPID] = struct{}{}
+		ps, ok := d.sessions[curPID]
+		if !ok || ps == nil {
+			break
+		}
+		peers = append(peers, ps)
+		curPID = ps.parentID
+	}
+
+	// 2. Include live RFC-006 trusted-trace peers only when trace correlation is authorized.
+	if canCorrelateTrace && traceID != "" && d.traceCorrelationEnabled.Load() {
+		if rec, ok := d.traceStates[traceID]; ok && rec != nil {
+			for _, sid := range rec.sessionIDs {
+				if _, dup := seen[sid]; dup {
+					continue
+				}
+				seen[sid] = struct{}{}
+				if ps, exists := d.sessions[sid]; exists && ps != nil {
+					peers = append(peers, ps)
+				}
+			}
+		}
+	}
+	return peers
+}
+
+// VerifyAndConsumeMonitoredMCPResult checks sess first, then parent-lineage and authorized
+// RFC-006 trace peers so cross-agent handoff histories (e.g. OpenAI Agents SDK) stay verified
+// without weakening F04 against unmonitored local tools (RFC-007).
+func (d *DAG) VerifyAndConsumeMonitoredMCPResult(sess *Session, traceID string, canCorrelateTrace bool, callID, text string) bool {
+	if sess == nil {
+		return false
+	}
+	if sess.VerifyAndConsumeMonitoredMCPResult(callID, text) {
+		return true
+	}
+	norm := strings.TrimSpace(text)
+	if norm == "" || d == nil {
+		return false
+	}
+	sum := sha256.Sum256([]byte(norm))
+	// Reject if callID is already pinned on sess to a DIFFERENT hash (tampering).
+	sess.mu.Lock()
+	if sess.pinnedMonitoredCallIDs != nil {
+		if pinned, exists := sess.pinnedMonitoredCallIDs[callID]; exists && pinned != sum {
+			sess.mu.Unlock()
+			return false
+		}
+	}
+	sess.mu.Unlock()
+
+	peers := d.collectCorrelatedPeerSessions(sess, traceID, canCorrelateTrace)
+	for _, peer := range peers {
+		if peer.hasPinnedMonitoredCallID(callID, sum) || peer.consumeMonitoredHashOnly(sum) {
+			sess.pinMonitoredCallIDHash(callID, sum)
+			return true
+		}
+	}
+	return false
+}
+
+// LookupLLMToolCallName resolves callID's tool name from sess or correlated parent/trace peers (RFC-007).
+func (d *DAG) LookupLLMToolCallName(sess *Session, traceID string, canCorrelateTrace bool, callID string) string {
+	if sess == nil || callID == "" {
+		return ""
+	}
+	if name := sess.LookupLLMToolCallName(callID); name != "" {
+		return name
+	}
+	if d == nil {
+		return ""
+	}
+	for _, peer := range d.collectCorrelatedPeerSessions(sess, traceID, canCorrelateTrace) {
+		if name := peer.LookupLLMToolCallName(callID); name != "" {
+			return name
+		}
+	}
+	return ""
 }

@@ -148,6 +148,13 @@ func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *confi
 		effSink   registry.SinkClass
 		poisoned  bool
 	}
+	siblingsByServer := make(map[string][]string)
+	for _, ot := range tools {
+		if ot.ServerName != "" && ot.ToolName != "" {
+			siblingsByServer[ot.ServerName] = append(siblingsByServer[ot.ServerName], ot.ToolName)
+		}
+	}
+
 	toolMetaMap := make(map[string]toolReplayMeta, len(tools))
 
 	for _, ot := range tools {
@@ -180,7 +187,7 @@ func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *confi
 		if def.Name == "" {
 			def.Name = ot.ToolName
 		}
-		scanRes := registry.ScanTool(def)
+		scanRes := registry.ScanToolWithSiblings(def, siblingsByServer[ot.ServerName])
 
 		flagSet := make(map[string]struct{}, len(scanRes.Flags)+len(ot.PoisonFlags))
 		for _, f := range scanRes.Flags {

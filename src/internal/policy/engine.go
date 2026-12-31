@@ -217,6 +217,10 @@ type compiledAgentScope struct {
 	untrustedUserInput        *bool
 	defaultPrincipalTier      string
 	allowNativeTools          map[string]struct{}
+	allowHandoffTools         []string
+	hasResourceAllowList      bool
+	allowResources            []string
+	denyResources             []string
 	toolOverrides             map[string]config.MCPToolConfig
 }
 
@@ -395,6 +399,10 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				allowFlows:                make([]compiledFlowGrant, 0, len(sc.AllowFlows)),
 				defaultPrincipalTier:      strings.ToLower(strings.TrimSpace(sc.DefaultPrincipalTier)),
 				allowNativeTools:          make(map[string]struct{}, len(sc.AllowNativeTools)),
+				allowHandoffTools:         make([]string, 0, len(sc.AllowHandoffTools)),
+				hasResourceAllowList:      len(sc.AllowResources) > 0,
+				allowResources:            make([]string, 0, len(sc.AllowResources)),
+				denyResources:             make([]string, 0, len(sc.DenyResources)),
 				toolOverrides:             make(map[string]config.MCPToolConfig, len(sc.ToolOverrides)),
 			}
 			if sc.UntrustedUserInput != nil {
@@ -406,6 +414,24 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 					cs.allowNativeTools[norm] = struct{}{}
 				}
 			}
+			for _, ht := range sc.AllowHandoffTools {
+				if norm := strings.ToLower(strings.TrimSpace(ht)); norm != "" {
+					cs.allowHandoffTools = append(cs.allowHandoffTools, norm)
+				}
+			}
+			sort.Strings(cs.allowHandoffTools)
+			for _, ar := range sc.AllowResources {
+				if norm := strings.ToLower(strings.TrimSpace(ar)); norm != "" {
+					cs.allowResources = append(cs.allowResources, norm)
+				}
+			}
+			sort.Strings(cs.allowResources)
+			for _, dr := range sc.DenyResources {
+				if norm := strings.ToLower(strings.TrimSpace(dr)); norm != "" {
+					cs.denyResources = append(cs.denyResources, norm)
+				}
+			}
+			sort.Strings(cs.denyResources)
 			for tk, tv := range sc.ToolOverrides {
 				if norm := lowerTrimASCIIOrAlloc(tk); norm != "" {
 					cs.toolOverrides[norm] = tv
@@ -461,7 +487,7 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				fromNorm := make([]string, 0, len(fg.From))
 				hasWild := false
 				for _, f := range fg.From {
-					fn := strings.ToLower(strings.TrimSpace(f))
+					fn := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(f)), "#", "__")
 					if fn == "" {
 						continue
 					}
@@ -472,7 +498,7 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				}
 				toNorm := make([]string, 0, len(fg.To))
 				for _, t := range fg.To {
-					if tn := strings.ToLower(strings.TrimSpace(t)); tn != "" {
+					if tn := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(t)), "#", "__"); tn != "" {
 						toNorm = append(toNorm, tn)
 					}
 				}
@@ -530,6 +556,9 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 			}
 			ovJSON, _ := json.Marshal(ovEntries)
 			h.Write([]byte(fmt.Sprintf("agent_rfc004:%s|%t|%s|%v|%s\n", id, uuiVal, cs.defaultPrincipalTier, ntSorted, ovJSON)))
+			if len(cs.allowHandoffTools) > 0 || len(cs.allowResources) > 0 || len(cs.denyResources) > 0 {
+				h.Write([]byte(fmt.Sprintf("agent_rfc007:%s|%v|%v|%v\n", id, cs.allowHandoffTools, cs.allowResources, cs.denyResources)))
+			}
 			e.agents[id] = cs
 			hStr := "default"
 			if cs.hitlEnabled != nil {
@@ -576,6 +605,26 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				for _, tk := range tKeys {
 					tc := u.Tools[tk]
 					h.Write([]byte(fmt.Sprintf("tool:%s:%s|src=%v|sink=%v|mem=%s:%s:%s:%s\n", s, tk, tc.Sources, tc.Sinks, tc.MemoryOp, tc.MemoryNamespace, tc.MemoryKeyArg, tc.MemoryTTL)))
+				}
+			}
+			if len(u.Resources) > 0 {
+				rKeys := make([]string, 0, len(u.Resources))
+				for k := range u.Resources {
+					rKeys = append(rKeys, k)
+				}
+				sort.Strings(rKeys)
+				for _, rk := range rKeys {
+					h.Write([]byte(fmt.Sprintf("res:%s:%s|src=%v\n", s, rk, u.Resources[rk].Sources)))
+				}
+			}
+			if len(u.Prompts) > 0 {
+				prKeys := make([]string, 0, len(u.Prompts))
+				for k := range u.Prompts {
+					prKeys = append(prKeys, k)
+				}
+				sort.Strings(prKeys)
+				for _, pk := range prKeys {
+					h.Write([]byte(fmt.Sprintf("prm:%s:%s|src=%v\n", s, pk, u.Prompts[pk].Sources)))
 				}
 			}
 		}
@@ -1983,4 +2032,163 @@ func (e *Engine) MatchSingleFlowGrantDomains(
 		return g.id, doms, true
 	}
 	return "", nil, false
+}
+
+// IsHandoffToolAllowed reports whether toolName matches an explicitly configured
+// allow_handoff_tools entry (exact or trailing '*' prefix) for agentID (RFC-007).
+func (e *Engine) IsHandoffToolAllowed(agentID, toolName string) bool {
+	if e == nil {
+		return false
+	}
+	tn := strings.ToLower(strings.TrimSpace(toolName))
+	if tn == "" {
+		return false
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	cs, ok := e.agents[agentID]
+	if !ok || len(cs.allowHandoffTools) == 0 {
+		return false
+	}
+	for _, pat := range cs.allowHandoffTools {
+		if strings.HasSuffix(pat, "*") {
+			if strings.HasPrefix(tn, strings.TrimSuffix(pat, "*")) {
+				return true
+			}
+		} else if tn == pat {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchResourcePattern matches a normalized MCP resource URI or prompt name against a
+// configured glob/prefix pattern (supporting optional "<server>#<pattern>" scoping and '*' wildcards).
+func MatchResourcePattern(pattern, server, target string) bool {
+	pat := strings.ToLower(strings.TrimSpace(pattern))
+	tgt := strings.ToLower(strings.TrimSpace(target))
+	srv := strings.ToLower(strings.TrimSpace(server))
+	if pat == "" || tgt == "" {
+		return false
+	}
+	if pSrv, pRest, hasHash := strings.Cut(pat, "#"); hasHash {
+		if pSrv != "*" && pSrv != srv {
+			return false
+		}
+		pat = pRest
+	}
+	return matchWildcardSimple(pat, tgt)
+}
+
+func matchWildcardSimple(pattern, s string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if !strings.Contains(pattern, "*") {
+		return s == pattern
+	}
+	parts := strings.Split(pattern, "*")
+	idx := 0
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		if i == 0 {
+			if !strings.HasPrefix(s, part) {
+				return false
+			}
+			idx = len(part)
+			continue
+		}
+		if i == len(parts)-1 && !strings.HasSuffix(pattern, "*") {
+			return idx <= len(s)-len(part) && strings.HasSuffix(s, part)
+		}
+		pos := strings.Index(s[idx:], part)
+		if pos < 0 {
+			return false
+		}
+		idx += pos + len(part)
+	}
+	return true
+}
+
+// CheckResourceAccess enforces allow_resources / deny_resources (and default_agent_policy: deny
+// + parent/ancestor scope intersection) for MCP resources/read & prompts/get (RFC-007).
+// Returns (allowed, explicitlyAllowed, detail).
+func (e *Engine) CheckResourceAccess(agentID, parentAgentID string, ancestorAgentIDs []string, server, uri string) (bool, bool, string) {
+	if e == nil {
+		return true, false, ""
+	}
+	if agentID == "" {
+		agentID = "default"
+	}
+	checkOne := func(aid string, isAncestor bool) (bool, bool, string) {
+		cs, ok := e.agents[aid]
+		if !ok {
+			if !isAncestor && e.defaultAgentPolicy == "deny" {
+				return false, false, "AGENT_UNLISTED_DENY:" + aid
+			}
+			return true, false, ""
+		}
+		if cs.hasServerAllowList {
+			if _, okSrv := cs.allowServers[strings.ToLower(strings.TrimSpace(server))]; !okSrv {
+				if isAncestor {
+					return false, false, "SUBAGENT_SCOPE_ESCALATION:server:" + server
+				}
+				return false, false, "AGENT_SERVER_DENY:" + server
+			}
+		}
+		for _, dr := range cs.denyResources {
+			if MatchResourcePattern(dr, server, uri) {
+				if isAncestor {
+					return false, false, "SUBAGENT_RESOURCE_DENY:" + uri
+				}
+				return false, false, "AGENT_RESOURCE_DENY:" + uri
+			}
+		}
+		if cs.hasResourceAllowList {
+			matched := false
+			for _, ar := range cs.allowResources {
+				if MatchResourcePattern(ar, server, uri) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if isAncestor {
+					return false, false, "SUBAGENT_RESOURCE_SCOPE_DENY:" + uri
+				}
+				return false, false, "AGENT_RESOURCE_ALLOWLIST_DENY:" + uri
+			}
+			return true, true, ""
+		}
+		return true, false, ""
+	}
+
+	okSelf, explicitSelf, detail := checkOne(agentID, false)
+	if !okSelf {
+		return false, false, detail
+	}
+	seen := map[string]struct{}{agentID: {}}
+	checkAnc := func(anc string) (bool, string) {
+		if anc == "" {
+			return true, ""
+		}
+		if _, dup := seen[anc]; dup {
+			return true, ""
+		}
+		seen[anc] = struct{}{}
+		okAnc, _, d := checkOne(anc, true)
+		return okAnc, d
+	}
+	if okA, d := checkAnc(parentAgentID); !okA {
+		return false, false, d
+	}
+	for _, anc := range ancestorAgentIDs {
+		if okA, d := checkAnc(anc); !okA {
+			return false, false, d
+		}
+	}
+	return true, explicitSelf, ""
 }

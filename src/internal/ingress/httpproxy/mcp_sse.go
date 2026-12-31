@@ -29,6 +29,11 @@ type SSEPayloadInspector func(data []byte) ([]byte, error)
 // RewriteEndpointURI validates a Legacy MCP SSE `event: endpoint` payload against
 // the configured upstream origin and rewrites it to `/s/<lineage>/mcp/<server>/...`.
 func RewriteEndpointURI(rawData string, upstreamURL *url.URL, lineageRaw, serverName string) (string, error) {
+	return RewriteEndpointURIWithAgent(rawData, upstreamURL, "", lineageRaw, serverName)
+}
+
+// RewriteEndpointURIWithAgent preserves an optional /a/<agent_id> prefix when rewriting SSE endpoint URIs (RFC-007).
+func RewriteEndpointURIWithAgent(rawData string, upstreamURL *url.URL, urlAgentID, lineageRaw, serverName string) (string, error) {
 	trimmed := strings.TrimSpace(rawData)
 	if trimmed == "" {
 		return "", fmt.Errorf("%w: empty endpoint data", ErrSSRFBlocked)
@@ -81,11 +86,15 @@ func RewriteEndpointURI(rawData string, upstreamURL *url.URL, lineageRaw, server
 		return "", fmt.Errorf("%w: path traversal post-clean", ErrSSRFBlocked)
 	}
 
+	var agentPrefix string
+	if urlAgentID != "" {
+		agentPrefix = "/a/" + urlAgentID
+	}
 	var prefix string
 	if lineageRaw != "" {
-		prefix = "/s/" + lineageRaw + "/mcp/" + serverName
+		prefix = agentPrefix + "/s/" + lineageRaw + "/mcp/" + serverName
 	} else {
-		prefix = "/mcp/" + serverName
+		prefix = agentPrefix + "/mcp/" + serverName
 	}
 
 	out := prefix + cleaned
@@ -139,6 +148,7 @@ type sseEndpointRewriter struct {
 	reader      *bufio.Reader
 	buf         bytes.Buffer
 	upstreamURL *url.URL
+	urlAgentID  string
 	lineageRaw  string
 	serverName  string
 	onSSRF      func(error)
@@ -150,6 +160,12 @@ type sseEndpointRewriter struct {
 	dataLines  []string // data: payloads in current event
 	eventBytes int64    // total bytes buffered in current event (metaLines + dataLines)
 	eof        bool
+}
+
+func withSSEURLAgentID(agentID string) func(*sseEndpointRewriter) {
+	return func(rw *sseEndpointRewriter) {
+		rw.urlAgentID = agentID
+	}
 }
 
 func newSSEEndpointRewriter(src io.ReadCloser, upstreamURL *url.URL, lineageRaw, serverName string, onSSRF func(error), opts ...func(*sseEndpointRewriter)) *sseEndpointRewriter {
@@ -338,7 +354,7 @@ func (s *sseEndpointRewriter) flushEvent(terminator string) error {
 		if len(s.dataLines) > 1 {
 			return fmt.Errorf("%w: multiline data in endpoint event rejected", ErrSSRFBlocked)
 		}
-		rewritten, err := RewriteEndpointURI(s.dataLines[0], s.upstreamURL, s.lineageRaw, s.serverName)
+		rewritten, err := RewriteEndpointURIWithAgent(s.dataLines[0], s.upstreamURL, s.urlAgentID, s.lineageRaw, s.serverName)
 		if err != nil {
 			return err
 		}

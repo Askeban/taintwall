@@ -184,8 +184,12 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 	// Count occurrences of each tool name so duplicate-name smuggling within a
 	// single tools/list response fails closed across all copies.
 	nameCounts := make(map[string]int, len(tools))
+	siblingNames := make([]string, 0, len(tools))
 	for _, tool := range tools {
 		if tn := strings.TrimSpace(tool.Name); tn != "" {
+			if nameCounts[tn] == 0 {
+				siblingNames = append(siblingNames, tn)
+			}
 			nameCounts[tn]++
 		}
 	}
@@ -194,7 +198,7 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 		rawName := tool.Name
 		toolName := strings.TrimSpace(rawName)
 		hasEdgeWS := rawName != toolName
-		scanRes := ScanTool(tool)
+		scanRes := ScanToolWithSiblings(tool, siblingNames)
 		sources, effSink, conf := ClassifyToolDef(tool, srv.trustZone)
 
 		canonBytes, shaHex, canonErr := jsonutil.CanonicalizeToolSchema(tool.Name, tool.Description, tool.InputSchema)

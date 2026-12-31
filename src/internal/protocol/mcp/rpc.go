@@ -81,6 +81,44 @@ func ParseToolCallParams(params json.RawMessage) (string, json.RawMessage, error
 	return p.Name, p.Arguments, nil
 }
 
+// ParseResourceReadParams extracts params.uri from MCP resources/read requests (RFC-007).
+func ParseResourceReadParams(params json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(params)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", fmt.Errorf("missing resources/read params")
+	}
+	var p struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return "", fmt.Errorf("decode resources/read params: %w", err)
+	}
+	uri := string(bytes.TrimSpace([]byte(p.URI)))
+	if uri == "" {
+		return "", fmt.Errorf("missing resources/read params.uri")
+	}
+	return uri, nil
+}
+
+// ParsePromptGetParams extracts params.name from MCP prompts/get requests (RFC-007).
+func ParsePromptGetParams(params json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(params)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", fmt.Errorf("missing prompts/get params")
+	}
+	var p struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return "", fmt.Errorf("decode prompts/get params: %w", err)
+	}
+	name := string(bytes.TrimSpace([]byte(p.Name)))
+	if name == "" {
+		return "", fmt.Errorf("missing prompts/get params.name")
+	}
+	return name, nil
+}
+
 // BuildErrorObject constructs a JSON-RPC 2.0 error response preserving the request ID.
 func BuildErrorObject(id json.RawMessage, code int, message, ruleID, reason, server, tool string) json.RawMessage {
 	var idVal any

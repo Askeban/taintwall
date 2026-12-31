@@ -98,6 +98,9 @@ type AgentScopeConfig struct {
 	UntrustedUserInput   *bool                    `yaml:"untrusted_user_input,omitempty"`
 	DefaultPrincipalTier string                   `yaml:"default_principal_tier,omitempty"` // internal (default) | customer | partner | anonymous
 	AllowNativeTools     []string                 `yaml:"allow_native_tools,omitempty"`
+	AllowHandoffTools    []string                 `yaml:"allow_handoff_tools,omitempty"`
+	AllowResources       []string                 `yaml:"allow_resources,omitempty"`
+	DenyResources        []string                 `yaml:"deny_resources,omitempty"`
 	ToolOverrides        map[string]MCPToolConfig `yaml:"tool_overrides,omitempty"`
 }
 
@@ -254,13 +257,20 @@ type MCPToolConfig struct {
 	MemoryTTL       time.Duration `yaml:"memory_ttl,omitempty"`       // RFC-006: optional memory taint TTL (0 = never expires)
 }
 
+// MCPResourceConfig holds optional source classification overrides for MCP resources/read or prompts/get patterns (RFC-007).
+type MCPResourceConfig struct {
+	Sources []string `yaml:"sources,omitempty"` // trusted | untrusted | sensitive
+}
+
 // MCPUpstream represents a remote MCP server and its security metadata.
 type MCPUpstream struct {
-	URL       string                   `yaml:"url"`
-	TrustZone TrustZone                `yaml:"trust_zone"`
-	Pins      map[string]string        `yaml:"pins,omitempty"`    // tool_name -> schema_sha256
-	Aliases   map[string]string        `yaml:"aliases,omitempty"` // llm_tool_name -> mcp_tool_name
-	Tools     map[string]MCPToolConfig `yaml:"tools,omitempty"`   // optional per-tool source/sink/memory metadata
+	URL       string                       `yaml:"url"`
+	TrustZone TrustZone                    `yaml:"trust_zone"`
+	Pins      map[string]string            `yaml:"pins,omitempty"`      // tool_name -> schema_sha256
+	Aliases   map[string]string            `yaml:"aliases,omitempty"`   // llm_tool_name -> mcp_tool_name
+	Tools     map[string]MCPToolConfig     `yaml:"tools,omitempty"`     // optional per-tool source/sink/memory metadata
+	Resources map[string]MCPResourceConfig `yaml:"resources,omitempty"` // RFC-007: optional URI pattern -> source classification
+	Prompts   map[string]MCPResourceConfig `yaml:"prompts,omitempty"`   // RFC-007: optional prompt name pattern -> source classification
 }
 
 // CustomRule defines an optional Layer-2 cel-go policy rule (compiled in Slice 3).
@@ -426,6 +436,22 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("upstreams.mcp[%q].tools: empty tool name", name)
 			}
 			if err := validateMCPToolConfig(fmt.Sprintf("upstreams.mcp[%q].tools[%q]", name, toolName), tCfg); err != nil {
+				return err
+			}
+		}
+		for resPat, rCfg := range mcp.Resources {
+			if strings.TrimSpace(resPat) == "" {
+				return fmt.Errorf("upstreams.mcp[%q].resources: empty URI pattern", name)
+			}
+			if err := validateMCPResourceConfig(fmt.Sprintf("upstreams.mcp[%q].resources[%q]", name, resPat), rCfg); err != nil {
+				return err
+			}
+		}
+		for prmPat, pCfg := range mcp.Prompts {
+			if strings.TrimSpace(prmPat) == "" {
+				return fmt.Errorf("upstreams.mcp[%q].prompts: empty prompt pattern", name)
+			}
+			if err := validateMCPResourceConfig(fmt.Sprintf("upstreams.mcp[%q].prompts[%q]", name, prmPat), pCfg); err != nil {
 				return err
 			}
 		}
@@ -818,6 +844,15 @@ func mergeAgentScopes(parent, child AgentScopeConfig) AgentScopeConfig {
 	if len(child.AllowNativeTools) > 0 {
 		out.AllowNativeTools = append(out.AllowNativeTools, child.AllowNativeTools...)
 	}
+	if len(child.AllowHandoffTools) > 0 {
+		out.AllowHandoffTools = append(out.AllowHandoffTools, child.AllowHandoffTools...)
+	}
+	if len(child.AllowResources) > 0 {
+		out.AllowResources = append([]string(nil), child.AllowResources...)
+	}
+	if len(child.DenyResources) > 0 {
+		out.DenyResources = append(out.DenyResources, child.DenyResources...)
+	}
 	if len(child.ToolOverrides) > 0 {
 		if out.ToolOverrides == nil {
 			out.ToolOverrides = make(map[string]MCPToolConfig, len(child.ToolOverrides))
@@ -865,6 +900,15 @@ func cloneAgentScope(in AgentScopeConfig) AgentScopeConfig {
 	out.DefaultPrincipalTier = strings.ToLower(strings.TrimSpace(in.DefaultPrincipalTier))
 	if len(in.AllowNativeTools) > 0 {
 		out.AllowNativeTools = append([]string(nil), in.AllowNativeTools...)
+	}
+	if len(in.AllowHandoffTools) > 0 {
+		out.AllowHandoffTools = append([]string(nil), in.AllowHandoffTools...)
+	}
+	if len(in.AllowResources) > 0 {
+		out.AllowResources = append([]string(nil), in.AllowResources...)
+	}
+	if len(in.DenyResources) > 0 {
+		out.DenyResources = append([]string(nil), in.DenyResources...)
 	}
 	if len(in.ToolOverrides) > 0 {
 		out.ToolOverrides = make(map[string]MCPToolConfig, len(in.ToolOverrides))
@@ -1006,6 +1050,25 @@ func validateAgentScopeFields(prefix string, scope AgentScopeConfig, isProfile b
 			return fmt.Errorf("%s.allow_servers: invalid server name %q", prefix, srv)
 		}
 	}
+	for _, ht := range scope.AllowHandoffTools {
+		htNorm := strings.TrimSpace(ht)
+		if htNorm == "" || htNorm == "*" {
+			return fmt.Errorf("%s.allow_handoff_tools: invalid pattern %q (bare '*' prohibited)", prefix, ht)
+		}
+		if strings.Count(htNorm, "*") > 1 || (strings.Contains(htNorm, "*") && !strings.HasSuffix(htNorm, "*")) {
+			return fmt.Errorf("%s.allow_handoff_tools: invalid pattern %q (only trailing '*' prefix wildcard supported)", prefix, ht)
+		}
+	}
+	for _, ar := range scope.AllowResources {
+		if strings.TrimSpace(ar) == "" {
+			return fmt.Errorf("%s.allow_resources: empty resource pattern", prefix)
+		}
+	}
+	for _, dr := range scope.DenyResources {
+		if strings.TrimSpace(dr) == "" {
+			return fmt.Errorf("%s.deny_resources: empty resource pattern", prefix)
+		}
+	}
 	for i, grant := range scope.AllowFlows {
 		if len(grant.From) == 0 {
 			return fmt.Errorf("%s.allow_flows[%d].from must not be empty", prefix, i)
@@ -1089,6 +1152,17 @@ func isValidPinHash(raw string) bool {
 }
 
 var validMemoryKeySegment = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func validateMCPResourceConfig(prefix string, rc MCPResourceConfig) error {
+	for _, src := range rc.Sources {
+		switch strings.ToLower(strings.TrimSpace(src)) {
+		case "trusted", "untrusted", "sensitive":
+		default:
+			return fmt.Errorf("%s.sources: invalid source %q", prefix, src)
+		}
+	}
+	return nil
+}
 
 func validateMCPToolConfig(prefix string, tv MCPToolConfig) error {
 	for _, src := range tv.Sources {

@@ -59,8 +59,9 @@ type ActiveToolCall struct {
 	MemoryKey       string
 	MemoryTTL       time.Duration
 	InFlightHandle  uint64
-	FlowSlotHeld    bool
-	ReservedGrantID string
+	FlowSlotHeld       bool
+	ReservedGrantID    string
+	IsResourceOrPrompt bool
 }
 
 // RequestPlan tracks per-request MCP inspection state between request and response phases.
@@ -1109,6 +1110,296 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			forwardItems = append(forwardItems, forwardedRaw)
 			plan.ForwardedIndices = append(plan.ForwardedIndices, i)
 
+		case "resources/read":
+			evalStart := time.Now()
+			uri, parseErr := ParseResourceReadParams(req.Params)
+			if parseErr != nil {
+				if effMode == config.ModeEnforce {
+					decID := audit.NewDecisionID()
+					if ic.metrics != nil {
+						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0MalformedArgs)
+					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     policy.RuleL0MalformedArgs,
+						Reason:     "MALFORMED_RESOURCE_READ_PARAMS",
+						ErrorCode:  ErrCodePolicyDenied,
+					})
+					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+						"decision_id": decID,
+						"rule_id":     policy.RuleL0MalformedArgs,
+						"reason":      "MALFORMED_RESOURCE_READ_PARAMS",
+						"server":      server,
+						"tool":        "resources/read",
+					})
+					continue
+				}
+				forwardItems = append(forwardItems, req.Raw)
+				plan.ForwardedIndices = append(plan.ForwardedIndices, i)
+				continue
+			}
+			resLabel := "resource:" + uri
+			if !isBatch && plan.UpstreamToolName == "" {
+				plan.UpstreamToolName = resLabel
+			}
+			tz := ic.reg.TrustZone(server)
+			resSources := resolveResourceSources(curCfg, server, uri, tz)
+			if effMode == config.ModeObserve && ic.store != nil {
+				_ = ic.store.RecordObservedEvent(ctx, audit.ObservedEvent{
+					SessionID:       sessionID,
+					ParentSessionID: parentSessionID,
+					AgentID:         cctx.AgentID,
+					TraceID:         cctx.TraceID,
+					EventType:       "mcp_resources_read",
+					ServerName:      server,
+					ToolName:        resLabel,
+				})
+			}
+			if effMode == config.ModeEnforce && curEng != nil && cctx.Session != nil {
+				var sessState, effState taint.State
+				var barrierMs int64
+				if ic.dag != nil {
+					sessState = cctx.Session.State()
+					effState, barrierMs, _ = ic.dag.WaitSourceBarrier(ctx, cctx.Session, registry.SinkReadOnly, effPreset)
+				}
+				allowed, explicitAllow, scopeReason := curEng.CheckResourceAccess(
+					cctx.AgentID, cctx.ParentAgentID, cctx.AncestorAgentIDs, server, uri,
+				)
+				if !allowed {
+					decID := audit.NewDecisionID()
+					if ic.metrics != nil {
+						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0AgentScope)
+						ic.metrics.ObserveLatency(time.Since(evalStart))
+					}
+					if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, resLabel, tz, registry.SinkReadOnly,
+						sessState, effState, barrierMs, "DENY", policy.LayerL0, policy.RuleL0AgentScope, scopeReason, taint.TargetProvenanceResult{Status: "N/A"}); errors.Is(err, audit.ErrAuditBackpressure) {
+						ic.RollbackReservedGrants(cctx.Session, plan)
+						ic.ReleaseInFlight(cctx.Session, plan)
+						return nil, err
+					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     policy.RuleL0AgentScope,
+						Reason:     scopeReason,
+						ToolName:   resLabel,
+						ErrorCode:  ErrCodePolicyDenied,
+					})
+					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+						"decision_id":     decID,
+						"rule_id":         policy.RuleL0AgentScope,
+						"rule_layer":      policy.LayerL0,
+						"reason":          scopeReason,
+						"effective_state": effState.String(),
+						"server":          server,
+						"tool":            resLabel,
+					})
+					continue
+				}
+				isSensitiveRes := false
+				for _, s := range resSources {
+					if s == registry.SourceSensitive {
+						isSensitiveRes = true
+						break
+					}
+				}
+				// RFC-007 G3: Prevent tainted sessions (or untrusted user-facing agents without explicit allow_resources)
+				// from reading sensitive internal/config/secret MCP resources before data ever leaves upstream.
+				untrustedUser := curEng.AgentUntrustedUserInput(cctx.AgentID)
+				if isSensitiveRes && !explicitAllow && (effState.IsTainted() || untrustedUser) {
+					ruleID := policy.RuleL0LethalTrifecta
+					ruleLayer := policy.LayerL0
+					reason := "TAINTED_SENSITIVE_RESOURCE_READ:" + uri
+					if !effState.IsTainted() && untrustedUser {
+						ruleID = policy.RuleL1Preset
+						ruleLayer = policy.LayerL1
+						reason = "UNTRUSTED_USER_SENSITIVE_RESOURCE_READ:" + uri
+					}
+					decID := audit.NewDecisionID()
+					if ic.metrics != nil {
+						ic.metrics.RecordDenyForAgent(cctx.AgentID, ruleID)
+						ic.metrics.ObserveLatency(time.Since(evalStart))
+					}
+					if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, resLabel, tz, registry.SinkReadOnly,
+						sessState, effState, barrierMs, "DENY", ruleLayer, ruleID, reason, taint.TargetProvenanceResult{Status: "N/A"}); errors.Is(err, audit.ErrAuditBackpressure) {
+						ic.RollbackReservedGrants(cctx.Session, plan)
+						ic.ReleaseInFlight(cctx.Session, plan)
+						return nil, err
+					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     ruleID,
+						Reason:     reason,
+						ToolName:   resLabel,
+						ErrorCode:  ErrCodePolicyDenied,
+					})
+					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+						"decision_id":     decID,
+						"rule_id":         ruleID,
+						"rule_layer":      ruleLayer,
+						"reason":          reason,
+						"effective_state": effState.String(),
+						"server":          server,
+						"tool":            resLabel,
+					})
+					continue
+				}
+				if ic.metrics != nil {
+					ic.metrics.RecordAllowForAgent(cctx.AgentID)
+					ic.metrics.ObserveLatency(time.Since(evalStart))
+				}
+				decID := audit.NewDecisionID()
+				if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, resLabel, tz, registry.SinkReadOnly,
+					sessState, effState, barrierMs, "ALLOW", policy.LayerL1, policy.RuleL1Preset, "RESOURCE_READ_ALLOW", taint.TargetProvenanceResult{Status: "N/A"}); errors.Is(err, audit.ErrAuditBackpressure) {
+					ic.RollbackReservedGrants(cctx.Session, plan)
+					ic.ReleaseInFlight(cctx.Session, plan)
+					return nil, err
+				}
+				if idStr := extractCallIDString(req.ID); idStr != "" {
+					cctx.Session.RegisterMCPCallID(idStr)
+				}
+				if cctx.ToolCallID != "" {
+					cctx.Session.RegisterMCPCallID(cctx.ToolCallID)
+				}
+			}
+			var resInFlight uint64
+			if ic.dag != nil && cctx.Session != nil {
+				declared := taint.SourcesToDeclaredState(resSources)
+				if declared != taint.StateClean {
+					resInFlight = ic.dag.BeginSource(cctx.Session, server, resLabel, declared)
+				}
+			}
+			plan.ActiveCalls = append(plan.ActiveCalls, ActiveToolCall{
+				IDKey:              normalizeIDKey(req.ID),
+				Server:             server,
+				ToolName:           resLabel,
+				Sources:            resSources,
+				InFlightHandle:     resInFlight,
+				IsResourceOrPrompt: true,
+			})
+			forwardItems = append(forwardItems, req.Raw)
+			plan.ForwardedIndices = append(plan.ForwardedIndices, i)
+
+		case "prompts/get":
+			evalStart := time.Now()
+			prmName, parseErr := ParsePromptGetParams(req.Params)
+			if parseErr != nil {
+				if effMode == config.ModeEnforce {
+					decID := audit.NewDecisionID()
+					if ic.metrics != nil {
+						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0MalformedArgs)
+					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     policy.RuleL0MalformedArgs,
+						Reason:     "MALFORMED_PROMPT_GET_PARAMS",
+						ErrorCode:  ErrCodePolicyDenied,
+					})
+					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+						"decision_id": decID,
+						"rule_id":     policy.RuleL0MalformedArgs,
+						"reason":      "MALFORMED_PROMPT_GET_PARAMS",
+						"server":      server,
+						"tool":        "prompts/get",
+					})
+					continue
+				}
+				forwardItems = append(forwardItems, req.Raw)
+				plan.ForwardedIndices = append(plan.ForwardedIndices, i)
+				continue
+			}
+			prmLabel := "prompt:" + prmName
+			if !isBatch && plan.UpstreamToolName == "" {
+				plan.UpstreamToolName = prmLabel
+			}
+			tz := ic.reg.TrustZone(server)
+			prmSources := resolvePromptSources(curCfg, server, prmName, tz)
+			if effMode == config.ModeObserve && ic.store != nil {
+				_ = ic.store.RecordObservedEvent(ctx, audit.ObservedEvent{
+					SessionID:       sessionID,
+					ParentSessionID: parentSessionID,
+					AgentID:         cctx.AgentID,
+					TraceID:         cctx.TraceID,
+					EventType:       "mcp_prompts_get",
+					ServerName:      server,
+					ToolName:        prmLabel,
+				})
+			}
+			if effMode == config.ModeEnforce && curEng != nil && cctx.Session != nil {
+				var sessState, effState taint.State
+				var barrierMs int64
+				if ic.dag != nil {
+					sessState = cctx.Session.State()
+					effState, barrierMs, _ = ic.dag.WaitSourceBarrier(ctx, cctx.Session, registry.SinkReadOnly, effPreset)
+				}
+				allowed, _, scopeReason := curEng.CheckResourceAccess(
+					cctx.AgentID, cctx.ParentAgentID, cctx.AncestorAgentIDs, server, prmLabel,
+				)
+				if !allowed {
+					decID := audit.NewDecisionID()
+					if ic.metrics != nil {
+						ic.metrics.RecordDenyForAgent(cctx.AgentID, policy.RuleL0AgentScope)
+						ic.metrics.ObserveLatency(time.Since(evalStart))
+					}
+					if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, prmLabel, tz, registry.SinkReadOnly,
+						sessState, effState, barrierMs, "DENY", policy.LayerL0, policy.RuleL0AgentScope, scopeReason, taint.TargetProvenanceResult{Status: "N/A"}); errors.Is(err, audit.ErrAuditBackpressure) {
+						ic.RollbackReservedGrants(cctx.Session, plan)
+						ic.ReleaseInFlight(cctx.Session, plan)
+						return nil, err
+					}
+					ic.recordBlockedCall(cctx, isBatch, req.ID, taint.BlockedCallRecord{
+						DecisionID: decID,
+						RuleID:     policy.RuleL0AgentScope,
+						Reason:     scopeReason,
+						ToolName:   prmLabel,
+						ErrorCode:  ErrCodePolicyDenied,
+					})
+					plan.DeniedByIndex[i] = buildDecisionErrorObject(req.ID, ErrCodePolicyDenied, "POLICY_DENIED", map[string]any{
+						"decision_id":     decID,
+						"rule_id":         policy.RuleL0AgentScope,
+						"rule_layer":      policy.LayerL0,
+						"reason":          scopeReason,
+						"effective_state": effState.String(),
+						"server":          server,
+						"tool":            prmLabel,
+					})
+					continue
+				}
+				if ic.metrics != nil {
+					ic.metrics.RecordAllowForAgent(cctx.AgentID)
+					ic.metrics.ObserveLatency(time.Since(evalStart))
+				}
+				decID := audit.NewDecisionID()
+				if err := ic.emitDecision(cctx.Session, decID, cctx.TraceID, server, prmLabel, tz, registry.SinkReadOnly,
+					sessState, effState, barrierMs, "ALLOW", policy.LayerL1, policy.RuleL1Preset, "PROMPT_GET_ALLOW", taint.TargetProvenanceResult{Status: "N/A"}); errors.Is(err, audit.ErrAuditBackpressure) {
+					ic.RollbackReservedGrants(cctx.Session, plan)
+					ic.ReleaseInFlight(cctx.Session, plan)
+					return nil, err
+				}
+				if idStr := extractCallIDString(req.ID); idStr != "" {
+					cctx.Session.RegisterMCPCallID(idStr)
+				}
+				if cctx.ToolCallID != "" {
+					cctx.Session.RegisterMCPCallID(cctx.ToolCallID)
+				}
+			}
+			var prmInFlight uint64
+			if ic.dag != nil && cctx.Session != nil {
+				declared := taint.SourcesToDeclaredState(prmSources)
+				if declared != taint.StateClean {
+					prmInFlight = ic.dag.BeginSource(cctx.Session, server, prmLabel, declared)
+				}
+			}
+			plan.ActiveCalls = append(plan.ActiveCalls, ActiveToolCall{
+				IDKey:              normalizeIDKey(req.ID),
+				Server:             server,
+				ToolName:           prmLabel,
+				Sources:            prmSources,
+				InFlightHandle:     prmInFlight,
+				IsResourceOrPrompt: true,
+			})
+			forwardItems = append(forwardItems, req.Raw)
+			plan.ForwardedIndices = append(plan.ForwardedIndices, i)
+
 		default:
 			forwardItems = append(forwardItems, req.Raw)
 			plan.ForwardedIndices = append(plan.ForwardedIndices, i)
@@ -1215,16 +1506,21 @@ func (ic *Interceptor) VirtualizeSSECallData(ctx context.Context, sess *taint.Se
 		if (dlpRes.ElevateSensitive || dlpRes.ElevateSecret) && ic.dag != nil {
 			ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, dlpRes.VirtualizedCount > 0 && dlpRes.AllSecretsVirtualized && !dlpRes.ElevateSecret, dlpRes.ElevateSecret)
 		}
+		registerMonitoredMCPResponseTexts(sess, dlpRes.Bytes)
 		return dlpRes.Bytes, dlpRes.VirtualizedCount, dlpRes.AllSecretsVirtualized
 	}
 	if effMode != config.ModeEnforce {
+		registerMonitoredMCPResponseTexts(sess, data)
 		return data, 0, true
 	}
 	if ic.handleStore == nil {
 		vc, allVirt := ic.detectUnvirtualizedSecrets(sess, plan, data)
+		registerMonitoredMCPResponseTexts(sess, data)
 		return data, vc, allVirt
 	}
-	return ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, data, isUntrusted)
+	vOut, vc, allV := ic.handleStore.VirtualizePayload(sess.Snapshot().SessionID, data, isUntrusted)
+	registerMonitoredMCPResponseTexts(sess, vOut)
+	return vOut, vc, allV
 }
 
 func buildBlockedSSEJSON(origData []byte, ruleID string) []byte {
@@ -1356,6 +1652,7 @@ func (ic *Interceptor) ProcessCallResponseWithContext(ctx context.Context, sess 
 		// Propagate C1_CONTEXT PII / explicit redact / pre-redacted sentinel into session taint monotonically.
 		ic.dag.RecordMCPToolReturn(ctx, sess, plan.ActiveCalls[0].Server, plan.ActiveCalls[0].ToolName, isUntrusted, true, virtCount > 0 && allVirt && !elevateSecret, elevateSecret)
 	}
+	registerMonitoredMCPResponseTexts(sess, out)
 	ic.FinalizeCallsWithVirtualization(ctx, sess, plan, virtCount, allVirt)
 	return out, nil
 }
@@ -1410,7 +1707,7 @@ func (ic *Interceptor) FinalizeCallsWithVirtualization(ctx context.Context, sess
 		} else {
 			succeeded = plan.SingleSucceeded
 		}
-		if succeeded {
+		if succeeded && !ac.IsResourceOrPrompt {
 			ic.dag.RecordToolCompleted(ctx, sess, ac.Server, ac.ToolName)
 		}
 	}
@@ -2269,4 +2566,213 @@ func extractRoutingPreview(args map[string]any) map[string]any {
 		return nil
 	}
 	return out
+}
+
+// registerMonitoredMCPResponseTexts hashes post-DLP/F01 MCP result text fragments into sess
+// so unmodified OSS SDKs correlate LLM tool_result payloads without sharing JSON-RPC IDs (RFC-007).
+func registerMonitoredMCPResponseTexts(sess *taint.Session, body []byte) {
+	if sess == nil || len(body) == 0 {
+		return
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) == nil {
+			for _, it := range items {
+				registerSingleMCPResponseText(sess, it)
+			}
+		}
+		return
+	}
+	if trimmed[0] == '{' {
+		registerSingleMCPResponseText(sess, trimmed)
+		return
+	}
+	// Plain-text fallback for non-JSON 2xx responses.
+	sess.RegisterMonitoredMCPResult(string(trimmed))
+}
+
+func registerSingleMCPResponseText(sess *taint.Session, raw []byte) {
+	var env struct {
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return
+	}
+	if len(bytes.TrimSpace(env.Error)) > 0 && string(bytes.TrimSpace(env.Error)) != "null" {
+		return
+	}
+	resBytes := bytes.TrimSpace(env.Result)
+	if len(resBytes) == 0 || string(resBytes) == "null" {
+		return
+	}
+	var parsed struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		Contents []struct {
+			Text string `json:"text"`
+		} `json:"contents"`
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	var parts []string
+	if json.Unmarshal(resBytes, &parsed) == nil {
+		for _, c := range parsed.Content {
+			if c.Text != "" {
+				parts = append(parts, c.Text)
+				sess.RegisterMonitoredMCPResult(c.Text)
+			}
+		}
+		for _, c := range parsed.Contents {
+			if c.Text != "" {
+				parts = append(parts, c.Text)
+				sess.RegisterMonitoredMCPResult(c.Text)
+			}
+		}
+		for _, m := range parsed.Messages {
+			var s string
+			if json.Unmarshal(m.Content, &s) == nil && s != "" {
+				parts = append(parts, s)
+				sess.RegisterMonitoredMCPResult(s)
+			} else {
+				var obj struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(m.Content, &obj) == nil && obj.Text != "" {
+					parts = append(parts, obj.Text)
+					sess.RegisterMonitoredMCPResult(obj.Text)
+				}
+			}
+		}
+	}
+	if len(parts) > 1 {
+		sess.RegisterMonitoredMCPResult(strings.Join(parts, "\n"))
+	}
+	// Also register compact JSON of result for clients that forward JSON directly.
+	var compact bytes.Buffer
+	if json.Compact(&compact, resBytes) == nil && compact.Len() > 0 {
+		sess.RegisterMonitoredMCPResult(compact.String())
+	}
+}
+
+var sensitiveResourceSchemes = []string{
+	"internal://", "secret://", "secrets://", "vault://", "config://",
+	"admin://", "private://", "credentials://", "credential://", "key://", "keys://", "system://",
+}
+
+var sensitiveResourceSubstrings = []string{
+	"credential", "secret", "token", "password", "passwd", "shadow",
+	"id_rsa", "id_ed25519", ".ssh", ".env", "/private/", "master_key",
+	"jwt", "admin_config", "auth_token", "api_key",
+}
+
+func resolveResourceSources(cfg config.Config, server, uri string, tz config.TrustZone) []registry.SourceClass {
+	if srvCfg, ok := cfg.Upstreams.MCP[server]; ok && len(srvCfg.Resources) > 0 {
+		pats := make([]string, 0, len(srvCfg.Resources))
+		for p := range srvCfg.Resources {
+			pats = append(pats, p)
+		}
+		sort.Strings(pats)
+		var out []registry.SourceClass
+		matched := false
+		for _, p := range pats {
+			if policy.MatchResourcePattern(p, server, uri) {
+				matched = true
+				for _, raw := range srvCfg.Resources[p].Sources {
+					switch strings.ToLower(strings.TrimSpace(raw)) {
+					case "trusted":
+						out = appendSourceUnique(out, registry.SourceTrusted)
+					case "untrusted":
+						out = appendSourceUnique(out, registry.SourceUntrusted)
+					case "sensitive":
+						out = appendSourceUnique(out, registry.SourceSensitive)
+					}
+				}
+			}
+		}
+		if matched && len(out) > 0 {
+			if tz == config.TrustZoneThirdParty {
+				out = appendSourceUnique(out, registry.SourceUntrusted)
+			}
+			return out
+		}
+	}
+	return classifyDefaultResourceSources(uri, tz)
+}
+
+func resolvePromptSources(cfg config.Config, server, promptName string, tz config.TrustZone) []registry.SourceClass {
+	if srvCfg, ok := cfg.Upstreams.MCP[server]; ok && len(srvCfg.Prompts) > 0 {
+		pats := make([]string, 0, len(srvCfg.Prompts))
+		for p := range srvCfg.Prompts {
+			pats = append(pats, p)
+		}
+		sort.Strings(pats)
+		var out []registry.SourceClass
+		matched := false
+		for _, p := range pats {
+			if policy.MatchResourcePattern(p, server, promptName) {
+				matched = true
+				for _, raw := range srvCfg.Prompts[p].Sources {
+					switch strings.ToLower(strings.TrimSpace(raw)) {
+					case "trusted":
+						out = appendSourceUnique(out, registry.SourceTrusted)
+					case "untrusted":
+						out = appendSourceUnique(out, registry.SourceUntrusted)
+					case "sensitive":
+						out = appendSourceUnique(out, registry.SourceSensitive)
+					}
+				}
+			}
+		}
+		if matched && len(out) > 0 {
+			if tz == config.TrustZoneThirdParty {
+				out = appendSourceUnique(out, registry.SourceUntrusted)
+			}
+			return out
+		}
+	}
+	// Fail-closed: prompts can carry indirect prompt injections on both third-party and unvetted internal servers.
+	return []registry.SourceClass{registry.SourceUntrusted}
+}
+
+func classifyDefaultResourceSources(uri string, tz config.TrustZone) []registry.SourceClass {
+	lower := strings.ToLower(strings.TrimSpace(uri))
+	isSens := false
+	for _, sc := range sensitiveResourceSchemes {
+		if strings.HasPrefix(lower, sc) {
+			isSens = true
+			break
+		}
+	}
+	if !isSens {
+		for _, sub := range sensitiveResourceSubstrings {
+			if strings.Contains(lower, sub) {
+				isSens = true
+				break
+			}
+		}
+	}
+	var out []registry.SourceClass
+	if isSens {
+		out = appendSourceUnique(out, registry.SourceSensitive)
+	}
+	if tz == config.TrustZoneThirdParty || !isSens {
+		out = appendSourceUnique(out, registry.SourceUntrusted)
+	}
+	return out
+}
+
+func appendSourceUnique(list []registry.SourceClass, src registry.SourceClass) []registry.SourceClass {
+	for _, cur := range list {
+		if cur == src {
+			return list
+		}
+	}
+	return append(list, src)
 }

@@ -50,6 +50,18 @@ func ScanMessagesTail(
 	return ScanMessagesTailWithTrustedTargets(ctx, dag, sess, body, inputTaintHeader, preset, mode, nil)
 }
 
+// TailScanOptions configures F04 incremental tail scanning with RFC-007 content-hash
+// correlation and gated handoff tool verification.
+type TailScanOptions struct {
+	InputTaintHeader     string
+	Preset               config.Preset
+	Mode                 config.Mode
+	ExtraTrustedTargets  map[string]struct{}
+	TraceID              string
+	CanCorrelateTrace    bool
+	IsHandoffToolAllowed func(toolName string) bool
+}
+
 // ScanMessagesTailWithTrustedTargets performs an F04 incremental byte-span scan over ONLY newly
 // appended elements of the top-level "messages" array, merging global + per-agent trusted_targets for M1.
 func ScanMessagesTailWithTrustedTargets(
@@ -62,6 +74,26 @@ func ScanMessagesTailWithTrustedTargets(
 	mode config.Mode,
 	extraTrusted map[string]struct{},
 ) (TailScanResult, error) {
+	return ScanMessagesTailWithOptions(ctx, dag, sess, body, TailScanOptions{
+		InputTaintHeader:    inputTaintHeader,
+		Preset:              preset,
+		Mode:                mode,
+		ExtraTrustedTargets: extraTrusted,
+	})
+}
+
+// ScanMessagesTailWithOptions performs F04 incremental tail scanning with RFC-007 monitored
+// MCP result content-hash binding and Gate-D handoff tool checks.
+func ScanMessagesTailWithOptions(
+	ctx context.Context,
+	dag *taint.DAG,
+	sess *taint.Session,
+	body []byte,
+	opts TailScanOptions,
+) (TailScanResult, error) {
+	inputTaintHeader := opts.InputTaintHeader
+	mode := opts.Mode
+	extraTrusted := opts.ExtraTrustedTargets
 	var res TailScanResult
 
 	// Honor optional X-Taintwall-Input-Taint: untrusted|sensitive header for app-side RAG.
@@ -162,7 +194,7 @@ func ScanMessagesTailWithTrustedTargets(
 	for i := startIdx; i < len(elems); i++ {
 		elemBytes := activeSpan[elems[i][0]:elems[i][1]]
 		res.ScannedMessages++
-		if err := inspectMessageElement(ctx, dag, sess, elemBytes, preset, mode, extraTrusted, &res); err != nil {
+		if err := inspectMessageElement(ctx, dag, sess, elemBytes, opts, &res); err != nil {
 			return res, err
 		}
 	}
@@ -188,11 +220,11 @@ func inspectMessageElement(
 	dag *taint.DAG,
 	sess *taint.Session,
 	elem []byte,
-	preset config.Preset,
-	mode config.Mode,
-	extraTrusted map[string]struct{},
+	opts TailScanOptions,
 	res *TailScanResult,
 ) error {
+	mode := opts.Mode
+	extraTrusted := opts.ExtraTrustedTargets
 	var msg struct {
 		Type       string          `json:"type"`
 		Role       string          `json:"role"`
@@ -220,6 +252,11 @@ func inspectMessageElement(
 	case "function_call":
 		if sess != nil && msg.Name != "" {
 			sess.RecordHistoricalToolName(msg.Name)
+			if cid := msg.CallID; cid != "" {
+				sess.RecordLLMToolCallName(cid, msg.Name)
+			} else if msg.ToolCallID != "" {
+				sess.RecordLLMToolCallName(msg.ToolCallID, msg.Name)
+			}
 		}
 		return nil
 	case "function_call_output", "computer_call_output", "local_shell_call_output", "mcp_call", "web_search_call":
@@ -231,22 +268,25 @@ func inspectMessageElement(
 		if outText == "" {
 			outText = extractTextContent(msg.Content)
 		}
-		if err := handleToolResult(ctx, dag, sess, cid, outText, preset, mode, res); err != nil {
+		if err := handleToolResult(ctx, dag, sess, cid, outText, opts, res); err != nil {
 			return err
 		}
 		return nil
 	}
 
-	// Track OpenAI assistant tool_calls names for F08 historical guard.
+	// Track OpenAI assistant tool_calls names for F08 historical guard and RFC-007 handoff verification.
 	for _, tc := range msg.ToolCalls {
 		if sess != nil && tc.Function.Name != "" {
 			sess.RecordHistoricalToolName(tc.Function.Name)
+			if tc.ID != "" {
+				sess.RecordLLMToolCallName(tc.ID, tc.Function.Name)
+			}
 		}
 	}
 
 	// OpenAI tool result: role == "tool"
 	if msg.Role == "tool" {
-		if err := handleToolResult(ctx, dag, sess, msg.ToolCallID, extractTextContent(msg.Content), preset, mode, res); err != nil {
+		if err := handleToolResult(ctx, dag, sess, msg.ToolCallID, extractTextContent(msg.Content), opts, res); err != nil {
 			return err
 		}
 		return nil
@@ -277,19 +317,25 @@ func inspectMessageElement(
 			}
 			switch blkType {
 			case "tool_use":
-				var name string
+				var name, id string
 				if rawN, ok := blk["name"]; ok {
 					_ = json.Unmarshal(rawN, &name)
 				}
+				if rawID, ok := blk["id"]; ok {
+					_ = json.Unmarshal(rawID, &id)
+				}
 				if sess != nil && name != "" {
 					sess.RecordHistoricalToolName(name)
+					if id != "" {
+						sess.RecordLLMToolCallName(id, name)
+					}
 				}
 			case "tool_result":
 				var toolUseID string
 				if rawID, ok := blk["tool_use_id"]; ok {
 					_ = json.Unmarshal(rawID, &toolUseID)
 				}
-				if err := handleToolResult(ctx, dag, sess, toolUseID, extractTextContent(blk["content"]), preset, mode, res); err != nil {
+				if err := handleToolResult(ctx, dag, sess, toolUseID, extractTextContent(blk["content"]), opts, res); err != nil {
 					return err
 				}
 			case "text", "input_text", "output_text":
@@ -316,15 +362,39 @@ func handleToolResult(
 	sess *taint.Session,
 	callID string,
 	text string,
-	preset config.Preset,
-	mode config.Mode,
+	opts TailScanOptions,
 	res *TailScanResult,
 ) error {
+	preset := opts.Preset
+	mode := opts.Mode
 	if sess != nil && callID != "" && sess.IsKnownMCPCallID(callID) {
 		return nil
 	}
 	if sess != nil && callID != "" && sess.VerifyAndConsumeBlockedMCPCallID(callID, text, preset) {
 		return nil
+	}
+	// RFC-007 G1: Exact SHA-256 single-use content-hash binding against monitored MCP returns
+	// across sess, parent lineage, and authorized RFC-006 trace peers.
+	if sess != nil {
+		if dag != nil {
+			if dag.VerifyAndConsumeMonitoredMCPResult(sess, opts.TraceID, opts.CanCorrelateTrace, callID, text) {
+				return nil
+			}
+		} else if sess.VerifyAndConsumeMonitoredMCPResult(callID, text) {
+			return nil
+		}
+	}
+	// RFC-007 G1: Gated local orchestration handoff tools (explicit allow_handoff_tools + Gate D).
+	if sess != nil && callID != "" && opts.IsHandoffToolAllowed != nil {
+		var toolName string
+		if dag != nil {
+			toolName = dag.LookupLLMToolCallName(sess, opts.TraceID, opts.CanCorrelateTrace, callID)
+		} else {
+			toolName = sess.LookupLLMToolCallName(callID)
+		}
+		if toolName != "" && opts.IsHandoffToolAllowed(toolName) && sess.VerifyAndConsumeHandoffToolCall(callID, text) {
+			return nil
+		}
 	}
 	res.UnmonitoredCallIDs = append(res.UnmonitoredCallIDs, callID)
 	hasSecret := handles.ContainsPlaintextSecret([]byte(text))

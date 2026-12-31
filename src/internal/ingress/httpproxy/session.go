@@ -38,6 +38,7 @@ type RouteInfo struct {
 	Lineage         []string
 	LineageRaw      string
 	AgentID         string
+	URLAgentID      string // non-empty when /a/<agent_id>/... prefix was supplied (RFC-007)
 	Kind            RouteKind
 	UpstreamName    string
 	UpstreamPath    string
@@ -87,6 +88,26 @@ func ParseRoute(r *http.Request, preset config.Preset, allowIPFallback bool, bod
 	}
 
 	var info RouteInfo
+	if len(parts) >= 4 && parts[0] == "a" {
+		urlAgent := strings.TrimSpace(parts[1])
+		if !validAgentID.MatchString(urlAgent) {
+			return RouteInfo{}, &RouteError{
+				Status:  http.StatusBadRequest,
+				Code:    "INVALID_AGENT_ID",
+				Message: "URL /a/<agent_id> must match ^[a-zA-Z0-9._-]{1,64}$",
+			}
+		}
+		if rawAgentID != "" && rawAgentID != urlAgent {
+			return RouteInfo{}, &RouteError{
+				Status:  http.StatusForbidden,
+				Code:    "AGENT_ID_MISMATCH",
+				Message: fmt.Sprintf("X-Agent-ID %q conflicts with URL /a/%s", rawAgentID, urlAgent),
+			}
+		}
+		agentID = urlAgent
+		info.URLAgentID = urlAgent
+		parts = parts[2:]
+	}
 	info.AgentID = agentID
 
 	var rest []string
@@ -180,7 +201,7 @@ func ParseRoute(r *http.Request, preset config.Preset, allowIPFallback bool, bod
 		return RouteInfo{}, &RouteError{
 			Status:  http.StatusNotFound,
 			Code:    "ROUTE_NOT_FOUND",
-			Message: "expected /s/<sid>/{llm|mcp}/<upstream>/... or /{llm|mcp}/<upstream>/...",
+			Message: "expected [/a/<agent_id>][/s/<sid>]/{llm|mcp}/<upstream>/...",
 		}
 	}
 
@@ -282,4 +303,22 @@ func deriveSessionHash(prefix, remoteIP, agentID string, authHash, bodyPrefix []
 	}
 	h.Write(bodyPrefix)
 	return prefix + "_" + hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// PeekURLAgentID extracts a syntactically valid URL-embedded /a/<agent_id>/... prefix
+// before ParseRoute so per-agent presets (e.g. hard missing_session_id) resolve accurately (RFC-007).
+func PeekURLAgentID(urlPath, rawPath string) string {
+	if hasTraversalSegment(urlPath) || (rawPath != "" && hasTraversalSegment(rawPath)) {
+		return ""
+	}
+	cleanPath := path.Clean("/" + strings.TrimPrefix(urlPath, "/"))
+	trimmed := strings.TrimPrefix(cleanPath, "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) >= 4 && parts[0] == "a" {
+		cand := strings.TrimSpace(parts[1])
+		if validAgentID.MatchString(cand) {
+			return cand
+		}
+	}
+	return ""
 }

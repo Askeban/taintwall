@@ -134,6 +134,9 @@ type agentScopePatch struct {
 	UntrustedUserInput   *bool                            `yaml:"untrusted_user_input"`
 	DefaultPrincipalTier *string                          `yaml:"default_principal_tier"`
 	AllowNativeTools     *[]string                        `yaml:"allow_native_tools"`
+	AllowHandoffTools    *[]string                        `yaml:"allow_handoff_tools"`
+	AllowResources       *[]string                        `yaml:"allow_resources"`
+	DenyResources        *[]string                        `yaml:"deny_resources"`
 	ToolOverrides        *map[string]config.MCPToolConfig `yaml:"tool_overrides"`
 }
 
@@ -460,6 +463,18 @@ func clonePolicyConfig(c config.Config) config.Config {
 					srv.Tools[tk] = tvCopy
 				}
 			}
+			if v.Resources != nil {
+				srv.Resources = make(map[string]config.MCPResourceConfig, len(v.Resources))
+				for rk, rv := range v.Resources {
+					srv.Resources[rk] = config.MCPResourceConfig{Sources: append([]string(nil), rv.Sources...)}
+				}
+			}
+			if v.Prompts != nil {
+				srv.Prompts = make(map[string]config.MCPResourceConfig, len(v.Prompts))
+				for pk, pv := range v.Prompts {
+					srv.Prompts[pk] = config.MCPResourceConfig{Sources: append([]string(nil), pv.Sources...)}
+				}
+			}
 			cp.Upstreams.MCP[k] = srv
 		}
 	}
@@ -508,6 +523,15 @@ func cloneAgentScopeConfig(v config.AgentScopeConfig) config.AgentScopeConfig {
 	out.DefaultPrincipalTier = v.DefaultPrincipalTier
 	if len(v.AllowNativeTools) > 0 {
 		out.AllowNativeTools = append([]string(nil), v.AllowNativeTools...)
+	}
+	if len(v.AllowHandoffTools) > 0 {
+		out.AllowHandoffTools = append([]string(nil), v.AllowHandoffTools...)
+	}
+	if len(v.AllowResources) > 0 {
+		out.AllowResources = append([]string(nil), v.AllowResources...)
+	}
+	if len(v.DenyResources) > 0 {
+		out.DenyResources = append([]string(nil), v.DenyResources...)
 	}
 	if len(v.ToolOverrides) > 0 {
 		out.ToolOverrides = make(map[string]config.MCPToolConfig, len(v.ToolOverrides))
@@ -590,6 +614,15 @@ func applyAgentScopePatch(merged config.AgentScopeConfig, sp agentScopePatch) co
 	}
 	if sp.AllowNativeTools != nil {
 		merged.AllowNativeTools = append([]string(nil), (*sp.AllowNativeTools)...)
+	}
+	if sp.AllowHandoffTools != nil {
+		merged.AllowHandoffTools = append([]string(nil), (*sp.AllowHandoffTools)...)
+	}
+	if sp.AllowResources != nil {
+		merged.AllowResources = append([]string(nil), (*sp.AllowResources)...)
+	}
+	if sp.DenyResources != nil {
+		merged.DenyResources = append([]string(nil), (*sp.DenyResources)...)
 	}
 	if sp.ToolOverrides != nil {
 		if len(*sp.ToolOverrides) == 0 {

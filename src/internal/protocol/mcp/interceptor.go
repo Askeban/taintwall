@@ -3,7 +3,10 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"errors"
 	"fmt"
 	"log"
@@ -53,6 +56,8 @@ type ActiveToolCall struct {
 	Sources         []registry.SourceClass
 	MemoryOp        string
 	MemoryNamespace string
+	MemoryKey       string
+	MemoryTTL       time.Duration
 	InFlightHandle  uint64
 	FlowSlotHeld    bool
 	ReservedGrantID string
@@ -499,7 +504,11 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 
 			// In enforce mode with Slice 3 engine wired: F10 JCS canonicalize, flow slot lock, F06 barrier, 3-Layer policy, F10 approvals.
 			forwardedRaw := req.Raw
-			sources, effSink, sinkClasses, memOp, memNS := ic.resolveToolMetadata(curCfg, curEng, cctx.AgentID, server, toolName, regDec)
+			sources, effSink, sinkClasses, memOp, memNS, memKeyArg, memTTL := ic.resolveToolMetadata(curCfg, curEng, cctx.AgentID, server, toolName, regDec)
+			memKey := ""
+			if memKeyArg != "" && (memOp == "memory-write" || memOp == "memory-read") {
+				memKey, _ = extractMemoryKeyFromJSON(rawArgs, memKeyArg)
+			}
 			flowSlotHeld := false
 			reservedGrantID := ""
 
@@ -590,6 +599,10 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 					plan.DeniedByIndex[i] = BuildErrorObject(req.ID, ErrCodeParseError, "INVALID_JSON_ARGS",
 						policy.RuleL0MalformedArgs, canonErr.Error(), server, toolName)
 					continue
+				}
+
+				if memKeyArg != "" && (memOp == "memory-write" || memOp == "memory-read") {
+					memKey, _ = extractMemoryKeyFromJSON(canonArgsBytes, memKeyArg)
 				}
 
 				// 2. Atomic L0_CALL_BUDGET reservation under Session mutex (eliminates concurrent TOCTOU race).
@@ -1086,6 +1099,8 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				Sources:         sources,
 				MemoryOp:        memOp,
 				MemoryNamespace: memNS,
+				MemoryKey:       memKey,
+				MemoryTTL:       memTTL,
 				InFlightHandle:  inFlightHandle,
 				FlowSlotHeld:    flowSlotHeld,
 				ReservedGrantID: reservedGrantID,
@@ -1383,9 +1398,9 @@ func (ic *Interceptor) FinalizeCallsWithVirtualization(ctx context.Context, sess
 		}
 		switch ac.MemoryOp {
 		case "memory-write":
-			ic.dag.RecordMemoryWrite(ctx, sess, ac.Server, ac.MemoryNamespace)
+			ic.dag.RecordMemoryWriteScoped(ctx, sess, ac.Server, ac.MemoryNamespace, ac.MemoryKey, ac.MemoryTTL)
 		case "memory-read":
-			ic.dag.RecordMemoryRead(ctx, sess, ac.Server, ac.MemoryNamespace)
+			ic.dag.RecordMemoryReadScoped(ctx, sess, ac.Server, ac.MemoryNamespace, ac.MemoryKey, ac.MemoryTTL)
 		}
 		succeeded := false
 		if plan.IsBatch {
@@ -1432,7 +1447,7 @@ func (ic *Interceptor) ReleaseInFlight(sess *taint.Session, plan *RequestPlan) {
 	}
 }
 
-func (ic *Interceptor) resolveToolMetadata(cfg config.Config, eng *policy.Engine, agentID, server, toolName string, regDec registry.ToolCallDecision) (sources []registry.SourceClass, effSink registry.SinkClass, sinkClasses []registry.SinkClass, memOp, memNS string) {
+func (ic *Interceptor) resolveToolMetadata(cfg config.Config, eng *policy.Engine, agentID, server, toolName string, regDec registry.ToolCallDecision) (sources []registry.SourceClass, effSink registry.SinkClass, sinkClasses []registry.SinkClass, memOp, memNS, memKeyArg string, memTTL time.Duration) {
 	tz := regDec.TrustZone
 	sources = append([]registry.SourceClass(nil), regDec.Sources...)
 	var cfgSinks []string
@@ -1452,6 +1467,8 @@ func (ic *Interceptor) resolveToolMetadata(cfg config.Config, eng *policy.Engine
 			cfgSinks = tCfg.Sinks
 			memOp = strings.ToLower(strings.TrimSpace(tCfg.MemoryOp))
 			memNS = strings.TrimSpace(tCfg.MemoryNamespace)
+			memKeyArg = strings.TrimSpace(tCfg.MemoryKeyArg)
+			memTTL = tCfg.MemoryTTL
 		}
 	}
 	effSink, sinkClasses = registry.ResolveEffectiveSinkCached(ic.reg, server, toolName, tz, cfgSinks)
@@ -1473,6 +1490,18 @@ func (ic *Interceptor) resolveToolMetadata(cfg config.Config, eng *policy.Engine
 				}
 				sinkClasses = append(sinkClasses, ovClasses...)
 			}
+			if mo := strings.ToLower(strings.TrimSpace(ov.MemoryOp)); mo != "" {
+				memOp = mo
+			}
+			if mns := strings.TrimSpace(ov.MemoryNamespace); mns != "" {
+				memNS = mns
+			}
+			if mka := strings.TrimSpace(ov.MemoryKeyArg); mka != "" {
+				memKeyArg = mka
+			}
+			if ov.MemoryTTL > 0 {
+				memTTL = ov.MemoryTTL
+			}
 		}
 	}
 	// Heuristic memory_write / memory_read detection if not explicitly configured.
@@ -1487,7 +1516,63 @@ func (ic *Interceptor) resolveToolMetadata(cfg config.Config, eng *policy.Engine
 	if memNS == "" {
 		memNS = "default"
 	}
-	return sources, effSink, sinkClasses, memOp, memNS
+	return sources, effSink, sinkClasses, memOp, memNS, memKeyArg, memTTL
+}
+
+// extractMemoryKeyFromJSON resolves a dot-separated scalar argument path from JSON args (RFC-006).
+// Returns ("", false) on missing, null, empty, non-scalar, or malformed inputs so callers fail closed.
+func extractMemoryKeyFromJSON(raw json.RawMessage, keyArg string) (string, bool) {
+	keyArg = strings.TrimSpace(keyArg)
+	if keyArg == "" || len(raw) == 0 {
+		return "", false
+	}
+	segs := strings.Split(keyArg, ".")
+	if len(segs) == 0 || len(segs) > 8 {
+		return "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return "", false
+	}
+	cur := root
+	for _, seg := range segs {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		next, exists := m[seg]
+		if !exists || next == nil {
+			return "", false
+		}
+		cur = next
+	}
+	var norm string
+	switch v := cur.(type) {
+	case string:
+		norm = strings.ToLower(strings.TrimSpace(v))
+	case json.Number:
+		// Canonicalize JSON numbers per RFC 8785 JCS so "1e0", "1.0", and "1" map to one key even in observe mode.
+		if cb, err := jsonutil.CanonicalizeJSON([]byte(strings.TrimSpace(v.String()))); err == nil {
+			norm = strings.TrimSpace(string(cb))
+		} else {
+			norm = strings.TrimSpace(v.String())
+		}
+	case bool:
+		norm = strconv.FormatBool(v)
+	default:
+		// Reject arrays, nested objects, etc. -> fail closed to coarse/bulk behavior.
+		return "", false
+	}
+	if norm == "" {
+		return "", false
+	}
+	if len(norm) > 256 {
+		sum := sha256.Sum256([]byte(norm))
+		norm = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return norm, true
 }
 
 func (ic *Interceptor) emitDecision(

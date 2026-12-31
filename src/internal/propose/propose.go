@@ -271,6 +271,8 @@ func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *confi
 				Sinks:           []string{finalSink.String()},
 				MemoryOp:        prevTCfg.MemoryOp,
 				MemoryNamespace: prevTCfg.MemoryNamespace,
+				MemoryKeyArg:    prevTCfg.MemoryKeyArg,
+				MemoryTTL:       prevTCfg.MemoryTTL,
 			}
 			if conf == registry.ConfidenceLow {
 				rep.ReviewRequired[ot.ServerName+"\x00"+ot.ToolName] = "REVIEW_REQUIRED: low-confidence opaque tool — verify sources/sinks"
@@ -956,6 +958,8 @@ func cloneBaseConfig(base *config.Config) config.Config {
 					Sinks:           append([]string(nil), tv.Sinks...),
 					MemoryOp:        tv.MemoryOp,
 					MemoryNamespace: tv.MemoryNamespace,
+					MemoryKeyArg:    tv.MemoryKeyArg,
+					MemoryTTL:       tv.MemoryTTL,
 				}
 			}
 		}
@@ -1008,6 +1012,27 @@ func cloneAgentScopeLocal(v config.AgentScopeConfig) config.AgentScopeConfig {
 				MaxCalls:      g.MaxCalls,
 				TargetDomains: append([]string(nil), g.TargetDomains...),
 				Effect:        g.Effect,
+			}
+		}
+	}
+	if v.UntrustedUserInput != nil {
+		b := *v.UntrustedUserInput
+		out.UntrustedUserInput = &b
+	}
+	out.DefaultPrincipalTier = v.DefaultPrincipalTier
+	if len(v.AllowNativeTools) > 0 {
+		out.AllowNativeTools = append([]string(nil), v.AllowNativeTools...)
+	}
+	if len(v.ToolOverrides) > 0 {
+		out.ToolOverrides = make(map[string]config.MCPToolConfig, len(v.ToolOverrides))
+		for k, tv := range v.ToolOverrides {
+			out.ToolOverrides[k] = config.MCPToolConfig{
+				Sources:         append([]string(nil), tv.Sources...),
+				Sinks:           append([]string(nil), tv.Sinks...),
+				MemoryOp:        tv.MemoryOp,
+				MemoryNamespace: tv.MemoryNamespace,
+				MemoryKeyArg:    tv.MemoryKeyArg,
+				MemoryTTL:       tv.MemoryTTL,
 			}
 		}
 	}

@@ -169,6 +169,7 @@ func NewProxy(cfg config.Config, logger *log.Logger, llmModifier LLMRequestModif
 		return nil, fmt.Errorf("load persisted kills: %w", err)
 	}
 	dag.SetTrustedTargets(cfg.TrustedTargets)
+	dag.SetTraceCorrelationEnabled(cfg.Auth.CorrelateByTraceparent)
 	apprMgr := approval.NewManager(cfg.ApprovalSyncHold, cfg.ApprovalTTL, apprPers)
 	apprMgr.SetOnDecide(func(tkt approval.Ticket) {
 		if tkt.Status == approval.StatusDenied {
@@ -460,7 +461,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// RFC-004: Always strip client-supplied identity headers before forwarding;
 	// only capture them if RemoteAddr explicitly matches auth.trusted_proxy_cidrs.
 	var trustedHdrTier, trustedHdrRole string
-	if isTrustedProxyRemote(r.RemoteAddr, curSnap.trustedProxyPrefixes) {
+	remoteIsTrustedProxy := isTrustedProxyRemote(r.RemoteAddr, curSnap.trustedProxyPrefixes)
+	if remoteIsTrustedProxy {
 		trustedHdrTier = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Principal-Tier")))
 		trustedHdrRole = strings.TrimSpace(r.Header.Get("X-Caller-Role"))
 	}
@@ -534,13 +536,29 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		route.ParentSessionID = principal.ParentSessionID
 	}
 	effPreset = curEng.EffectivePreset(route.AgentID)
+	canCorrelateTrace := curCfg.Auth.CorrelateByTraceparent && (remoteIsTrustedProxy || hasPrincipal)
+	tpVals := r.Header.Values("traceparent")
+	if canCorrelateTrace && len(tpVals) > 1 {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_TRACEPARENT", "multiple traceparent headers rejected")
+		return
+	}
 	var traceID string
-	if tpVals := r.Header.Values("traceparent"); len(tpVals) == 1 {
+	if len(tpVals) == 1 {
 		traceID = ParseTraceparent(tpVals[0])
 	}
 
 	killSessIDs := append([]string{route.SessionID, route.ParentSessionID}, route.Lineage...)
-	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, []string{route.AgentID}); killed {
+	killAgentIDs := []string{route.AgentID}
+	if canCorrelateTrace && traceID != "" {
+		tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), traceID)
+		if tpErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
+			return
+		}
+		killSessIDs = append(killSessIDs, tSids...)
+		killAgentIDs = append(killAgentIDs, tAids...)
+	}
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, killAgentIDs); killed {
 		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
 		return
 	}
@@ -586,6 +604,57 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.Printf("WARN %s session_id=%s", sessWarn, route.SessionID)
 	}
 
+	// RFC-006: Optional trusted W3C traceparent correlation across unlinked microservices.
+	// CR-1: Once a session is durably bound to a trace, omitting/malforming the header on later requests
+	// must NOT disable kill propagation, correlation refresh, or the trace enforce floor.
+	boundTraceID, boundTraceCorr := sess.BoundTrace()
+	effectiveTraceID := traceID
+	// R3: Gate bound-trace mismatch enforcement on correlation being enabled so disabling
+	// auth.correlate_by_traceparent restores logging-only trace handling across restarts.
+	if curCfg.Auth.CorrelateByTraceparent && boundTraceCorr && boundTraceID != "" {
+		if traceID != "" && traceID != boundTraceID {
+			writeJSONError(w, http.StatusForbidden, "TRACE_ID_MISMATCH",
+				taint.ErrTraceIDMismatchWrap(route.SessionID, boundTraceID, traceID).Error())
+			return
+		}
+		if effectiveTraceID == "" {
+			effectiveTraceID = boundTraceID
+			traceID = boundTraceID
+		}
+	}
+	useTraceCorr := (canCorrelateTrace && effectiveTraceID != "") || (curCfg.Auth.CorrelateByTraceparent && boundTraceCorr && effectiveTraceID != "")
+	if useTraceCorr {
+		// Re-verify kill lineage using the session's bound trace (covers omitted-header requests & cold restore)
+		// and retain trace participants in killSessIDs/killAgentIDs for downstream kill checks (R1).
+		if !(canCorrelateTrace && len(tpVals) == 1 && ParseTraceparent(tpVals[0]) == effectiveTraceID) {
+			tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), effectiveTraceID)
+			if tpErr != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
+				return
+			}
+			killSessIDs = append(killSessIDs, tSids...)
+			killAgentIDs = append(killAgentIDs, tAids...)
+			if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), killSessIDs, killAgentIDs); killed {
+				p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
+				return
+			}
+		}
+		if tErr := p.dag.CorrelateSessionWithTrace(
+			r.Context(), sess, effectiveTraceID, curCfg.Auth.TraceparentInheritScope, curCfg.Auth.TraceTTL,
+		); tErr != nil {
+			if errors.Is(tErr, taint.ErrTraceIDMismatch) {
+				writeJSONError(w, http.StatusForbidden, "TRACE_ID_MISMATCH", tErr.Error())
+				return
+			}
+			if errors.Is(tErr, taint.ErrTraceParticipantLimit) {
+				writeJSONError(w, http.StatusForbidden, "TRACE_PARTICIPANT_LIMIT", tErr.Error())
+				return
+			}
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", tErr.Error())
+			return
+		}
+	}
+
 	// RFC-004: Resolve spoof-safe (principalTier, callerRole) in strict priority order:
 	//   1. Cryptographically verified gw_tok.<jwt> claims
 	//   2. Trusted-CIDR proxy headers (only when RemoteAddr ∈ auth.trusted_proxy_cidrs)
@@ -619,10 +688,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(route.Lineage) > 2 {
 		p.dag.InheritLineageAncestors(r.Context(), sess, route.Lineage[:len(route.Lineage)-1])
 	}
+	traceEnforce := useTraceCorr && p.dag.TraceHasEnforce(r.Context(), effectiveTraceID)
 	hasParentRef := route.ParentSessionID != "" || sess.Snapshot().ParentSessionID != ""
-	parentEnforce := curEng.HasEnforceAncestor(sess.ParentAgentID(), sess.AncestorAgentIDs()) ||
+	parentEnforce := traceEnforce || curEng.HasEnforceAncestor(sess.ParentAgentID(), sess.AncestorAgentIDs()) ||
 		(hasParentRef && sess.ParentAgentID() == "" && curCfg.Mode == config.ModeEnforce)
 	effMode := curEng.EffectiveMode(route.AgentID, parentEnforce)
+	if useTraceCorr && effMode == config.ModeEnforce {
+		if mErr := p.dag.MarkTraceEnforce(r.Context(), effectiveTraceID, route.SessionID, route.AgentID, curCfg.Auth.TraceTTL); mErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to persist trace enforce floor")
+			return
+		}
+	}
 
 	// OpenAI /v1/responses native adapter: POST /v1/responses (and /responses) is natively enforced
 	// (Dual Enforcement, F04 input[] tail-scan, F05 output[]/SSE FSM, hosted-tool stripping).
@@ -637,15 +713,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.Printf("WARN UNMONITORED_RESPONSES_API session_id=%s agent_id=%s upstream=%s path=%s",
 			route.SessionID, route.AgentID, route.UpstreamName, route.UpstreamPath)
 	}
-	postSessLineageIDs := append(killSessIDs, sess.Snapshot().ParentSessionID)
-	postAgentIDs := append([]string{route.AgentID, sess.ParentAgentID()}, sess.AncestorAgentIDs()...)
+	postSessLineageIDs := append(append([]string(nil), killSessIDs...), sess.Snapshot().ParentSessionID)
+	postAgentIDs := append(append([]string(nil), killAgentIDs...), sess.ParentAgentID())
+	postAgentIDs = append(postAgentIDs, sess.AncestorAgentIDs()...)
 	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
-		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+		p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
 		return
 	}
 
 	var mcpPlan *mcp.RequestPlan
-	var llmEffectiveState taint.State
+	llmEffectiveState := sess.EffectiveState()
 
 	// Body validation & enforcement on any request carrying a non-empty body.
 	if len(bodyBytes) > 0 {
@@ -959,8 +1036,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Re-check Kill Switch immediately before Mode B credential brokering or upstream forwarding (closes Sync Hold / Source Barrier TOCTOU window).
-	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), postSessLineageIDs, postAgentIDs); killed {
-		p.respondKilled(w, route, curEng.PolicyVersion(), traceID, killKind, killReason)
+	// R1: Refresh trace participants right before forwarding so peer sessions/agents added or killed
+	// during HITL Sync Hold / Source Barrier wait are enforced fail-closed.
+	finalSessLineageIDs := postSessLineageIDs
+	finalAgentIDs := postAgentIDs
+	if useTraceCorr && effectiveTraceID != "" {
+		tSids, tAids, tpErr := p.dag.LookupTraceParticipants(r.Context(), effectiveTraceID)
+		if tpErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "TRACE_STORE_ERROR", "failed to load trace participants")
+			return
+		}
+		finalSessLineageIDs = append(append([]string(nil), postSessLineageIDs...), tSids...)
+		finalAgentIDs = append(append([]string(nil), postAgentIDs...), tAids...)
+	}
+	if killed, killKind, killReason := p.dag.IsKilledLineage(r.Context(), finalSessLineageIDs, finalAgentIDs); killed {
+		p.respondKilled(w, route, curEng.PolicyVersion(), effectiveTraceID, killKind, killReason)
 		return
 	}
 
@@ -1034,6 +1124,36 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				fsm := llm.NewOutputFSMWithDomainSet(llmEffectiveState, effPreset, curSnap.allowedDomainsForAgent(route.AgentID), sess)
 				fsm.SetPlaceholder(curCfg.RedactionPlaceholder)
+				emitF05Redaction := func(count int) error {
+					if count <= 0 {
+						return nil
+					}
+					if p.auditRing != nil {
+						snap := sess.Snapshot()
+						if err := p.auditRing.Enqueue(audit.DecisionRecord{
+							DecisionID:          audit.NewDecisionID(),
+							PolicyVersion:       curEng.PolicyVersion(),
+							SessionID:           route.SessionID,
+							AgentID:             route.AgentID,
+							TraceID:             traceID,
+							Turn:                snap.Turn,
+							SessionState:        snap.StateName,
+							EffectiveState:      llmEffectiveState.String(),
+							Action:              "REDACT",
+							RuleLayer:           policy.LayerL1,
+							RuleID:              policy.RuleF05OutputExfil,
+							Detail:              fmt.Sprintf("F05_OUTPUT_EXFIL_REDACTED:%d", count),
+							TrifectaLegs:        audit.ComputeTrifectaLegs(llmEffectiveState, true),
+							InjectionPoint:      snap.InjectionPoint,
+							TargetArgProvenance: audit.TargetArgProvenance{Status: "N/A"},
+							TaintedAncestors:    snap.Ancestors,
+						}); err != nil {
+							return err
+						}
+					}
+					p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+					return nil
+				}
 				if strings.Contains(ct, "text/event-stream") {
 					if effMode != config.ModeEnforce {
 						return nil
@@ -1041,11 +1161,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if err := unwrapUnsupportedEncoding(resp); err != nil {
 						return err
 					}
-					resp.Body = llm.NewSSESanitizer(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, func(count int) {
-						if count > 0 {
-							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
-						}
-					})
+					resp.Body = llm.NewSSESanitizerWithAuditErr(resp.Body, fsm, isAnthropic, curCfg.MaxBodyBytes, emitF05Redaction)
 					resp.ContentLength = -1
 					resp.Header.Del("Content-Length")
 					return nil
@@ -1067,7 +1183,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						var changed bool
 						outBody, changed = llm.SanitizeLLMJSONResponse(outBody, fsm)
 						if changed && fsm.RedactedCount() > 0 {
-							p.auditMetrics.IncBlockRule(policy.RuleF05OutputExfil)
+							if err := emitF05Redaction(fsm.RedactedCount()); errors.Is(err, audit.ErrAuditBackpressure) {
+								return err
+							}
 						}
 					}
 					if hasLLMOutputDLP {
@@ -1354,6 +1472,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+			if errors.Is(proxyErr, audit.ErrAuditBackpressure) {
+				p.logger.Printf("ERROR audit ring backpressure on response session_id=%s err=%v",
+					route.SessionID, proxyErr)
+				writeJSONError(rw, http.StatusServiceUnavailable, "AUDIT_BACKPRESSURE", "audit ring buffer full")
+				return
+			}
 			if errors.Is(proxyErr, ErrSSRFBlocked) || errors.Is(proxyErr, ErrSSELineTooLong) {
 				p.logger.Printf("ERROR upstream sse closed due to SSE/SSRF guard session_id=%s err=%v",
 					route.SessionID, proxyErr)

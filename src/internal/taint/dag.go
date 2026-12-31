@@ -90,10 +90,13 @@ func (s State) String() string {
 }
 
 var (
-	ErrUnknownParentSession = errors.New("UNKNOWN_PARENT_SESSION")
-	ErrAgentIDMismatch      = errors.New("AGENT_ID_MISMATCH")
-	ErrSessionKilled        = errors.New("SESSION_KILLED")
-	ErrPrincipalMismatch    = errors.New("PRINCIPAL_MISMATCH")
+	ErrUnknownParentSession  = errors.New("UNKNOWN_PARENT_SESSION")
+	ErrAgentIDMismatch       = errors.New("AGENT_ID_MISMATCH")
+	ErrSessionKilled         = errors.New("SESSION_KILLED")
+	ErrPrincipalMismatch     = errors.New("PRINCIPAL_MISMATCH")
+	ErrTraceIDMismatch       = errors.New("TRACE_ID_MISMATCH")
+	ErrTraceParticipantLimit = errors.New("TRACE_PARTICIPANT_LIMIT")
+	ErrTraceCapacityExceeded = errors.New("TRACE_CAPACITY_EXCEEDED")
 )
 
 // AncestorNode records one causal taint transition in a session's DAG.
@@ -172,6 +175,25 @@ type PrincipalPersister interface {
 	LoadSessionPrincipal(ctx context.Context, sessionID string) (tier, role string, locked, found bool, err error)
 }
 
+// SessionBindingPersister persists immutable session-level trace binding, declared_principal_tier,
+// and strict ancestor scope flags across TTL eviction and proxy restarts (RFC-006).
+type SessionBindingPersister interface {
+	SaveSessionBinding(ctx context.Context, sessionID, declaredTier, traceID string, traceCorrelated, strictScopeAncestors bool) error
+	LoadSessionBinding(ctx context.Context, sessionID string) (declaredTier, traceID string, traceCorrelated, strictScopeAncestors, found bool, err error)
+}
+
+// Mask returns the bounded 3-bit lattice mask as uint8 (State is already uint8).
+func (s State) Mask() uint8 {
+	return byte(s & StateMaskAll)
+}
+
+// LocalStatePersister atomically persists both aggregate session taint and locally acquired
+// session taint in a single database statement so a partial write can never leave local_state_mask stale (RFC-006).
+type LocalStatePersister interface {
+	SaveSessionStatesAtomic(ctx context.Context, sessionID, parentID string, stateMask, localStateMask uint8) error
+	LoadSessionLocalState(ctx context.Context, sessionID string) (localStateMask uint8, tracked bool, err error)
+}
+
 type inFlightSource struct {
 	id       uint64
 	server   string
@@ -188,11 +210,11 @@ const (
 // BlockedCallRecord binds a locally denied/approval-gated MCP tool call ID to
 // Taintwall's decision metadata for anti-spoof F04 verification.
 type BlockedCallRecord struct {
-	DecisionID  string
-	RuleID      string
-	Reason      string
-	ToolName    string
-	ErrorCode   int
+	DecisionID       string
+	RuleID           string
+	Reason           string
+	ToolName         string
+	ErrorCode        int
 	Consumed         bool
 	ConsumedByCallID string
 	ContentHash      [32]byte
@@ -207,15 +229,26 @@ type Session struct {
 	ancestorAgentIDs      []string
 	parentTainted         bool
 	agentID               string
+	traceID               string
+	traceCorrelated       bool
+	traceTTL              time.Duration
+	traceImportedState    State
+	strictScopeAncestors  bool
+	declaredPrincipalTier string
 	principalTier         string
 	callerRole            string
 	principalLocked       bool
 	principalReady        chan struct{}
 	state                 State
+	localState            State // locally acquired taint (excludes purely trace-imported taint; RFC-006 M4)
+	stateDirty            bool  // true when last durable session state save failed (pins in RAM & retried before correlation)
+	principalDirty        bool  // true until locked/tightened principal_tier is durably persisted
+	bindingDirty          bool  // true until initial declared_principal_tier/trace binding is durably persisted
 	turn                  int
 	nodeSeq               int
 	ancestors             []AncestorNode
 	injectionPoint        *AncestorNode
+	localInjectionPoint   *AncestorNode
 	inFlight              map[uint64]*inFlightSource
 	nextInFlight          uint64
 	knownMCPCallIDs       map[string]struct{}
@@ -416,14 +449,25 @@ func (s *Session) AncestorAgentIDs() []string {
 	return append([]string(nil), s.ancestorAgentIDs...)
 }
 
-// HasTaintedAncestor reports whether this session descended from any tainted parent/ancestor.
+// BoundTrace returns the session's durably bound W3C traceparent trace_id and correlation flag.
+func (s *Session) BoundTrace() (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.traceID, s.traceCorrelated
+}
+
+// HasTaintedAncestor reports whether ancestor scope/confinement applies to this session
+// (either via a tainted parent/ancestor or strict RFC-006 traceparent_inherit_scope).
 func (s *Session) HasTaintedAncestor() bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.parentTainted
+	return s.parentTainted || s.strictScopeAncestors
 }
 
 // TryReserveToolCall atomically checks maxCalls/maxRepeat under s.mu and reserves one slot
@@ -604,6 +648,8 @@ func (s *Session) TaintSources() []string {
 			add("__memory__")
 		case "user_input":
 			add("__user_input__")
+		case "trace_peer":
+			add("__trace__")
 		case "llm_output_dlp":
 			// Sensitivity annotation on model output — never pollutes allow_flows untrusted taint sources.
 			continue
@@ -826,17 +872,41 @@ func (s *Session) SetTailScanState(count int, prefixHash [32]byte) {
 
 // DAG manages all active sessions, sub-agent inheritance, F06 barriers, and memory taint.
 type DAG struct {
-	mu              sync.RWMutex
-	killSyncMu      sync.Mutex
-	lastDataVersion int64
-	sessions        map[string]*Session
-	memoryTaint     map[string]State
-	trustedTargets  map[string]struct{}
-	killedSessions  map[string]PersistedKill
-	killedAgents    map[string]PersistedKill
-	ttl             time.Duration
-	barrierTimeout  time.Duration
-	persister       Persister
+	mu                      sync.RWMutex
+	killSyncMu              sync.Mutex
+	lastDataVersion         int64
+	sessions                map[string]*Session
+	memoryTaint             map[string]State
+	memoryEntries           map[string]memoryTaintEntry
+	memoryKeyTaint          map[string]memoryTaintEntry
+	memWriteGen             uint64
+	traceStates             map[string]*traceRecord
+	traceWriteGen           uint64
+	onTracePreLock          func() // optional test-only hook fired between RLock check and Lock in publishTraceUpdate
+	trustedTargets          map[string]struct{}
+	killedSessions          map[string]PersistedKill
+	killedAgents            map[string]PersistedKill
+	ttl                     time.Duration
+	barrierTimeout          time.Duration
+	persister               Persister
+	traceCorrelationEnabled atomic.Bool
+}
+
+// SetTraceCorrelationEnabled toggles runtime W3C traceparent correlation effects
+// (tier clamping and trace updates) without altering already-persisted session bindings or tiers.
+func (d *DAG) SetTraceCorrelationEnabled(enabled bool) {
+	if d == nil {
+		return
+	}
+	d.traceCorrelationEnabled.Store(enabled)
+}
+
+// TraceCorrelationEnabled reports whether runtime trace correlation effects are active.
+func (d *DAG) TraceCorrelationEnabled() bool {
+	if d == nil {
+		return false
+	}
+	return d.traceCorrelationEnabled.Load()
 }
 
 // SetTrustedTargets configures explicit taintwall.yaml trusted_targets for M1 entity extraction.
@@ -871,12 +941,16 @@ func NewDAG(ttl, barrierTimeout time.Duration, persister Persister) *DAG {
 	d := &DAG{
 		sessions:       make(map[string]*Session),
 		memoryTaint:    make(map[string]State),
+		memoryEntries:  make(map[string]memoryTaintEntry),
+		memoryKeyTaint: make(map[string]memoryTaintEntry),
+		traceStates:    make(map[string]*traceRecord),
 		killedSessions: make(map[string]PersistedKill),
 		killedAgents:   make(map[string]PersistedKill),
 		ttl:            ttl,
 		barrierTimeout: barrierTimeout,
 		persister:      persister,
 	}
+	d.traceCorrelationEnabled.Store(true)
 	_ = d.InitKills(context.Background())
 	return d
 }
@@ -1216,6 +1290,10 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	var restoredFlowFound bool
 	var restoredPrincipalTier, restoredCallerRole string
 	var restoredPrincipalLocked bool
+	var restoredDeclaredTier, restoredTraceID string
+	var restoredTraceCorrelated, restoredStrictScope bool
+	var restoredLocalState State
+	var restoredLocalTracked bool
 	var restoredFromDB bool
 	if d.persister != nil {
 		pID, mask, found, err := d.persister.LoadSessionState(ctx, sid)
@@ -1255,6 +1333,25 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 				restoredPrincipalTier = pTier
 				restoredCallerRole = pRole
 				restoredPrincipalLocked = true
+			}
+		}
+		if bp, ok := d.persister.(SessionBindingPersister); ok {
+			bDecl, bTID, bCorr, bStrict, bFound, bErr := bp.LoadSessionBinding(ctx, sid)
+			if bErr != nil {
+				return nil, "", fmt.Errorf("load session binding %q: %w", sid, bErr)
+			}
+			if bFound {
+				restoredDeclaredTier = bDecl
+				restoredTraceID = bTID
+				restoredTraceCorrelated = bCorr
+				restoredStrictScope = bStrict
+			}
+		}
+		if lp, ok := d.persister.(LocalStatePersister); ok {
+			lMask, lTracked, lErr := lp.LoadSessionLocalState(ctx, sid)
+			if lErr == nil && lTracked {
+				restoredLocalState = State(lMask) & StateMaskAll
+				restoredLocalTracked = true
 			}
 		}
 	}
@@ -1435,6 +1532,11 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 		ancestorAgentIDs:      initAncAgentIDs,
 		parentTainted:         initParentTainted,
 		agentID:               agentID,
+		traceID:               restoredTraceID,
+		traceCorrelated:       restoredTraceCorrelated,
+		traceTTL:              d.ttl,
+		strictScopeAncestors:  restoredStrictScope,
+		declaredPrincipalTier: restoredDeclaredTier,
 		principalTier:         restoredPrincipalTier,
 		callerRole:            restoredCallerRole,
 		principalLocked:       restoredPrincipalLocked,
@@ -1445,9 +1547,16 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 			}
 			return ch
 		}(),
-		state:                 initState,
+		state: initState,
+		localState: func() State {
+			if restoredFromDB && restoredLocalTracked {
+				return restoredLocalState
+			}
+			return initState
+		}(),
 		ancestors:             initAncestors,
 		injectionPoint:        initInj,
+		localInjectionPoint:   copyAncestorPtr(initInj),
 		inFlight:              make(map[uint64]*inFlightSource),
 		knownMCPCallIDs:       make(map[string]struct{}),
 		historicalToolNames:   make(map[string]struct{}),
@@ -1478,7 +1587,14 @@ func (d *DAG) GetOrCreateSession(ctx context.Context, sid, parentSID, agentID st
 	d.mu.Unlock()
 
 	if d.persister != nil {
-		_ = d.persister.SaveSessionState(ctx, sid, parentSID, uint8(initState))
+		sess.mu.Lock()
+		localStInit := sess.localState
+		sess.mu.Unlock()
+		if err := d.saveSessionStates(ctx, sid, parentSID, initState, localStInit); err != nil {
+			sess.mu.Lock()
+			sess.stateDirty = true
+			sess.mu.Unlock()
+		}
 		d.PersistSessionMeta(ctx, sess)
 	}
 	return sess, warning, nil
@@ -1650,29 +1766,144 @@ func (d *DAG) ListSessions() []SessionSnapshot {
 	return out
 }
 
-// EvictIdle removes sessions idle past TTL from RAM after persisting their state to SQLite.
+// saveSessionStates atomically persists both aggregate state and localState via LocalStatePersister
+// (single SQLite statement) or falls back to SaveSessionState for legacy persisters.
+func (d *DAG) saveSessionStates(ctx context.Context, sid, psid string, aggState, localState State) error {
+	if d == nil || d.persister == nil || sid == "" {
+		return nil
+	}
+	wCtx, cancel := detachWriteCtx(ctx)
+	defer cancel()
+	if lp, ok := d.persister.(LocalStatePersister); ok {
+		return lp.SaveSessionStatesAtomic(wCtx, sid, psid, aggState.Mask(), localState.Mask())
+	}
+	return d.persister.SaveSessionState(wCtx, sid, psid, aggState.Mask())
+}
+
+// flushDirtySessionState retries persisting a session whose previous durable save failed.
+// Loops if a concurrent JoinState updates the masks mid-save so it never returns nil while stateDirty remains true.
+func (d *DAG) flushDirtySessionState(ctx context.Context, sess *Session) error {
+	if d == nil || d.persister == nil || sess == nil {
+		return nil
+	}
+	for attempts := 0; attempts < 4; attempts++ {
+		sess.mu.Lock()
+		if !sess.stateDirty {
+			sess.mu.Unlock()
+			return nil
+		}
+		sid, psid, aggSt, localSt := sess.id, sess.parentID, sess.state, sess.localState
+		sess.mu.Unlock()
+		if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
+			return err
+		}
+		sess.mu.Lock()
+		if sess.state == aggSt && sess.localState == localSt {
+			sess.stateDirty = false
+			sess.mu.Unlock()
+			return nil
+		}
+		stillDirty := sess.stateDirty
+		sess.mu.Unlock()
+		if !stillDirty {
+			return nil
+		}
+	}
+	return errors.New("SESSION_STATE_DIRTY: concurrent updates prevented clean durable flush")
+}
+
+// EvictIdle removes sessions idle past TTL from RAM only after atomically persisting their state to SQLite.
 func (d *DAG) EvictIdle(ctx context.Context, now time.Time) int {
-	d.mu.Lock()
-	var evicted []*Session
-	for sid, s := range d.sessions {
+	d.mu.RLock()
+	var candidates []*Session
+	for _, s := range d.sessions {
 		s.mu.Lock()
 		idle := now.Sub(s.updatedAt) > d.ttl && len(s.inFlight) == 0
 		s.mu.Unlock()
 		if idle {
-			evicted = append(evicted, s)
-			delete(d.sessions, sid)
+			candidates = append(candidates, s)
 		}
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
-	if d.persister != nil {
-		for _, s := range evicted {
-			snap := s.Snapshot()
-			_ = d.persister.SaveSessionState(ctx, snap.SessionID, snap.ParentSessionID, uint8(snap.State))
+	persistedOK := make([]*Session, 0, len(candidates))
+	for _, s := range candidates {
+		s.mu.Lock()
+		sid, psid, aggSt, localSt := s.id, s.parentID, s.state, s.localState
+		pDirty, pTier, cRole, pLocked := s.principalDirty, s.principalTier, s.callerRole, s.principalLocked
+		bDirty, declTier, tid, tCorr, strictScope := s.bindingDirty, s.declaredPrincipalTier, s.traceID, s.traceCorrelated, s.strictScopeAncestors
+		s.mu.Unlock()
+		if d.persister != nil {
+			if err := d.saveSessionStates(ctx, sid, psid, aggSt, localSt); err != nil {
+				s.mu.Lock()
+				s.stateDirty = true
+				s.mu.Unlock()
+				continue // never evict a session whose state failed to persist
+			}
+			s.mu.Lock()
+			if s.state == aggSt && s.localState == localSt {
+				s.stateDirty = false
+			}
+			s.mu.Unlock()
+
+			if pDirty {
+				if pp, ok := d.persister.(PrincipalPersister); ok && pLocked {
+					wCtx, cancel := detachWriteCtx(ctx)
+					pErr := pp.SaveSessionPrincipal(wCtx, sid, pTier, cRole, true)
+					cancel()
+					if pErr != nil {
+						continue // keep session in RAM until principal tier persists
+					}
+					s.mu.Lock()
+					if s.principalTier == pTier && s.callerRole == cRole {
+						s.principalDirty = false
+					}
+					s.mu.Unlock()
+				} else {
+					s.mu.Lock()
+					s.principalDirty = false
+					s.mu.Unlock()
+				}
+			}
+			if bDirty {
+				if bp, ok := d.persister.(SessionBindingPersister); ok {
+					wCtx, cancel := detachWriteCtx(ctx)
+					bErr := bp.SaveSessionBinding(wCtx, sid, declTier, tid, tCorr, strictScope)
+					cancel()
+					if bErr != nil {
+						continue // keep session in RAM until binding persists
+					}
+					s.mu.Lock()
+					if s.declaredPrincipalTier == declTier && s.traceID == tid && s.traceCorrelated == tCorr && s.strictScopeAncestors == strictScope {
+						s.bindingDirty = false
+					}
+					s.mu.Unlock()
+				} else {
+					s.mu.Lock()
+					s.bindingDirty = false
+					s.mu.Unlock()
+				}
+			}
 			d.PersistSessionMeta(ctx, s)
 		}
+		persistedOK = append(persistedOK, s)
 	}
-	return len(evicted)
+
+	d.mu.Lock()
+	evictedCount := 0
+	for _, s := range persistedOK {
+		s.mu.Lock()
+		idle := now.Sub(s.updatedAt) > d.ttl && len(s.inFlight) == 0 && !s.stateDirty && !s.principalDirty && !s.bindingDirty
+		sid := s.id
+		s.mu.Unlock()
+		if idle && d.sessions[sid] == s {
+			delete(d.sessions, sid)
+			evictedCount++
+		}
+	}
+	d.evictExpiredMemoryAndTracesLocked(now.UnixMilli())
+	d.mu.Unlock()
+	return evictedCount
 }
 
 // JoinState monotonically elevates a session's state and records a causal ancestor node.
@@ -1686,6 +1917,9 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 
 	sess.mu.Lock()
 	sess.state |= add
+	if kind != "trace_peer" {
+		sess.localState |= add
+	}
 	sess.nodeSeq++
 	node := AncestorNode{
 		Node:   fmt.Sprintf("D%d", sess.nodeSeq),
@@ -1701,15 +1935,46 @@ func (d *DAG) JoinState(ctx context.Context, sess *Session, add State, kind, ser
 		cp := node
 		sess.injectionPoint = &cp
 	}
+	if kind != "trace_peer" && add.IsTainted() && sess.localInjectionPoint == nil {
+		cp := node
+		sess.localInjectionPoint = &cp
+	}
 	newState := sess.state
+	localSt := sess.localState
 	sid := sess.id
 	psid := sess.parentID
+	aid := sess.agentID
+	tid := sess.traceID
+	tCorr := sess.traceCorrelated
+	tTTL := sess.traceTTL
+	var injCopy *AncestorNode
+	if localSt != StateClean {
+		if sess.localInjectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.injectionPoint)
+		}
+	}
 	sess.updatedAt = time.Now()
 	sess.mu.Unlock()
 
 	if d.persister != nil {
-		_ = d.persister.SaveSessionState(ctx, sid, psid, uint8(newState))
+		saveErr := d.saveSessionStates(ctx, sid, psid, newState, localSt)
+		if saveErr != nil {
+			// One immediate detached retry before pinning stateDirty in RAM.
+			saveErr = d.saveSessionStates(ctx, sid, psid, newState, localSt)
+		}
+		sess.mu.Lock()
+		if saveErr != nil {
+			sess.stateDirty = true
+		} else if sess.state == newState && sess.localState == localSt {
+			sess.stateDirty = false
+		}
+		sess.mu.Unlock()
 		d.PersistSessionMeta(ctx, sess)
+	}
+	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
+		_, _, _, _ = d.publishTraceUpdate(ctx, tid, localSt, "", false, sid, aid, injCopy, tTTL)
 	}
 	return newState
 }
@@ -1725,6 +1990,9 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 	}
 	sess.mu.Lock()
 	sess.state |= add
+	if kind != "trace_peer" {
+		sess.localState |= add
+	}
 	sess.nodeSeq++
 	node := AncestorNode{
 		Node:   fmt.Sprintf("D%d", sess.nodeSeq),
@@ -1740,17 +2008,47 @@ func (d *DAG) JoinStateStrict(ctx context.Context, sess *Session, add State, kin
 		cp := node
 		sess.injectionPoint = &cp
 	}
+	if kind != "trace_peer" && add.IsTainted() && sess.localInjectionPoint == nil {
+		cp := node
+		sess.localInjectionPoint = &cp
+	}
 	newState := sess.state
+	localSt := sess.localState
 	sid := sess.id
 	psid := sess.parentID
+	aid := sess.agentID
+	tid := sess.traceID
+	tCorr := sess.traceCorrelated
+	tTTL := sess.traceTTL
+	var injCopy *AncestorNode
+	if localSt != StateClean {
+		if sess.localInjectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.injectionPoint)
+		}
+	}
 	sess.updatedAt = time.Now()
 	sess.mu.Unlock()
 
 	if d.persister != nil {
-		if err := d.persister.SaveSessionState(ctx, sid, psid, uint8(newState)); err != nil {
+		if err := d.saveSessionStates(ctx, sid, psid, newState, localSt); err != nil {
+			sess.mu.Lock()
+			sess.stateDirty = true
+			sess.mu.Unlock()
 			return newState, err
 		}
+		sess.mu.Lock()
+		if sess.state == newState && sess.localState == localSt {
+			sess.stateDirty = false
+		}
+		sess.mu.Unlock()
 		d.PersistSessionMeta(ctx, sess)
+	}
+	if d.TraceCorrelationEnabled() && tCorr && tid != "" && kind != "trace_peer" {
+		if _, _, _, err := d.publishTraceUpdate(ctx, tid, localSt, "", false, sid, aid, injCopy, tTTL); err != nil {
+			return newState, err
+		}
 	}
 	return newState, nil
 }
@@ -1866,61 +2164,14 @@ func (d *DAG) WaitSourceBarrier(ctx context.Context, sess *Session, sink registr
 	return sess.EffectiveState(), time.Since(start).Milliseconds(), false
 }
 
-// RecordMemoryWrite joins session.state into memory_taint[server:namespace] (RAM + SQLite).
+// RecordMemoryWrite joins session.state into coarse memory_taint[server:namespace] (RAM + SQLite).
 func (d *DAG) RecordMemoryWrite(ctx context.Context, sess *Session, server, namespace string) State {
-	if namespace == "" {
-		namespace = "default"
-	}
-	key := server + ":" + namespace
-	sessState := StateClean
-	if sess != nil {
-		sessState = sess.State()
-	}
-
-	d.mu.Lock()
-	cur := d.memoryTaint[key]
-	if cur == StateClean && d.persister != nil {
-		if mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace); err == nil && found {
-			cur = State(mask) & StateMaskAll
-		}
-	}
-	next := cur.Join(sessState)
-	d.memoryTaint[key] = next
-	d.mu.Unlock()
-
-	if d.persister != nil {
-		_ = d.persister.SaveMemoryTaint(ctx, server, namespace, uint8(next))
-	}
-	return next
+	return d.RecordMemoryWriteScoped(ctx, sess, server, namespace, "", 0)
 }
 
-// RecordMemoryRead joins memory_taint[server:namespace] into the reading session.
+// RecordMemoryRead joins coarse + any-key memory_taint for server:namespace into the reading session.
 func (d *DAG) RecordMemoryRead(ctx context.Context, sess *Session, server, namespace string) State {
-	if namespace == "" {
-		namespace = "default"
-	}
-	key := server + ":" + namespace
-
-	d.mu.RLock()
-	nsState, ok := d.memoryTaint[key]
-	d.mu.RUnlock()
-	if !ok && d.persister != nil {
-		mask, found, err := d.persister.LoadMemoryTaint(ctx, server, namespace)
-		if err != nil {
-			// Fail closed on DB read error so tainted memory is never treated as Clean.
-			nsState = StateTaintedSecret
-		} else if found {
-			nsState = State(mask) & StateMaskAll
-			d.mu.Lock()
-			d.memoryTaint[key] |= nsState
-			nsState = d.memoryTaint[key]
-			d.mu.Unlock()
-		}
-	}
-	if nsState == StateClean {
-		return sess.State()
-	}
-	return d.JoinState(ctx, sess, nsState, "memory_read", server, "memory:"+namespace, "")
+	return d.RecordMemoryReadScoped(ctx, sess, server, namespace, "", 0)
 }
 
 // SourcesToDeclaredState converts registry source classes into a declared 2-bit State.
@@ -2010,27 +2261,68 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 	}
 	normRole := strings.TrimSpace(role)
 
-	// RFC-005 L0 Invariant: Sub-agent sessions monotonically inherit min_trust(parent, child)
-	// so an external/customer parent can NEVER escalate principal_tier via delegation.
+	declaredTier := normTier
+
+	// RFC-005 / RFC-006 L0 Invariant: Sub-agent & trace-correlated sessions monotonically inherit
+	// min_trust(parent, trace, child) so an external/customer caller can NEVER escalate principal_tier.
 	sess.mu.Lock()
 	parentIDForTier := sess.parentID
+	traceIDForTier := sess.traceID
+	traceCorrForTier := sess.traceCorrelated
 	sess.mu.Unlock()
 	if parentIDForTier != "" && d != nil {
 		if pTier, ok := d.LookupSessionPrincipalTier(ctx, parentIDForTier); ok {
 			normTier = config.MinTrustTier(pTier, normTier)
 		}
 	}
+	localNormTier := normTier
+	if d != nil && d.TraceCorrelationEnabled() && traceCorrForTier && traceIDForTier != "" {
+		if tTier, ok := d.LookupTraceMinTier(ctx, traceIDForTier); ok {
+			normTier = config.MinTrustTier(tTier, normTier)
+		}
+	}
 
 	sess.mu.Lock()
 	newlyLocked := false
+	tierTightened := false
 	if sess.principalLocked {
-		if sess.principalTier != normTier || sess.callerRole != normRole {
+		if sess.callerRole != normRole {
 			lockedT, lockedR := sess.principalTier, sess.callerRole
 			sess.mu.Unlock()
 			return fmt.Errorf("%w: session %q locked to tier=%q role=%q, got tier=%q role=%q",
 				ErrPrincipalMismatch, sess.id, lockedT, lockedR, normTier, normRole)
 		}
+		// Anti-spoof: direct caller tier changes always fail closed with ErrPrincipalMismatch.
+		// Only monotonic tightening induced by parent/trace correlation is permitted on a locked session.
+		if sess.declaredPrincipalTier != "" {
+			if declaredTier != sess.declaredPrincipalTier {
+				lockedT, lockedR := sess.principalTier, sess.callerRole
+				sess.mu.Unlock()
+				return fmt.Errorf("%w: session %q locked to tier=%q role=%q, got tier=%q role=%q",
+					ErrPrincipalMismatch, sess.id, lockedT, lockedR, declaredTier, normRole)
+			}
+			if config.PrincipalTierRank(normTier) < config.PrincipalTierRank(sess.principalTier) {
+				sess.principalTier = normTier
+				tierTightened = true
+			}
+		} else {
+			// Restored from SQLite cold fallback (declaredPrincipalTier unknown):
+			// allow exact match or strictly tighter trace/parent clamp; reject any loosening/drift.
+			if normTier != sess.principalTier {
+				if (parentIDForTier != "" || traceCorrForTier) &&
+					config.PrincipalTierRank(normTier) < config.PrincipalTierRank(sess.principalTier) {
+					sess.principalTier = normTier
+					tierTightened = true
+				} else {
+					lockedT, lockedR := sess.principalTier, sess.callerRole
+					sess.mu.Unlock()
+					return fmt.Errorf("%w: session %q locked to tier=%q role=%q, got tier=%q role=%q",
+						ErrPrincipalMismatch, sess.id, lockedT, lockedR, normTier, normRole)
+				}
+			}
+		}
 	} else {
+		sess.declaredPrincipalTier = declaredTier
 		sess.principalTier = normTier
 		sess.callerRole = normRole
 		sess.principalLocked = true
@@ -2044,8 +2336,11 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 		}
 	}
 
-	isUntrustedPrincipal := untrustedUserInput || normTier == "anonymous" || normTier == "customer" || normTier == "partner"
+	effTier := sess.principalTier
+	isUntrustedPrincipal := untrustedUserInput || effTier == "anonymous" || effTier == "customer" || effTier == "partner"
+	isLocalUntrusted := untrustedUserInput || localNormTier == "anonymous" || localNormTier == "customer" || localNormTier == "partner"
 	changed := false
+	localChanged := false
 	if isUntrustedPrincipal && !sess.state.IsTainted() {
 		sess.state = sess.state.Join(StateTainted)
 		sess.nodeSeq++
@@ -2053,38 +2348,120 @@ func (d *DAG) BindPrincipalAndTurn0Taint(ctx context.Context, sess *Session, tie
 			Node:  fmt.Sprintf("U%d", sess.nodeSeq),
 			Kind:  "user_input",
 			Turn:  sess.turn,
-			Label: "untrusted_principal:" + normTier,
+			Label: "untrusted_principal:" + effTier,
 		}
 		sess.ancestors = append(sess.ancestors, node)
 		if sess.injectionPoint == nil {
 			nCopy := node
 			sess.injectionPoint = &nCopy
 		}
+		if isLocalUntrusted && sess.localInjectionPoint == nil {
+			nCopy := node
+			sess.localInjectionPoint = &nCopy
+		}
 		changed = true
 	}
-	masked := uint8(0)
-	if sess.state.IsSensitive() {
-		masked |= uint8(StateSensitive)
-	}
-	if sess.state.IsTainted() {
-		masked |= uint8(StateTainted)
-	}
-	if sess.state.IsSecret() {
-		masked |= uint8(StateSecret)
-	}
-	sidCopy, pidCopy := sess.id, sess.parentID
-	lockedTier, lockedRole := sess.principalTier, sess.callerRole
-	sess.mu.Unlock()
-
-	if d != nil && d.persister != nil {
-		if newlyLocked {
-			if pp, ok := d.persister.(PrincipalPersister); ok {
-				_ = pp.SaveSessionPrincipal(ctx, sidCopy, lockedTier, lockedRole, true)
+	if isLocalUntrusted && !sess.localState.IsTainted() {
+		sess.localState = sess.localState.Join(StateTainted)
+		if sess.localInjectionPoint == nil {
+			sess.localInjectionPoint = &AncestorNode{
+				Node:  fmt.Sprintf("U%d", sess.nodeSeq),
+				Kind:  "user_input",
+				Turn:  sess.turn,
+				Label: "untrusted_principal:" + localNormTier,
 			}
 		}
-		if changed {
-			_ = d.persister.SaveSessionState(ctx, sidCopy, pidCopy, masked)
+		localChanged = true
+	}
+	if d != nil && d.persister != nil {
+		if newlyLocked || tierTightened {
+			sess.principalDirty = true
+		}
+		if newlyLocked {
+			sess.bindingDirty = true
 		}
 	}
-	return nil
+	sidCopy, pidCopy, aidCopy := sess.id, sess.parentID, sess.agentID
+	lockedTier, lockedRole := sess.principalTier, sess.callerRole
+	declCopy := sess.declaredPrincipalTier
+	traceIDCopy, traceCorrCopy, traceTTLCopy, strictScopeCopy := sess.traceID, sess.traceCorrelated, sess.traceTTL, sess.strictScopeAncestors
+	aggStCopy := sess.state
+	localStCopy := sess.localState
+	dirtyCopy := sess.stateDirty
+	needPrincipalSave := newlyLocked || tierTightened || sess.principalDirty
+	needBindingSave := newlyLocked || sess.bindingDirty
+	var injCopy *AncestorNode
+	if localStCopy != StateClean {
+		if sess.localInjectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.localInjectionPoint)
+		} else if sess.injectionPoint != nil {
+			injCopy = copyAncestorPtr(sess.injectionPoint)
+		}
+	}
+	sess.mu.Unlock()
+
+	var principalErr error
+	if d != nil && d.persister != nil {
+		if needPrincipalSave {
+			if pp, ok := d.persister.(PrincipalPersister); ok {
+				wCtx, cancel := detachWriteCtx(ctx)
+				pErr := pp.SaveSessionPrincipal(wCtx, sidCopy, lockedTier, lockedRole, true)
+				cancel()
+				if pErr != nil {
+					principalErr = pErr
+				} else {
+					sess.mu.Lock()
+					if sess.principalTier == lockedTier && sess.callerRole == lockedRole {
+						sess.principalDirty = false
+					}
+					sess.mu.Unlock()
+				}
+			} else {
+				sess.mu.Lock()
+				sess.principalDirty = false
+				sess.mu.Unlock()
+			}
+		}
+		if needBindingSave {
+			if bp, ok := d.persister.(SessionBindingPersister); ok {
+				wCtx, cancel := detachWriteCtx(ctx)
+				bErr := bp.SaveSessionBinding(wCtx, sidCopy, declCopy, traceIDCopy, traceCorrCopy, strictScopeCopy)
+				cancel()
+				if bErr != nil {
+					if principalErr == nil {
+						principalErr = bErr
+					}
+				} else {
+					sess.mu.Lock()
+					if sess.declaredPrincipalTier == declCopy && sess.traceID == traceIDCopy && sess.traceCorrelated == traceCorrCopy && sess.strictScopeAncestors == strictScopeCopy {
+						sess.bindingDirty = false
+					}
+					sess.mu.Unlock()
+				}
+			} else {
+				sess.mu.Lock()
+				sess.bindingDirty = false
+				sess.mu.Unlock()
+			}
+		}
+		if changed || localChanged || newlyLocked || dirtyCopy {
+			if err := d.saveSessionStates(ctx, sidCopy, pidCopy, aggStCopy, localStCopy); err != nil {
+				sess.mu.Lock()
+				sess.stateDirty = true
+				sess.mu.Unlock()
+				return err
+			}
+			sess.mu.Lock()
+			if sess.state == aggStCopy && sess.localState == localStCopy {
+				sess.stateDirty = false
+			}
+			sess.mu.Unlock()
+		}
+	}
+	if d != nil && d.TraceCorrelationEnabled() && traceCorrCopy && traceIDCopy != "" {
+		if _, _, _, err := d.publishTraceUpdate(ctx, traceIDCopy, localStCopy, lockedTier, false, sidCopy, aidCopy, injCopy, traceTTLCopy); err != nil {
+			return err
+		}
+	}
+	return principalErr
 }

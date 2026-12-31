@@ -391,6 +391,7 @@ func (p *Proxy) ReloadPolicy(raw []byte, importMode string) (PolicyReloadResult,
 	}
 	if p.dag != nil {
 		p.dag.SetTrustedTargets(nextCfg.TrustedTargets)
+		p.dag.SetTraceCorrelationEnabled(nextCfg.Auth.CorrelateByTraceparent)
 	}
 
 	res := PolicyReloadResult{
@@ -516,6 +517,8 @@ func cloneAgentScopeConfig(v config.AgentScopeConfig) config.AgentScopeConfig {
 				Sinks:           append([]string(nil), tv.Sinks...),
 				MemoryOp:        tv.MemoryOp,
 				MemoryNamespace: tv.MemoryNamespace,
+				MemoryKeyArg:    tv.MemoryKeyArg,
+				MemoryTTL:       tv.MemoryTTL,
 			}
 		}
 	}
@@ -599,6 +602,8 @@ func applyAgentScopePatch(merged config.AgentScopeConfig, sp agentScopePatch) co
 					Sinks:           append([]string(nil), tv.Sinks...),
 					MemoryOp:        tv.MemoryOp,
 					MemoryNamespace: tv.MemoryNamespace,
+					MemoryKeyArg:    tv.MemoryKeyArg,
+					MemoryTTL:       tv.MemoryTTL,
 				}
 			}
 		}

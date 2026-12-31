@@ -8,6 +8,7 @@ package policy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -505,12 +506,30 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				ntSorted = append(ntSorted, k)
 			}
 			sort.Strings(ntSorted)
-			ovSorted := make([]string, 0, len(cs.toolOverrides))
-			for k, tv := range cs.toolOverrides {
-				ovSorted = append(ovSorted, fmt.Sprintf("%s:%v:%v", k, tv.Sources, tv.Sinks))
+			ovKeys := make([]string, 0, len(cs.toolOverrides))
+			for k := range cs.toolOverrides {
+				ovKeys = append(ovKeys, k)
 			}
-			sort.Strings(ovSorted)
-			h.Write([]byte(fmt.Sprintf("agent_rfc004:%s|%t|%s|%v|%v\n", id, uuiVal, cs.defaultPrincipalTier, ntSorted, ovSorted)))
+			sort.Strings(ovKeys)
+			type ovHashEntry struct {
+				Key       string   `json:"k"`
+				Sources   []string `json:"src,omitempty"`
+				Sinks     []string `json:"snk,omitempty"`
+				MemOp     string   `json:"mo,omitempty"`
+				MemNS     string   `json:"mns,omitempty"`
+				MemKeyArg string   `json:"mka,omitempty"`
+				MemTTLNS  int64    `json:"mttl,omitempty"`
+			}
+			ovEntries := make([]ovHashEntry, 0, len(ovKeys))
+			for _, k := range ovKeys {
+				tv := cs.toolOverrides[k]
+				ovEntries = append(ovEntries, ovHashEntry{
+					Key: k, Sources: tv.Sources, Sinks: tv.Sinks,
+					MemOp: tv.MemoryOp, MemNS: tv.MemoryNamespace, MemKeyArg: tv.MemoryKeyArg, MemTTLNS: tv.MemoryTTL.Nanoseconds(),
+				})
+			}
+			ovJSON, _ := json.Marshal(ovEntries)
+			h.Write([]byte(fmt.Sprintf("agent_rfc004:%s|%t|%s|%v|%s\n", id, uuiVal, cs.defaultPrincipalTier, ntSorted, ovJSON)))
 			e.agents[id] = cs
 			hStr := "default"
 			if cs.hitlEnabled != nil {
@@ -556,12 +575,15 @@ func NewEngineWithConfig(cfg config.Config) (*Engine, error) {
 				sort.Strings(tKeys)
 				for _, tk := range tKeys {
 					tc := u.Tools[tk]
-					h.Write([]byte(fmt.Sprintf("tool:%s:%s|src=%v|sink=%v|mem=%s:%s\n", s, tk, tc.Sources, tc.Sinks, tc.MemoryOp, tc.MemoryNamespace)))
+					h.Write([]byte(fmt.Sprintf("tool:%s:%s|src=%v|sink=%v|mem=%s:%s:%s:%s\n", s, tk, tc.Sources, tc.Sinks, tc.MemoryOp, tc.MemoryNamespace, tc.MemoryKeyArg, tc.MemoryTTL)))
 				}
 			}
 		}
 	}
 
+	if cfg.Auth.CorrelateByTraceparent {
+		h.Write([]byte(fmt.Sprintf("auth:trace_corr=%t|inherit_scope=%t|ttl=%s\n", cfg.Auth.CorrelateByTraceparent, cfg.Auth.TraceparentInheritScope, cfg.Auth.TraceTTL)))
+	}
 	sumHex := hex.EncodeToString(h.Sum(nil))[:12]
 	e.policyVersion = fmt.Sprintf("preset:%s+rules:sha256:%s", preset, sumHex)
 	return e, nil
@@ -1766,15 +1788,18 @@ func matchCompiledFlowGrant(grants []compiledFlowGrant, in EvalInput, srvLower, 
 func allTaintSourcesMatched(patterns []string, sources []string, targetSrv string) bool {
 	for _, src := range sources {
 		if strings.HasPrefix(src, "__") && strings.HasSuffix(src, "__") {
-			// Sentinels (__unmonitored__, __subagent__, __memory__, etc.) never match tool names; only "*" or "*__*".
-			matchedStar := false
+			// Sentinels (__unmonitored__, __subagent__, __memory__, __trace__, etc.) never match tool names;
+			// only "*" or "*__*" match arbitrary sentinels.
+			// RFC-006: "__user_input__" may be opted into by exact name so customer/anonymous agents can
+			// express least-privilege allow_flows without wildcard "*".
+			matchedSentinel := false
 			for _, p := range patterns {
-				if p == "*" || p == "*__*" {
-					matchedStar = true
+				if p == "*" || p == "*__*" || (src == "__user_input__" && p == "__user_input__") {
+					matchedSentinel = true
 					break
 				}
 			}
-			if !matchedStar {
+			if !matchedSentinel {
 				return false
 			}
 			continue
@@ -1815,6 +1840,9 @@ func matchToolPatternList(patterns []string, srvLower, toolLower string) bool {
 func matchSingleToolPattern(pattern, srvLower, toolLower string) bool {
 	if pattern == "*" {
 		return true
+	}
+	if strings.HasPrefix(pattern, "__") && strings.HasSuffix(pattern, "__") {
+		return false
 	}
 	if patSrv, patTool, hasSrv := strings.Cut(pattern, "__"); hasSrv {
 		if patSrv != "*" && patSrv != srvLower {

@@ -775,6 +775,23 @@ func NewSSESanitizer(src io.ReadCloser, fsm *OutputFSM, isAnthropic bool, maxLin
 	}
 }
 
+// NewSSESanitizerWithAuditErr wraps an LLM SSE response body like NewSSESanitizer, invoking
+// onRedactedErr immediately before releasing redacted chunks so fail-closed audit backpressure
+// aborts the stream rather than delivering unaudited redactions (RFC-001 / RFC-006 R4).
+func NewSSESanitizerWithAuditErr(src io.ReadCloser, fsm *OutputFSM, isAnthropic bool, maxLineBytes int64, onRedactedErr func(count int) error) io.ReadCloser {
+	if maxLineBytes <= 0 {
+		maxLineBytes = 10 * 1024 * 1024
+	}
+	return &llmSSESanitizer{
+		src:           src,
+		reader:        bufio.NewReaderSize(src, 4096),
+		fsm:           fsm,
+		isAnthropic:   isAnthropic,
+		maxLineBytes:  maxLineBytes,
+		onRedactedErr: onRedactedErr,
+	}
+}
+
 func sanitizeResponsesObject(root map[string]any, fsm *OutputFSM) bool {
 	changed := false
 	if outArr, ok := root["output"].([]any); ok {
@@ -813,16 +830,38 @@ func sanitizeResponsesObject(root map[string]any, fsm *OutputFSM) bool {
 }
 
 type llmSSESanitizer struct {
-	src          io.ReadCloser
-	reader       *bufio.Reader
-	buf          bytes.Buffer
-	fsm          *OutputFSM
-	isAnthropic  bool
-	isResponses  bool
-	maxLineBytes int64
-	onRedacted   func(int)
-	reported     bool
-	eof          bool
+	src           io.ReadCloser
+	reader        *bufio.Reader
+	buf           bytes.Buffer
+	fsm           *OutputFSM
+	isAnthropic   bool
+	isResponses   bool
+	maxLineBytes  int64
+	onRedacted    func(int)
+	onRedactedErr func(int) error
+	reportedCount int
+	reported      bool
+	aborted       bool
+	eof           bool
+}
+
+func (s *llmSSESanitizer) reportRedactionDelta() error {
+	if s.onRedactedErr == nil || s.fsm == nil {
+		return nil
+	}
+	cur := s.fsm.RedactedCount()
+	if cur <= s.reportedCount {
+		return nil
+	}
+	delta := cur - s.reportedCount
+	if err := s.onRedactedErr(delta); err != nil {
+		s.aborted = true
+		s.buf.Reset()
+		_ = s.src.Close()
+		return err
+	}
+	s.reportedCount = cur
+	return nil
 }
 
 func (s *llmSSESanitizer) readBoundedLine() (string, error) {
@@ -843,6 +882,9 @@ func (s *llmSSESanitizer) readBoundedLine() (string, error) {
 }
 
 func (s *llmSSESanitizer) Read(p []byte) (int, error) {
+	if s.aborted {
+		return 0, io.ErrUnexpectedEOF
+	}
 	for s.buf.Len() == 0 {
 		if s.eof {
 			return 0, io.EOF
@@ -850,11 +892,17 @@ func (s *llmSSESanitizer) Read(p []byte) (int, error) {
 		line, err := s.readBoundedLine()
 		if len(line) > 0 {
 			s.processLine(line)
+			if rErr := s.reportRedactionDelta(); rErr != nil {
+				return 0, rErr
+			}
 		}
 		if err != nil {
 			if err == io.EOF {
 				if flushed := s.fsm.Flush(); flushed != "" {
 					s.emitFlushedText(flushed)
+				}
+				if rErr := s.reportRedactionDelta(); rErr != nil {
+					return 0, rErr
 				}
 				if !s.reported && s.onRedacted != nil && s.fsm.RedactedCount() > 0 {
 					s.reported = true
@@ -873,6 +921,9 @@ func (s *llmSSESanitizer) Read(p []byte) (int, error) {
 }
 
 func (s *llmSSESanitizer) Close() error {
+	if !s.aborted && s.onRedactedErr != nil {
+		_ = s.reportRedactionDelta()
+	}
 	if !s.reported && s.onRedacted != nil && s.fsm != nil && s.fsm.RedactedCount() > 0 {
 		s.reported = true
 		s.onRedacted(s.fsm.RedactedCount())

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sec-company/taintwall/internal/config"
 	"github.com/sec-company/taintwall/internal/taint"
 )
 
@@ -881,7 +882,13 @@ INSERT INTO session_states (
     session_id, parent_session_id, principal_tier, caller_role, principal_locked, state_mask, updated_at
 ) VALUES (?, '', ?, ?, ?, 0, ?)
 ON CONFLICT(session_id) DO UPDATE SET
-    principal_tier   = CASE WHEN session_states.principal_locked = 0 THEN excluded.principal_tier   ELSE session_states.principal_tier END,
+    principal_tier   = CASE
+        WHEN session_states.principal_locked = 0 THEN excluded.principal_tier
+        WHEN (CASE excluded.principal_tier WHEN 'anonymous' THEN 0 WHEN 'customer' THEN 1 WHEN 'partner' THEN 2 WHEN 'internal' THEN 3 WHEN '' THEN 3 ELSE 0 END) <
+             (CASE session_states.principal_tier WHEN 'anonymous' THEN 0 WHEN 'customer' THEN 1 WHEN 'partner' THEN 2 WHEN 'internal' THEN 3 WHEN '' THEN 3 ELSE 0 END)
+             THEN excluded.principal_tier
+        ELSE session_states.principal_tier
+    END,
     caller_role      = CASE WHEN session_states.principal_locked = 0 THEN excluded.caller_role      ELSE session_states.caller_role END,
     principal_locked = CASE WHEN session_states.principal_locked = 0 THEN excluded.principal_locked ELSE session_states.principal_locked END,
     updated_at       = excluded.updated_at
@@ -906,4 +913,482 @@ FROM session_states WHERE session_id = ?
 		return "", "", false, false, err
 	}
 	return tier, role, lockInt != 0, true, nil
+}
+
+// LoadMemoryTaintWithMeta loads coarse namespace taint along with dual-lifetime metadata (RFC-006).
+func (s *Store) LoadMemoryTaintWithMeta(ctx context.Context, server, namespace string) (taint.PersistedMemoryTaint, bool, error) {
+	if s == nil || s.db == nil {
+		return taint.PersistedMemoryTaint{}, false, nil
+	}
+	var mask, noWTTL int
+	var upd, exp, noWAnc int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor FROM memory_taint WHERE server_name = ? AND namespace = ?`,
+		server, namespace,
+	).Scan(&mask, &upd, &exp, &noWTTL, &noWAnc)
+	if err == sql.ErrNoRows {
+		return taint.PersistedMemoryTaint{}, false, nil
+	}
+	if err != nil {
+		return taint.PersistedMemoryTaint{}, false, err
+	}
+	return taint.PersistedMemoryTaint{
+		StateMask:        uint8(mask),
+		UpdatedAtMs:      upd,
+		ExpiresAtMs:      exp,
+		NoWriterTTL:      noWTTL != 0,
+		NoWriterAnchorMs: noWAnc,
+	}, true, nil
+}
+
+// SaveMemoryTaintWithTTL monotonically joins and persists coarse namespace taint preserving both
+// positive absolute expiry and no-writer-TTL reader anchor independently (RFC-006).
+func (s *Store) SaveMemoryTaintWithTTL(ctx context.Context, server, namespace string, entry taint.PersistedMemoryTaint) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	upd := entry.UpdatedAtMs
+	if upd <= 0 {
+		upd = time.Now().UnixMilli()
+	}
+	noWInt := 0
+	noWAnc := entry.NoWriterAnchorMs
+	if entry.NoWriterTTL || (entry.ExpiresAtMs == 0 && entry.StateMask != 0) {
+		noWInt = 1
+		if noWAnc == 0 {
+			noWAnc = upd
+		}
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO memory_taint (server_name, namespace, state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(server_name, namespace) DO UPDATE SET
+    state_mask = CASE
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.state_mask
+        ELSE memory_taint.state_mask | excluded.state_mask
+    END,
+    expires_at = CASE
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.expires_at
+        WHEN excluded.expires_at > memory_taint.expires_at THEN excluded.expires_at
+        ELSE memory_taint.expires_at
+    END,
+    no_writer_ttl = CASE
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_ttl
+        WHEN memory_taint.no_writer_ttl != 0 OR (memory_taint.expires_at = 0 AND memory_taint.state_mask != 0) OR excluded.no_writer_ttl != 0 THEN 1
+        ELSE 0
+    END,
+    no_writer_anchor = CASE
+        WHEN memory_taint.expires_at > 0 AND memory_taint.no_writer_ttl = 0 AND memory_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_anchor
+        ELSE MAX(
+            CASE
+                WHEN memory_taint.no_writer_ttl != 0 THEN (CASE WHEN memory_taint.no_writer_anchor > 0 THEN memory_taint.no_writer_anchor ELSE memory_taint.updated_at END)
+                WHEN memory_taint.expires_at = 0 AND memory_taint.state_mask != 0 THEN memory_taint.updated_at
+                ELSE 0
+            END,
+            excluded.no_writer_anchor
+        )
+    END,
+    updated_at = MAX(memory_taint.updated_at, excluded.updated_at)
+`, server, namespace, int(entry.StateMask), upd, entry.ExpiresAtMs, noWInt, noWAnc)
+	return err
+}
+
+// LoadMemoryKeyTaint loads per-record key-scoped memory taint with dual-lifetime metadata (RFC-006).
+func (s *Store) LoadMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string) (taint.PersistedMemoryTaint, bool, error) {
+	if s == nil || s.db == nil {
+		return taint.PersistedMemoryTaint{}, false, nil
+	}
+	var mask, noWTTL int
+	var upd, exp, noWAnc int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor FROM memory_key_taint WHERE server_name = ? AND namespace = ? AND record_key = ?`,
+		server, namespace, recordKey,
+	).Scan(&mask, &upd, &exp, &noWTTL, &noWAnc)
+	if err == sql.ErrNoRows {
+		return taint.PersistedMemoryTaint{}, false, nil
+	}
+	if err != nil {
+		return taint.PersistedMemoryTaint{}, false, err
+	}
+	return taint.PersistedMemoryTaint{
+		StateMask:        uint8(mask),
+		UpdatedAtMs:      upd,
+		ExpiresAtMs:      exp,
+		NoWriterTTL:      noWTTL != 0,
+		NoWriterAnchorMs: noWAnc,
+	}, true, nil
+}
+
+// LoadMemoryAnyKeyTaint joins all non-expired key-scoped taint entries for (server, namespace)
+// using the same dual-lifetime rule as RAM memEntryExpired (RFC-006 fail-closed bulk read).
+func (s *Store) LoadMemoryAnyKeyTaint(ctx context.Context, server, namespace string, nowMs, maxAgeMs int64) (uint8, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor FROM memory_key_taint WHERE server_name = ? AND namespace = ?`,
+		server, namespace,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var acc uint8
+	for rows.Next() {
+		var mask, noWTTL int
+		var upd, exp, noWAnc int64
+		if err := rows.Scan(&mask, &upd, &exp, &noWTTL, &noWAnc); err != nil {
+			return 0, err
+		}
+		if mask == 0 {
+			continue
+		}
+		aliveByAbs := exp > 0 && nowMs < exp
+		isNoW := noWTTL != 0 || exp == 0
+		anchor := noWAnc
+		if anchor == 0 {
+			anchor = upd
+		}
+		aliveByNoW := isNoW && (maxAgeMs <= 0 || anchor == 0 || nowMs < anchor+maxAgeMs)
+		if !aliveByAbs && !aliveByNoW {
+			continue
+		}
+		acc |= uint8(mask)
+	}
+	return acc, rows.Err()
+}
+
+// SaveMemoryKeyTaint monotonically joins and persists key-scoped memory taint preserving both
+// positive absolute expiry and no-writer-TTL reader anchor independently (RFC-006).
+func (s *Store) SaveMemoryKeyTaint(ctx context.Context, server, namespace, recordKey string, entry taint.PersistedMemoryTaint) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	upd := entry.UpdatedAtMs
+	if upd <= 0 {
+		upd = time.Now().UnixMilli()
+	}
+	noWInt := 0
+	noWAnc := entry.NoWriterAnchorMs
+	if entry.NoWriterTTL || (entry.ExpiresAtMs == 0 && entry.StateMask != 0) {
+		noWInt = 1
+		if noWAnc == 0 {
+			noWAnc = upd
+		}
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO memory_key_taint (server_name, namespace, record_key, state_mask, updated_at, expires_at, no_writer_ttl, no_writer_anchor)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(server_name, namespace, record_key) DO UPDATE SET
+    state_mask = CASE
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.state_mask
+        ELSE memory_key_taint.state_mask | excluded.state_mask
+    END,
+    expires_at = CASE
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.expires_at
+        WHEN excluded.expires_at > memory_key_taint.expires_at THEN excluded.expires_at
+        ELSE memory_key_taint.expires_at
+    END,
+    no_writer_ttl = CASE
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_ttl
+        WHEN memory_key_taint.no_writer_ttl != 0 OR (memory_key_taint.expires_at = 0 AND memory_key_taint.state_mask != 0) OR excluded.no_writer_ttl != 0 THEN 1
+        ELSE 0
+    END,
+    no_writer_anchor = CASE
+        WHEN memory_key_taint.expires_at > 0 AND memory_key_taint.no_writer_ttl = 0 AND memory_key_taint.expires_at <= excluded.updated_at THEN excluded.no_writer_anchor
+        ELSE MAX(
+            CASE
+                WHEN memory_key_taint.no_writer_ttl != 0 THEN (CASE WHEN memory_key_taint.no_writer_anchor > 0 THEN memory_key_taint.no_writer_anchor ELSE memory_key_taint.updated_at END)
+                WHEN memory_key_taint.expires_at = 0 AND memory_key_taint.state_mask != 0 THEN memory_key_taint.updated_at
+                ELSE 0
+            END,
+            excluded.no_writer_anchor
+        )
+    END,
+    updated_at = MAX(memory_key_taint.updated_at, excluded.updated_at)
+`, server, namespace, recordKey, int(entry.StateMask), upd, entry.ExpiresAtMs, noWInt, noWAnc)
+	return err
+}
+
+// SaveSessionBinding durably persists immutable declared_principal_tier, trace_id binding,
+// trace_correlated, and strict_scope_ancestors to SQLite session_states (RFC-006 CR-9 / CR-14).
+func (s *Store) SaveSessionBinding(ctx context.Context, sessionID, declaredTier, traceID string, traceCorrelated, strictScopeAncestors bool) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	corrInt := 0
+	if traceCorrelated {
+		corrInt = 1
+	}
+	strictInt := 0
+	if strictScopeAncestors {
+		strictInt = 1
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if traceID != "" {
+		var existingTraceID string
+		qErr := s.db.QueryRowContext(ctx, `SELECT trace_id FROM session_states WHERE session_id = ?`, sessionID).Scan(&existingTraceID)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return qErr
+		}
+		if qErr == nil && existingTraceID != "" && existingTraceID != traceID {
+			return taint.ErrTraceIDMismatchWrap(sessionID, existingTraceID, traceID)
+		}
+	}
+	var storedTraceID string
+	err := s.db.QueryRowContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, declared_principal_tier, trace_id, trace_correlated, strict_scope_ancestors, state_mask, updated_at
+) VALUES (?, '', ?, ?, ?, ?, 0, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    declared_principal_tier = CASE WHEN session_states.declared_principal_tier = '' THEN excluded.declared_principal_tier ELSE session_states.declared_principal_tier END,
+    trace_id                = CASE WHEN session_states.trace_id = '' THEN excluded.trace_id ELSE session_states.trace_id END,
+    trace_correlated        = CASE WHEN session_states.trace_correlated != 0 OR excluded.trace_correlated != 0 THEN 1 ELSE 0 END,
+    strict_scope_ancestors  = CASE WHEN session_states.strict_scope_ancestors != 0 OR excluded.strict_scope_ancestors != 0 THEN 1 ELSE 0 END,
+    updated_at              = excluded.updated_at
+RETURNING trace_id
+`, sessionID, declaredTier, traceID, corrInt, strictInt, time.Now().UnixMilli()).Scan(&storedTraceID)
+	if err != nil {
+		return err
+	}
+	if traceID != "" && storedTraceID != "" && storedTraceID != traceID {
+		return taint.ErrTraceIDMismatchWrap(sessionID, storedTraceID, traceID)
+	}
+	return nil
+}
+
+// LoadSessionBinding restores declared_principal_tier, trace_id binding, trace_correlated,
+// and strict_scope_ancestors from SQLite session_states (RFC-006 CR-9 / CR-14).
+func (s *Store) LoadSessionBinding(ctx context.Context, sessionID string) (declaredTier, traceID string, traceCorrelated, strictScopeAncestors, found bool, err error) {
+	if s == nil || s.db == nil || sessionID == "" {
+		return "", "", false, false, false, nil
+	}
+	var corrInt, strictInt int
+	err = s.db.QueryRowContext(ctx, `
+SELECT declared_principal_tier, trace_id, trace_correlated, strict_scope_ancestors
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&declaredTier, &traceID, &corrInt, &strictInt)
+	if err == sql.ErrNoRows {
+		return "", "", false, false, false, nil
+	}
+	if err != nil {
+		return "", "", false, false, false, err
+	}
+	return declaredTier, traceID, corrInt != 0, strictInt != 0, true, nil
+}
+
+// SaveSessionStatesAtomic monotonically persists both aggregate state_mask and locally acquired
+// local_state_mask in ONE atomic SQLite statement so a crash or error can never split the two masks (RFC-006).
+func (s *Store) SaveSessionStatesAtomic(ctx context.Context, sessionID, parentID string, stateMask, localStateMask uint8) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO session_states (
+    session_id, parent_session_id, state_mask, local_state_mask, local_state_tracked, updated_at
+) VALUES (?, ?, ?, ?, 1, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+    parent_session_id   = CASE WHEN session_states.parent_session_id = '' THEN excluded.parent_session_id ELSE session_states.parent_session_id END,
+    state_mask          = session_states.state_mask | excluded.state_mask,
+    local_state_mask    = session_states.local_state_mask | excluded.local_state_mask,
+    local_state_tracked = 1,
+    updated_at          = excluded.updated_at
+`, sessionID, parentID, int(stateMask), int(localStateMask), time.Now().UnixMilli())
+	return err
+}
+
+// LoadSessionLocalState restores locally acquired taint mask and whether local-state tracking was persisted (RFC-006 M4).
+func (s *Store) LoadSessionLocalState(ctx context.Context, sessionID string) (localStateMask uint8, tracked bool, err error) {
+	if s == nil || s.db == nil || sessionID == "" {
+		return 0, false, nil
+	}
+	var mask, trackedInt int
+	err = s.db.QueryRowContext(ctx, `
+SELECT local_state_mask, local_state_tracked
+FROM session_states WHERE session_id = ?
+`, sessionID).Scan(&mask, &trackedInt)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return uint8(mask), trackedInt != 0, nil
+}
+
+func unionStringSlices(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// LoadTraceState loads persisted W3C traceparent correlation state from SQLite trace_states (RFC-006).
+func (s *Store) LoadTraceState(ctx context.Context, traceID string) (taint.PersistedTraceState, bool, error) {
+	if s == nil || s.db == nil || traceID == "" {
+		return taint.PersistedTraceState{}, false, nil
+	}
+	var mask, enforceInt int
+	var minTier, sidsRaw, aidsRaw, ssRaw, injRaw string
+	var upd, exp int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, session_states_json, injection_point_json, updated_at, expires_at
+FROM trace_states WHERE trace_id = ?
+`, traceID).Scan(&mask, &minTier, &enforceInt, &sidsRaw, &aidsRaw, &ssRaw, &injRaw, &upd, &exp)
+	if err == sql.ErrNoRows {
+		return taint.PersistedTraceState{}, false, nil
+	}
+	if err != nil {
+		return taint.PersistedTraceState{}, false, err
+	}
+	var inj *taint.AncestorNode
+	if strings.TrimSpace(injRaw) != "" {
+		var node taint.AncestorNode
+		if json.Unmarshal([]byte(injRaw), &node) == nil {
+			inj = &node
+		}
+	}
+	var sessStates map[string]uint8
+	if strings.TrimSpace(ssRaw) != "" && ssRaw != "{}" {
+		_ = json.Unmarshal([]byte(ssRaw), &sessStates)
+	}
+	return taint.PersistedTraceState{
+		TraceID:          traceID,
+		StateMask:        uint8(mask),
+		MinPrincipalTier: minTier,
+		AnyEnforce:       enforceInt != 0,
+		SessionIDs:       unmarshalStringSlice(sidsRaw),
+		AgentIDs:         unmarshalStringSlice(aidsRaw),
+		SessionStates:    sessStates,
+		InjectionPoint:   inj,
+		UpdatedAtMs:      upd,
+		ExpiresAtMs:      exp,
+	}, true, nil
+}
+
+// SaveTraceState atomically unions and monotonically persists W3C traceparent correlation state
+// under s.writeMu so concurrent delayed saves or RAM evictions never drop participants (RFC-006 CR-13).
+func (s *Store) SaveTraceState(ctx context.Context, st taint.PersistedTraceState) error {
+	if s == nil || s.db == nil || st.TraceID == "" {
+		return nil
+	}
+	upd := st.UpdatedAtMs
+	if upd == 0 {
+		upd = time.Now().UnixMilli()
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	mergedMask := st.StateMask
+	mergedMinTier := st.MinPrincipalTier
+	mergedEnforce := st.AnyEnforce
+	mergedSids := append([]string(nil), st.SessionIDs...)
+	mergedAids := append([]string(nil), st.AgentIDs...)
+	mergedSS := make(map[string]uint8, len(st.SessionStates))
+	for k, v := range st.SessionStates {
+		mergedSS[k] = v
+	}
+	mergedInj := ""
+	if st.InjectionPoint != nil {
+		if b, err := json.Marshal(st.InjectionPoint); err == nil {
+			mergedInj = string(b)
+		}
+	}
+	mergedExp := st.ExpiresAtMs
+
+	var curMask, curEnf int
+	var curMinTier, curSidsRaw, curAidsRaw, curSSRaw, curInjRaw string
+	var curExp int64
+	qErr := s.db.QueryRowContext(ctx, `
+SELECT state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, session_states_json, injection_point_json, expires_at
+FROM trace_states WHERE trace_id = ?
+`, st.TraceID).Scan(&curMask, &curMinTier, &curEnf, &curSidsRaw, &curAidsRaw, &curSSRaw, &curInjRaw, &curExp)
+	if qErr != nil && qErr != sql.ErrNoRows {
+		return qErr
+	}
+	if qErr == nil && (curExp == 0 || curExp > upd) {
+		mergedMask |= uint8(curMask)
+		if curMinTier != "" {
+			if mergedMinTier == "" {
+				mergedMinTier = curMinTier
+			} else {
+				mergedMinTier = config.MinTrustTier(curMinTier, mergedMinTier)
+			}
+		}
+		mergedEnforce = mergedEnforce || curEnf != 0
+		mergedSids = unionStringSlices(unmarshalStringSlice(curSidsRaw), mergedSids)
+		mergedAids = unionStringSlices(unmarshalStringSlice(curAidsRaw), mergedAids)
+		if strings.TrimSpace(curSSRaw) != "" && curSSRaw != "{}" {
+			var curSS map[string]uint8
+			if json.Unmarshal([]byte(curSSRaw), &curSS) == nil {
+				for k, v := range curSS {
+					mergedSS[k] |= v
+				}
+			}
+		}
+		if curInjRaw != "" {
+			mergedInj = curInjRaw
+		}
+		if curExp > mergedExp {
+			mergedExp = curExp
+		}
+	}
+
+	enforceInt := 0
+	if mergedEnforce {
+		enforceInt = 1
+	}
+	sidsJSON := marshalStringSlice(mergedSids)
+	aidsJSON := marshalStringSlice(mergedAids)
+	ssJSON := "{}"
+	if len(mergedSS) > 0 {
+		if b, err := json.Marshal(mergedSS); err == nil {
+			ssJSON = string(b)
+		}
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO trace_states (
+    trace_id, state_mask, min_principal_tier, any_enforce, session_ids_json, agent_ids_json, session_states_json, injection_point_json, updated_at, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(trace_id) DO UPDATE SET
+    state_mask           = excluded.state_mask,
+    min_principal_tier   = excluded.min_principal_tier,
+    any_enforce          = excluded.any_enforce,
+    session_ids_json     = excluded.session_ids_json,
+    agent_ids_json       = excluded.agent_ids_json,
+    session_states_json  = excluded.session_states_json,
+    injection_point_json = excluded.injection_point_json,
+    updated_at           = excluded.updated_at,
+    expires_at           = excluded.expires_at
+`, st.TraceID, int(mergedMask), mergedMinTier, enforceInt, sidsJSON, aidsJSON, ssJSON, mergedInj, upd, mergedExp)
+	return err
 }

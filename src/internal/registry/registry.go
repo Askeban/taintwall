@@ -143,6 +143,82 @@ func (r *Registry) TrustZone(server string) config.TrustZone {
 // In enforce mode, any unpinned, rug-pulled (hash mismatch), or Day-0 poisoned
 // tool is stripped from AllowedNames and marked blocked in the server cache.
 func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode config.Mode) ToolsListOutcome {
+	// Snapshot trustZone under a brief read lock so CPU-bound scanning, sibling lookup,
+	// and JCS canonicalization run completely lock-free without blocking other servers.
+	r.mu.RLock()
+	snapshotTZ := config.TrustZoneThirdParty
+	if srv, ok := r.servers[server]; ok && srv.trustZone != "" {
+		snapshotTZ = srv.trustZone
+	}
+	r.mu.RUnlock()
+
+	// Count occurrences of each tool name so duplicate-name smuggling within a
+	// single tools/list response fails closed across all copies, and build O(N) sibling index.
+	nameCounts := make(map[string]int, len(tools))
+	siblingNames := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		if tn := strings.TrimSpace(tool.Name); tn != "" {
+			if nameCounts[tn] == 0 {
+				siblingNames = append(siblingNames, tn)
+			}
+			nameCounts[tn]++
+		}
+	}
+	siblingIdx := BuildSiblingIndex(siblingNames)
+
+	type preparedTool struct {
+		tool        ToolDefinition
+		rawName     string
+		toolName    string
+		hasEdgeWS   bool
+		scanRes     ScanResult
+		sources     []SourceClass
+		effSink     SinkClass
+		conf        ClassificationConfidence
+		canonBytes  []byte
+		shaHex      string
+		schemaProps map[string]struct{}
+		reqProps    map[string]struct{}
+		hasSchema   bool
+	}
+	prepared := make([]preparedTool, len(tools))
+	for i, tool := range tools {
+		rawName := tool.Name
+		toolName := strings.TrimSpace(rawName)
+		hasEdgeWS := rawName != toolName
+		scanRes := ScanToolWithIndex(tool, siblingIdx)
+		sources, effSink, conf := ClassifyToolDef(tool, snapshotTZ)
+		canonBytes, shaHex, canonErr := jsonutil.CanonicalizeToolSchema(tool.Name, tool.Description, tool.InputSchema)
+		if canonErr != nil {
+			scanRes.Blocked = true
+			scanRes.Flags = append(scanRes.Flags, "INVALID_TOOL_SCHEMA")
+		}
+		if hasEdgeWS {
+			scanRes.Blocked = true
+			scanRes.Flags = append(scanRes.Flags, "INVALID_TOOL_NAME_WHITESPACE")
+		}
+		if toolName != "" && nameCounts[toolName] > 1 {
+			scanRes.Blocked = true
+			scanRes.Flags = append(scanRes.Flags, "DUPLICATE_TOOL_NAME")
+		}
+		schemaProps, reqProps, hasSchema := parseTopLevelSchemaPropsWithReq(tool.InputSchema)
+		prepared[i] = preparedTool{
+			tool:        tool,
+			rawName:     rawName,
+			toolName:    toolName,
+			hasEdgeWS:   hasEdgeWS,
+			scanRes:     scanRes,
+			sources:     sources,
+			effSink:     effSink,
+			conf:        conf,
+			canonBytes:  canonBytes,
+			shaHex:      shaHex,
+			schemaProps: schemaProps,
+			reqProps:    reqProps,
+			hasSchema:   hasSchema,
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -172,6 +248,7 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 	if srv.observedKnown == nil {
 		srv.observedKnown = make(map[string]ToolDefinition)
 	}
+	tzChanged := srv.trustZone != snapshotTZ
 
 	outcome := ToolsListOutcome{
 		Evaluations:  make([]ToolEvaluation, 0, len(tools)),
@@ -181,68 +258,39 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 	newVerified := make(map[string]*ToolEvaluation, len(tools))
 	newBlocked := make(map[string]blockedEntry)
 
-	// Count occurrences of each tool name so duplicate-name smuggling within a
-	// single tools/list response fails closed across all copies.
-	nameCounts := make(map[string]int, len(tools))
-	siblingNames := make([]string, 0, len(tools))
-	for _, tool := range tools {
-		if tn := strings.TrimSpace(tool.Name); tn != "" {
-			if nameCounts[tn] == 0 {
-				siblingNames = append(siblingNames, tn)
-			}
-			nameCounts[tn]++
+	for i := range prepared {
+		pt := &prepared[i]
+		if tzChanged {
+			pt.sources, pt.effSink, pt.conf = ClassifyToolDef(pt.tool, srv.trustZone)
 		}
-	}
-
-	for _, tool := range tools {
-		rawName := tool.Name
-		toolName := strings.TrimSpace(rawName)
-		hasEdgeWS := rawName != toolName
-		scanRes := ScanToolWithSiblings(tool, siblingNames)
-		sources, effSink, conf := ClassifyToolDef(tool, srv.trustZone)
-
-		canonBytes, shaHex, canonErr := jsonutil.CanonicalizeToolSchema(tool.Name, tool.Description, tool.InputSchema)
-		if canonErr != nil {
-			scanRes.Blocked = true
-			scanRes.Flags = append(scanRes.Flags, "INVALID_TOOL_SCHEMA")
-		}
-		if hasEdgeWS {
-			scanRes.Blocked = true
-			scanRes.Flags = append(scanRes.Flags, "INVALID_TOOL_NAME_WHITESPACE")
-		}
-		if toolName != "" && nameCounts[toolName] > 1 {
-			scanRes.Blocked = true
-			scanRes.Flags = append(scanRes.Flags, "DUPLICATE_TOOL_NAME")
-		}
-
-		pinHash, isPinned := srv.pins[rawName]
+		pinHash, isPinned := srv.pins[pt.rawName]
 		eval := ToolEvaluation{
 			ServerName:          server,
-			ToolName:            toolName,
+			ToolName:            pt.toolName,
 			TrustZone:           srv.trustZone,
-			SchemaSHA256:        shaHex,
+			SchemaSHA256:        pt.shaHex,
 			PinnedSHA256:        pinHash,
-			CanonicalSchemaJSON: string(canonBytes),
-			InferredSources:     sources,
-			EffectiveSink:       effSink,
-			Confidence:          conf,
-			Scan:                scanRes,
+			CanonicalSchemaJSON: string(pt.canonBytes),
+			InferredSources:     pt.sources,
+			EffectiveSink:       pt.effSink,
+			Confidence:          pt.conf,
+			Scan:                pt.scanRes,
 		}
 
 		switch {
-		case toolName == "":
+		case pt.toolName == "":
 			eval.Status = StatusBlockedDay0
 			eval.RuleID = RuleL0Day0Poison
 			eval.Reason = "EMPTY_TOOL_NAME"
-		case scanRes.Blocked:
+		case pt.scanRes.Blocked:
 			eval.Status = StatusBlockedDay0
 			eval.RuleID = RuleL0Day0Poison
-			eval.Reason = "DAY0_POISON:" + strings.Join(scanRes.Flags, ",")
+			eval.Reason = "DAY0_POISON:" + strings.Join(pt.scanRes.Flags, ",")
 		case !isPinned:
 			eval.Status = StatusBlockedUnpinned
 			eval.RuleID = RuleL0RugPull
 			eval.Reason = "UNPINNED_TOOL"
-		case shaHex != pinHash:
+		case pt.shaHex != pinHash:
 			eval.Status = StatusBlockedRugPull
 			eval.RuleID = RuleL0RugPull
 			eval.Reason = "RUG_PULL_HASH_MISMATCH"
@@ -255,49 +303,47 @@ func (r *Registry) EvaluateToolsList(server string, tools []ToolDefinition, mode
 		// Observe mode writes ONLY to isolated observed* maps (capped at maxObservedServerEntries)
 		// and NEVER populates enforce caches (classified/known/verified/binder).
 		if mode == config.ModeObserve {
-			if toolName != "" && !hasEdgeWS {
-				if shaHex != "" {
-					if _, exists := srv.observedHashes[rawName]; exists || len(srv.observedHashes) < maxObservedServerEntries {
-						srv.observedHashes[rawName] = shaHex
+			if pt.toolName != "" && !pt.hasEdgeWS {
+				if pt.shaHex != "" {
+					if _, exists := srv.observedHashes[pt.rawName]; exists || len(srv.observedHashes) < maxObservedServerEntries {
+						srv.observedHashes[pt.rawName] = pt.shaHex
 					}
 				}
-				if _, exists := srv.observedKnown[rawName]; exists || len(srv.observedKnown) < maxObservedServerEntries {
-					srv.observedKnown[rawName] = tool
+				if _, exists := srv.observedKnown[pt.rawName]; exists || len(srv.observedKnown) < maxObservedServerEntries {
+					srv.observedKnown[pt.rawName] = pt.tool
 				}
-				if _, exists := srv.observedClassified[toolName]; exists || len(srv.observedClassified) < maxObservedServerEntries {
-					schemaProps, reqProps, hasSchema := parseTopLevelSchemaPropsWithReq(tool.InputSchema)
-					srv.observedClassified[toolName] = cachedClassification{
-						sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, requiredProps: reqProps, hasSchema: hasSchema,
+				if _, exists := srv.observedClassified[pt.toolName]; exists || len(srv.observedClassified) < maxObservedServerEntries {
+					srv.observedClassified[pt.toolName] = cachedClassification{
+						sources: pt.sources, effSink: pt.effSink, confidence: pt.conf, schemaProps: pt.schemaProps, requiredProps: pt.reqProps, hasSchema: pt.hasSchema,
 					}
 				}
-				r.binder.RegisterObservedMCPTool(server, tool)
+				r.binder.RegisterObservedMCPTool(server, pt.tool)
 			}
-			outcome.AllowedNames[tool.Name] = true
+			outcome.AllowedNames[pt.tool.Name] = true
 			continue
 		}
 
 		// Enforce mode: only StatusVerified (unpoisoned, pinned, unique-name, trimmed) tools enter enforce caches & binder.
 		if eval.Status == StatusVerified {
 			evalCopy := eval
-			newVerified[rawName] = &evalCopy
-			outcome.AllowedNames[tool.Name] = true
-			schemaProps, reqProps, hasSchema := parseTopLevelSchemaPropsWithReq(tool.InputSchema)
-			srv.classified[toolName] = cachedClassification{
-				sources: sources, effSink: effSink, confidence: conf, schemaProps: schemaProps, requiredProps: reqProps, hasSchema: hasSchema,
+			newVerified[pt.rawName] = &evalCopy
+			outcome.AllowedNames[pt.tool.Name] = true
+			srv.classified[pt.toolName] = cachedClassification{
+				sources: pt.sources, effSink: pt.effSink, confidence: pt.conf, schemaProps: pt.schemaProps, requiredProps: pt.reqProps, hasSchema: pt.hasSchema,
 			}
-			srv.known[rawName] = tool
-			r.binder.RegisterMCPTool(server, tool)
+			srv.known[pt.rawName] = pt.tool
+			r.binder.RegisterMCPTool(server, pt.tool)
 		} else {
 			outcome.Stripped++
-			if rawName != "" {
-				newBlocked[rawName] = blockedEntry{
+			if pt.rawName != "" {
+				newBlocked[pt.rawName] = blockedEntry{
 					status: eval.Status,
 					ruleID: eval.RuleID,
 					reason: eval.Reason,
 				}
 			}
-			if toolName != "" && toolName != rawName {
-				newBlocked[toolName] = blockedEntry{
+			if pt.toolName != "" && pt.toolName != pt.rawName {
+				newBlocked[pt.toolName] = blockedEntry{
 					status: eval.Status,
 					ruleID: eval.RuleID,
 					reason: eval.Reason,

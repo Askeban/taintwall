@@ -97,7 +97,7 @@
   - Support optional `/a/<agent_id>` prefix before `/s/<lineage>/...` or `/{llm|mcp}/...`.
   - Validate `<agent_id>` with existing `validAgentID` (`^[a-zA-Z0-9._-]{1,64}$`) after traversal checks.
   - **Strict Fail-Closed Precedence:**
-    1. If both URL `/a/<agent_id>` and `X-Agent-ID` header are present and differ → `400 AGENT_ID_MISMATCH`.
+    1. If both URL `/a/<agent_id>` and `X-Agent-ID` header are present and differ → `403 AGENT_ID_MISMATCH`.
     2. If Mode B `gw_tok` JWT is present (`hasPrincipal`) and URL `/a/<agent_id>` differs from `principal.AgentID` → `403 AGENT_ID_MISMATCH`.
     3. Otherwise: `Mode B gw_tok` > `X-Agent-ID` header > URL `/a/<agent_id>` > `"default"`.
   - Preserve `/a/<agent_id>` in `RewriteEndpointURI` (`mcp_sse.go`) when present.

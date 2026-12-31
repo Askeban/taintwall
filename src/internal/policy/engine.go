@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -2063,8 +2065,12 @@ func (e *Engine) IsHandoffToolAllowed(agentID, toolName string) bool {
 	return false
 }
 
+var validResourceServerQualRE = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+
 // MatchResourcePattern matches a normalized MCP resource URI or prompt name against a
 // configured glob/prefix pattern (supporting optional "<server>#<pattern>" scoping and '*' wildcards).
+// Only splits on '#' when the prefix before '#' is '*' or a valid server name (^[a-zA-Z0-9_-]{1,64}$),
+// so URI fragments like "docs://guide#restricted" are never mistaken for server qualifiers.
 func MatchResourcePattern(pattern, server, target string) bool {
 	pat := strings.ToLower(strings.TrimSpace(pattern))
 	tgt := strings.ToLower(strings.TrimSpace(target))
@@ -2073,12 +2079,93 @@ func MatchResourcePattern(pattern, server, target string) bool {
 		return false
 	}
 	if pSrv, pRest, hasHash := strings.Cut(pat, "#"); hasHash {
-		if pSrv != "*" && pSrv != srv {
-			return false
+		if pSrv == "*" || validResourceServerQualRE.MatchString(pSrv) {
+			if pRest == "" {
+				return false
+			}
+			if pSrv != "*" && pSrv != srv {
+				return false
+			}
+			pat = pRest
 		}
-		pat = pRest
 	}
 	return matchWildcardSimple(pat, tgt)
+}
+
+// SanitizeResourceURIForAudit strips userinfo, query parameters, and fragments from a
+// resource URI before writing it to audit records or denial details, appending a short
+// SHA-256 fingerprint whenever sensitive components were removed (RFC-007 / CWE-312).
+func SanitizeResourceURIForAudit(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	hashSuffix := func(orig string) string {
+		sum := sha256.Sum256([]byte(orig))
+		return "[sha256:" + hex.EncodeToString(sum[:4]) + "]"
+	}
+	fallbackSanitize := func(orig string) string {
+		base := orig
+		stripped := false
+		if idx := strings.IndexAny(base, "?#"); idx >= 0 {
+			base = base[:idx]
+			stripped = true
+		}
+		if sep := strings.Index(base, "://"); sep >= 0 {
+			rest := base[sep+3:]
+			authEnd := strings.IndexByte(rest, '/')
+			auth := rest
+			path := ""
+			if authEnd >= 0 {
+				auth = rest[:authEnd]
+				path = rest[authEnd:]
+			}
+			if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+				base = base[:sep+3] + auth[at+1:] + path
+				stripped = true
+			}
+		} else if colon := strings.IndexByte(base, ':'); colon > 0 {
+			rest := base[colon+1:]
+			if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+				base = base[:colon+1] + rest[at+1:]
+				stripped = true
+			}
+		}
+		if stripped {
+			return base + hashSuffix(orig)
+		}
+		return orig
+	}
+
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" {
+		return fallbackSanitize(s)
+	}
+	stripped := strings.ContainsAny(s, "?#")
+	if u.User != nil {
+		u.User = nil
+		stripped = true
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		u.RawQuery = ""
+		u.ForceQuery = false
+		stripped = true
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		u.Fragment = ""
+		u.RawFragment = ""
+		stripped = true
+	}
+	if u.Opaque != "" {
+		if at := strings.LastIndexByte(u.Opaque, '@'); at >= 0 {
+			u.Opaque = u.Opaque[at+1:]
+			stripped = true
+		}
+	}
+	if !stripped {
+		return s
+	}
+	return u.String() + hashSuffix(s)
 }
 
 func matchWildcardSimple(pattern, s string) bool {
@@ -2139,12 +2226,13 @@ func (e *Engine) CheckResourceAccess(agentID, parentAgentID string, ancestorAgen
 				return false, false, "AGENT_SERVER_DENY:" + server
 			}
 		}
+		safeURI := SanitizeResourceURIForAudit(uri)
 		for _, dr := range cs.denyResources {
 			if MatchResourcePattern(dr, server, uri) {
 				if isAncestor {
-					return false, false, "SUBAGENT_RESOURCE_DENY:" + uri
+					return false, false, "SUBAGENT_RESOURCE_DENY:" + safeURI
 				}
-				return false, false, "AGENT_RESOURCE_DENY:" + uri
+				return false, false, "AGENT_RESOURCE_DENY:" + safeURI
 			}
 		}
 		if cs.hasResourceAllowList {
@@ -2157,9 +2245,9 @@ func (e *Engine) CheckResourceAccess(agentID, parentAgentID string, ancestorAgen
 			}
 			if !matched {
 				if isAncestor {
-					return false, false, "SUBAGENT_RESOURCE_SCOPE_DENY:" + uri
+					return false, false, "SUBAGENT_RESOURCE_SCOPE_DENY:" + safeURI
 				}
-				return false, false, "AGENT_RESOURCE_ALLOWLIST_DENY:" + uri
+				return false, false, "AGENT_RESOURCE_ALLOWLIST_DENY:" + safeURI
 			}
 			return true, true, ""
 		}

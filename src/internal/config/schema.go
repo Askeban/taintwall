@@ -1060,13 +1060,13 @@ func validateAgentScopeFields(prefix string, scope AgentScopeConfig, isProfile b
 		}
 	}
 	for _, ar := range scope.AllowResources {
-		if strings.TrimSpace(ar) == "" {
-			return fmt.Errorf("%s.allow_resources: empty resource pattern", prefix)
+		if err := validateResourcePattern(ar); err != nil {
+			return fmt.Errorf("%s.allow_resources: %w", prefix, err)
 		}
 	}
 	for _, dr := range scope.DenyResources {
-		if strings.TrimSpace(dr) == "" {
-			return fmt.Errorf("%s.deny_resources: empty resource pattern", prefix)
+		if err := validateResourcePattern(dr); err != nil {
+			return fmt.Errorf("%s.deny_resources: %w", prefix, err)
 		}
 	}
 	for i, grant := range scope.AllowFlows {
@@ -1152,6 +1152,19 @@ func isValidPinHash(raw string) bool {
 }
 
 var validMemoryKeySegment = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func validateResourcePattern(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fmt.Errorf("empty resource pattern")
+	}
+	if left, rest, hasHash := strings.Cut(s, "#"); hasHash {
+		if (left == "*" || validUpstreamName.MatchString(left)) && strings.TrimSpace(rest) == "" {
+			return fmt.Errorf("invalid resource pattern %q: empty target after server qualifier", raw)
+		}
+	}
+	return nil
+}
 
 func validateMCPResourceConfig(prefix string, rc MCPResourceConfig) error {
 	for _, src := range rc.Sources {

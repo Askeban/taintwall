@@ -360,14 +360,30 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, reason)
 			}
 			if mcpNameHdr != "" {
-				if req.Method != "tools/call" {
+				switch req.Method {
+				case "tools/call":
+					tName, _, pErr := ParseToolCallParams(req.Params)
+					if pErr == nil && tName != mcpNameHdr {
+						reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC batch tool %q", mcpNameHdr, tName)
+						return ic.rejectHeaderMismatch(cctx, plan, nil, server, tName, sessStateForAudit, reason)
+					}
+				case "resources/read":
+					uri, pErr := ParseResourceReadParams(req.Params)
+					if pErr == nil && uri != mcpNameHdr {
+						safeURI := policy.SanitizeResourceURIForAudit(uri)
+						safeHdr := policy.SanitizeResourceURIForAudit(mcpNameHdr)
+						reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC batch resource %q", safeHdr, safeURI)
+						return ic.rejectHeaderMismatch(cctx, plan, nil, server, "resource:"+safeURI, sessStateForAudit, reason)
+					}
+				case "prompts/get":
+					pName, pErr := ParsePromptGetParams(req.Params)
+					if pErr == nil && pName != mcpNameHdr {
+						reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC batch prompt %q", mcpNameHdr, pName)
+						return ic.rejectHeaderMismatch(cctx, plan, nil, server, "prompt:"+pName, sessStateForAudit, reason)
+					}
+				default:
 					reason := fmt.Sprintf("Mcp-Name header %q not permitted on batch method %q", mcpNameHdr, req.Method)
 					return ic.rejectHeaderMismatch(cctx, plan, nil, server, "", sessStateForAudit, reason)
-				}
-				tName, _, pErr := ParseToolCallParams(req.Params)
-				if pErr == nil && tName != mcpNameHdr {
-					reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC batch tool %q", mcpNameHdr, tName)
-					return ic.rejectHeaderMismatch(cctx, plan, nil, server, tName, sessStateForAudit, reason)
 				}
 			}
 		}
@@ -387,7 +403,7 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 			plan.DeniedByIndex[i] = deniedObj
 			continue
 		}
-		if effMode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && req.Method != "tools/call" {
+		if effMode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && req.Method != "tools/call" && req.Method != "resources/read" && req.Method != "prompts/get" {
 			reason := fmt.Sprintf("Mcp-Name header %q not permitted on method %q", mcpNameHdr, req.Method)
 			deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, "", sessStateForAudit, reason)
 			if err != nil {
@@ -1138,9 +1154,21 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				plan.ForwardedIndices = append(plan.ForwardedIndices, i)
 				continue
 			}
-			resLabel := "resource:" + uri
+			auditURI := policy.SanitizeResourceURIForAudit(uri)
+			resLabel := "resource:" + auditURI
+			if effMode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && mcpNameHdr != uri {
+				safeHdr := policy.SanitizeResourceURIForAudit(mcpNameHdr)
+				reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC resource %q", safeHdr, auditURI)
+				deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, resLabel, sessStateForAudit, reason)
+				if err != nil {
+					return nil, err
+				}
+				plan.DeniedByIndex[i] = deniedObj
+				continue
+			}
 			if !isBatch && plan.UpstreamToolName == "" {
-				plan.UpstreamToolName = resLabel
+				// MCP 2026-07-28 requires Mcp-Name to mirror exact params.uri (never audit prefix).
+				plan.UpstreamToolName = uri
 			}
 			tz := ic.reg.TrustZone(server)
 			resSources := resolveResourceSources(curCfg, server, uri, tz)
@@ -1208,11 +1236,11 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				if isSensitiveRes && !explicitAllow && (effState.IsTainted() || untrustedUser) {
 					ruleID := policy.RuleL0LethalTrifecta
 					ruleLayer := policy.LayerL0
-					reason := "TAINTED_SENSITIVE_RESOURCE_READ:" + uri
+					reason := "TAINTED_SENSITIVE_RESOURCE_READ:" + auditURI
 					if !effState.IsTainted() && untrustedUser {
 						ruleID = policy.RuleL1Preset
 						ruleLayer = policy.LayerL1
-						reason = "UNTRUSTED_USER_SENSITIVE_RESOURCE_READ:" + uri
+						reason = "UNTRUSTED_USER_SENSITIVE_RESOURCE_READ:" + auditURI
 					}
 					decID := audit.NewDecisionID()
 					if ic.metrics != nil {
@@ -1308,8 +1336,18 @@ func (ic *Interceptor) InspectRequestWithContext(ctx context.Context, sessionID,
 				continue
 			}
 			prmLabel := "prompt:" + prmName
+			if effMode == config.ModeEnforce && !isBatch && mcpNameHdr != "" && mcpNameHdr != prmName {
+				reason := fmt.Sprintf("Mcp-Name header %q != JSON-RPC prompt %q", mcpNameHdr, prmName)
+				deniedObj, err := ic.rejectHeaderMismatchItem(cctx, plan, req.ID, server, prmLabel, sessStateForAudit, reason)
+				if err != nil {
+					return nil, err
+				}
+				plan.DeniedByIndex[i] = deniedObj
+				continue
+			}
 			if !isBatch && plan.UpstreamToolName == "" {
-				plan.UpstreamToolName = prmLabel
+				// MCP 2026-07-28 requires Mcp-Name to mirror exact params.name (never audit prefix).
+				plan.UpstreamToolName = prmName
 			}
 			tz := ic.reg.TrustZone(server)
 			prmSources := resolvePromptSources(curCfg, server, prmName, tz)
@@ -2621,43 +2659,48 @@ func registerSingleMCPResponseText(sess *taint.Session, raw []byte) {
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
+	var candidates []string
 	var parts []string
 	if json.Unmarshal(resBytes, &parsed) == nil {
 		for _, c := range parsed.Content {
 			if c.Text != "" {
 				parts = append(parts, c.Text)
-				sess.RegisterMonitoredMCPResult(c.Text)
+				candidates = append(candidates, c.Text)
 			}
 		}
 		for _, c := range parsed.Contents {
 			if c.Text != "" {
 				parts = append(parts, c.Text)
-				sess.RegisterMonitoredMCPResult(c.Text)
+				candidates = append(candidates, c.Text)
 			}
 		}
 		for _, m := range parsed.Messages {
 			var s string
 			if json.Unmarshal(m.Content, &s) == nil && s != "" {
 				parts = append(parts, s)
-				sess.RegisterMonitoredMCPResult(s)
+				candidates = append(candidates, s)
 			} else {
 				var obj struct {
 					Text string `json:"text"`
 				}
 				if json.Unmarshal(m.Content, &obj) == nil && obj.Text != "" {
 					parts = append(parts, obj.Text)
-					sess.RegisterMonitoredMCPResult(obj.Text)
+					candidates = append(candidates, obj.Text)
 				}
 			}
 		}
 	}
 	if len(parts) > 1 {
-		sess.RegisterMonitoredMCPResult(strings.Join(parts, "\n"))
+		candidates = append(candidates, strings.Join(parts, "\n"))
 	}
 	// Also register compact JSON of result for clients that forward JSON directly.
 	var compact bytes.Buffer
 	if json.Compact(&compact, resBytes) == nil && compact.Len() > 0 {
-		sess.RegisterMonitoredMCPResult(compact.String())
+		candidates = append(candidates, compact.String())
+	}
+	// Share ONE single-use consumption slot across all representations of this single MCP return.
+	if len(candidates) > 0 {
+		sess.RegisterMonitoredMCPResultGroup(candidates)
 	}
 }
 
@@ -2762,9 +2805,10 @@ func classifyDefaultResourceSources(uri string, tz config.TrustZone) []registry.
 	if isSens {
 		out = appendSourceUnique(out, registry.SourceSensitive)
 	}
-	if tz == config.TrustZoneThirdParty || !isSens {
-		out = appendSourceUnique(out, registry.SourceUntrusted)
-	}
+	// RFC-007 G3: Default unconfigured resources always carry SourceUntrusted
+	// (even on internal:// URIs) unless explicitly overridden with sources: [trusted].
+	_ = tz
+	out = appendSourceUnique(out, registry.SourceUntrusted)
 	return out
 }
 

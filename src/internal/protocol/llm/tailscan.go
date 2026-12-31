@@ -264,11 +264,23 @@ func inspectMessageElement(
 		if cid == "" {
 			cid = msg.ToolCallID
 		}
+		trimOut := bytes.TrimSpace(msg.Output)
+		trimCnt := bytes.TrimSpace(msg.Content)
+		hasOut := len(trimOut) > 0 && !bytes.Equal(trimOut, []byte("null"))
+		hasCnt := len(trimCnt) > 0 && !bytes.Equal(trimCnt, []byte("null"))
 		outText := extractTextContent(msg.Output)
 		if outText == "" {
 			outText = extractTextContent(msg.Content)
 		}
-		if err := handleToolResult(ctx, dag, sess, cid, outText, opts, res); err != nil {
+		pureText := false
+		if msg.Type == "function_call_output" && isPureTextEnvelope(elem, allowedResponsesFuncOutputKeys) {
+			if hasOut && !hasCnt {
+				pureText = isPureTextToolContent(msg.Output)
+			} else if !hasOut && hasCnt {
+				pureText = isPureTextToolContent(msg.Content)
+			}
+		}
+		if err := handleToolResult(ctx, dag, sess, cid, outText, pureText, opts, res); err != nil {
 			return err
 		}
 		return nil
@@ -286,7 +298,8 @@ func inspectMessageElement(
 
 	// OpenAI tool result: role == "tool"
 	if msg.Role == "tool" {
-		if err := handleToolResult(ctx, dag, sess, msg.ToolCallID, extractTextContent(msg.Content), opts, res); err != nil {
+		pureText := isPureTextEnvelope(elem, allowedOpenAIToolMsgKeys) && isPureTextToolContent(msg.Content)
+		if err := handleToolResult(ctx, dag, sess, msg.ToolCallID, extractTextContent(msg.Content), pureText, opts, res); err != nil {
 			return err
 		}
 		return nil
@@ -335,7 +348,8 @@ func inspectMessageElement(
 				if rawID, ok := blk["tool_use_id"]; ok {
 					_ = json.Unmarshal(rawID, &toolUseID)
 				}
-				if err := handleToolResult(ctx, dag, sess, toolUseID, extractTextContent(blk["content"]), opts, res); err != nil {
+				pureText := isPureTextAnthropicToolResultBlock(rawBlk, blk)
+				if err := handleToolResult(ctx, dag, sess, toolUseID, extractTextContent(blk["content"]), pureText, opts, res); err != nil {
 					return err
 				}
 			case "text", "input_text", "output_text":
@@ -362,6 +376,7 @@ func handleToolResult(
 	sess *taint.Session,
 	callID string,
 	text string,
+	pureText bool,
 	opts TailScanOptions,
 	res *TailScanResult,
 ) error {
@@ -370,14 +385,15 @@ func handleToolResult(
 	if sess != nil && callID != "" && sess.IsKnownMCPCallID(callID) {
 		return nil
 	}
-	if sess != nil && callID != "" && sess.VerifyAndConsumeBlockedMCPCallID(callID, text, preset) {
+	if pureText && sess != nil && callID != "" && sess.VerifyAndConsumeBlockedMCPCallID(callID, text, preset) {
 		return nil
 	}
 	// RFC-007 G1: Exact SHA-256 single-use content-hash binding against monitored MCP returns
 	// across sess, parent lineage, and authorized RFC-006 trace peers.
-	if sess != nil {
+	// Requires pureText so unverified image/document/binary blocks can never ride on monitored text.
+	if pureText && sess != nil {
 		if dag != nil {
-			if dag.VerifyAndConsumeMonitoredMCPResult(sess, opts.TraceID, opts.CanCorrelateTrace, callID, text) {
+			if dag.VerifyAndConsumeMonitoredMCPResult(ctx, sess, opts.TraceID, opts.CanCorrelateTrace, callID, text) {
 				return nil
 			}
 		} else if sess.VerifyAndConsumeMonitoredMCPResult(callID, text) {
@@ -385,7 +401,8 @@ func handleToolResult(
 		}
 	}
 	// RFC-007 G1: Gated local orchestration handoff tools (explicit allow_handoff_tools + Gate D).
-	if sess != nil && callID != "" && opts.IsHandoffToolAllowed != nil {
+	// Requires pureText so unverified document/image blocks can never bypass Gate D.
+	if pureText && sess != nil && callID != "" && opts.IsHandoffToolAllowed != nil {
 		var toolName string
 		if dag != nil {
 			toolName = dag.LookupLLMToolCallName(sess, opts.TraceID, opts.CanCorrelateTrace, callID)
@@ -452,6 +469,137 @@ func inspectUserOrSystemText(ctx context.Context, dag *taint.DAG, sess *taint.Se
 			dag.JoinState(ctx, sess, taint.StateSecret, "user_input", "llm", "user_secret", "tier2_secret")
 		}
 	}
+}
+
+var (
+	allowedOpenAIToolMsgKeys = map[string]struct{}{
+		"role": {}, "tool_call_id": {}, "content": {}, "name": {}, "id": {},
+	}
+	allowedResponsesFuncOutputKeys = map[string]struct{}{
+		"type": {}, "call_id": {}, "tool_call_id": {}, "output": {}, "content": {}, "id": {}, "status": {}, "name": {},
+	}
+	allowedAnthropicToolResultKeys = map[string]struct{}{
+		"type": {}, "tool_use_id": {}, "content": {}, "is_error": {}, "cache_control": {},
+	}
+	allowedTextBlockTypes = map[string]struct{}{
+		"text": {}, "input_text": {}, "output_text": {},
+	}
+	allowedTextBlockKeys = map[string]struct{}{
+		"type": {}, "text": {}, "cache_control": {},
+	}
+)
+
+func isSafeCacheControl(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if len(trimmed) > 128 {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return false
+	}
+	for k, v := range obj {
+		if k != "type" && k != "ttl" {
+			return false
+		}
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func isPureTextEnvelope(raw json.RawMessage, allowedKeys map[string]struct{}) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	if dup, err := jsonutil.HasDuplicateKeys(trimmed); err != nil || dup {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return false
+	}
+	for k := range obj {
+		if _, ok := allowedKeys[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isPureTextAnthropicToolResultBlock(rawBlk json.RawMessage, blk map[string]json.RawMessage) bool {
+	if dup, err := jsonutil.HasDuplicateKeys(bytes.TrimSpace(rawBlk)); err != nil || dup {
+		return false
+	}
+	for k, v := range blk {
+		if _, ok := allowedAnthropicToolResultKeys[k]; !ok {
+			return false
+		}
+		if k == "cache_control" && !isSafeCacheControl(v) {
+			return false
+		}
+	}
+	return isPureTextToolContent(blk["content"])
+}
+
+// isPureTextToolContent returns true ONLY when raw is a plain JSON string or a non-empty
+// JSON array whose every block is strictly a verified text block (no image/document/file/
+// source/unknown blocks or unverified fields that extractTextContent would drop).
+func isPureTextToolContent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		return json.Unmarshal(trimmed, &s) == nil
+	}
+	if trimmed[0] != '[' {
+		return false
+	}
+	if dup, err := jsonutil.HasDuplicateKeys(trimmed); err != nil || dup {
+		return false
+	}
+	var blocks []json.RawMessage
+	if err := json.Unmarshal(trimmed, &blocks); err != nil || len(blocks) == 0 {
+		return false
+	}
+	for _, blk := range blocks {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(blk, &obj); err != nil {
+			return false
+		}
+		rawType, hasType := obj["type"]
+		rawText, hasText := obj["text"]
+		if !hasType || !hasText {
+			return false
+		}
+		var bType, bText string
+		if err := json.Unmarshal(rawType, &bType); err != nil {
+			return false
+		}
+		if _, ok := allowedTextBlockTypes[bType]; !ok {
+			return false
+		}
+		if err := json.Unmarshal(rawText, &bText); err != nil {
+			return false
+		}
+		for k, v := range obj {
+			if _, ok := allowedTextBlockKeys[k]; !ok {
+				return false
+			}
+			if k == "cache_control" && !isSafeCacheControl(v) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func extractTextContent(raw json.RawMessage) string {

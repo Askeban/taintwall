@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
+
+	"github.com/sec-company/taintwall/internal/protocol/jsonutil"
 )
 
 const (
@@ -81,42 +84,59 @@ func ParseToolCallParams(params json.RawMessage) (string, json.RawMessage, error
 	return p.Name, p.Arguments, nil
 }
 
-// ParseResourceReadParams extracts params.uri from MCP resources/read requests (RFC-007).
-func ParseResourceReadParams(params json.RawMessage) (string, error) {
+func parseStrictStringParam(params json.RawMessage, method, key string) (string, error) {
 	trimmed := bytes.TrimSpace(params)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", fmt.Errorf("missing resources/read params")
+		return "", fmt.Errorf("missing %s params", method)
 	}
-	var p struct {
-		URI string `json:"uri"`
+	dup, err := jsonutil.HasDuplicateKeys(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("decode %s params: %w", method, err)
 	}
-	if err := json.Unmarshal(trimmed, &p); err != nil {
-		return "", fmt.Errorf("decode resources/read params: %w", err)
+	if dup {
+		return "", fmt.Errorf("duplicate JSON keys in %s params", method)
 	}
-	uri := string(bytes.TrimSpace([]byte(p.URI)))
-	if uri == "" {
-		return "", fmt.Errorf("missing resources/read params.uri")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return "", fmt.Errorf("decode %s params: %w", method, err)
 	}
-	return uri, nil
+	var rawVal json.RawMessage
+	found := false
+	for k, v := range fields {
+		if k == key {
+			rawVal = v
+			found = true
+			continue
+		}
+		if strings.EqualFold(k, key) {
+			return "", fmt.Errorf("ambiguous case-variant key %q in %s params", k, method)
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("missing %s params.%s", method, key)
+	}
+	var val string
+	if err := json.Unmarshal(rawVal, &val); err != nil {
+		return "", fmt.Errorf("decode %s params.%s: %w", method, key, err)
+	}
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return "", fmt.Errorf("missing %s params.%s", method, key)
+	}
+	if strings.ContainsAny(val, "\r\n\x00") {
+		return "", fmt.Errorf("invalid control character in %s params.%s", method, key)
+	}
+	return val, nil
 }
 
-// ParsePromptGetParams extracts params.name from MCP prompts/get requests (RFC-007).
+// ParseResourceReadParams strictly extracts exact params.uri from MCP resources/read requests (RFC-007).
+func ParseResourceReadParams(params json.RawMessage) (string, error) {
+	return parseStrictStringParam(params, "resources/read", "uri")
+}
+
+// ParsePromptGetParams strictly extracts exact params.name from MCP prompts/get requests (RFC-007).
 func ParsePromptGetParams(params json.RawMessage) (string, error) {
-	trimmed := bytes.TrimSpace(params)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", fmt.Errorf("missing prompts/get params")
-	}
-	var p struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(trimmed, &p); err != nil {
-		return "", fmt.Errorf("decode prompts/get params: %w", err)
-	}
-	name := string(bytes.TrimSpace([]byte(p.Name)))
-	if name == "" {
-		return "", fmt.Errorf("missing prompts/get params.name")
-	}
-	return name, nil
+	return parseStrictStringParam(params, "prompts/get", "name")
 }
 
 // BuildErrorObject constructs a JSON-RPC 2.0 error response preserving the request ID.

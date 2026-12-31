@@ -154,6 +154,10 @@ func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *confi
 			siblingsByServer[ot.ServerName] = append(siblingsByServer[ot.ServerName], ot.ToolName)
 		}
 	}
+	siblingIdxByServer := make(map[string]*registry.SiblingIndex, len(siblingsByServer))
+	for srvName, names := range siblingsByServer {
+		siblingIdxByServer[srvName] = registry.BuildSiblingIndex(names)
+	}
 
 	toolMetaMap := make(map[string]toolReplayMeta, len(tools))
 
@@ -187,7 +191,7 @@ func GenerateWithOptions(ctx context.Context, store *audit.Store, baseCfg *confi
 		if def.Name == "" {
 			def.Name = ot.ToolName
 		}
-		scanRes := registry.ScanToolWithSiblings(def, siblingsByServer[ot.ServerName])
+		scanRes := registry.ScanToolWithIndex(def, siblingIdxByServer[ot.ServerName])
 
 		flagSet := make(map[string]struct{}, len(scanRes.Flags)+len(ot.PoisonFlags))
 		for _, f := range scanRes.Flags {
@@ -970,6 +974,22 @@ func cloneBaseConfig(base *config.Config) config.Config {
 				}
 			}
 		}
+		if len(v.Resources) > 0 {
+			srv.Resources = make(map[string]config.MCPResourceConfig, len(v.Resources))
+			for rk, rv := range v.Resources {
+				srv.Resources[rk] = config.MCPResourceConfig{
+					Sources: append([]string(nil), rv.Sources...),
+				}
+			}
+		}
+		if len(v.Prompts) > 0 {
+			srv.Prompts = make(map[string]config.MCPResourceConfig, len(v.Prompts))
+			for pk, pv := range v.Prompts {
+				srv.Prompts[pk] = config.MCPResourceConfig{
+					Sources: append([]string(nil), pv.Sources...),
+				}
+			}
+		}
 		cp.Upstreams.MCP[k] = srv
 	}
 	return cp
@@ -1029,6 +1049,15 @@ func cloneAgentScopeLocal(v config.AgentScopeConfig) config.AgentScopeConfig {
 	out.DefaultPrincipalTier = v.DefaultPrincipalTier
 	if len(v.AllowNativeTools) > 0 {
 		out.AllowNativeTools = append([]string(nil), v.AllowNativeTools...)
+	}
+	if len(v.AllowHandoffTools) > 0 {
+		out.AllowHandoffTools = append([]string(nil), v.AllowHandoffTools...)
+	}
+	if len(v.AllowResources) > 0 {
+		out.AllowResources = append([]string(nil), v.AllowResources...)
+	}
+	if len(v.DenyResources) > 0 {
+		out.DenyResources = append([]string(nil), v.DenyResources...)
 	}
 	if len(v.ToolOverrides) > 0 {
 		out.ToolOverrides = make(map[string]config.MCPToolConfig, len(v.ToolOverrides))
